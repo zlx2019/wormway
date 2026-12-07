@@ -16,6 +16,10 @@ ignore = [
     # libsqlite3-sys < 0.38, and the fix is in 0.39. Wormway opens only its own database, in its
     # data directory. Remove when sqlx moves on.
     { id = "RUSTSEC-2026-0459", reason = "bundled by sqlx 0.9.0; Wormway opens only its own database" },
+    # chrono is unmaintained, with no known vulnerability and no release to move to. Pingora writes
+    # the Date header with it and Wormway writes the times of its logs with it. Replace it, with jiff
+    # or time as the advisory suggests, once Pingora no longer needs it.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability; Pingora depends on it" },
     # The entries below come with Pingora 0.9.0, which has no release without them: review them at
     # every Pingora upgrade.
     # rustls-pemfile is unmaintained. Pingora's rustls backend depends on it, and Wormway reads PEM
