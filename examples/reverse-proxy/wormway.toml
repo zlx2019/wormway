@@ -1,0 +1,65 @@
+#:schema ../../wormway.schema.json
+# A reverse proxy for a site whose application runs on two machines, as Nginx with certbot would
+# do it: HTTPS with a certificate from Let's Encrypt, HTTP sent on to HTTPS, health checks, a rate
+# limit per client, compression and an access log. Replace example.com and the targets with your
+# own, see README.md.
+#
+#   sudo wormway run -c examples/reverse-proxy/wormway.toml   # ports 80 and 443 need root
+#
+# The settings live in this file: edit it and send SIGHUP to apply the changes.
+
+version = 1
+
+[config]
+source = "file"
+
+# One line per request in the format of Nginx, in logs/ next to this file. SIGUSR1 opens the file
+# again, after logrotate moved it.
+[log.access]
+path = "logs/access.log"
+format = "combined"
+
+# Using Let's Encrypt agrees to its terms of service. Try the setup with "letsencrypt-staging"
+# first: its certificates are not trusted by browsers, but its rate limits are far higher.
+[acme]
+directory = "letsencrypt"
+# email = "ops@example.com"   # where Let's Encrypt may write about the certificates
+
+# Port 80 answers the HTTP-01 challenges of Let's Encrypt, before every route, and sends every
+# other request to HTTPS.
+[listeners.http]
+listen = ["0.0.0.0:80"]            # add "[::]:80" for IPv6
+protocol = "http"
+
+[listeners.https]
+listen = ["0.0.0.0:443"]           # add "[::]:443" for IPv6
+protocol = "http"
+tls = { certificates = ["site"] }   # HTTP/2 or HTTP/1.1, agreed on during the handshake
+
+# Ordered on the first start, kept in the database in data/ next to this file, and renewed when a
+# third of its lifetime is left.
+[certificates.site]
+acme = { domains = ["example.com", "www.example.com"] }
+
+[routes.to-https]
+listeners = ["http"]
+redirect = { to = "https://{host}{uri}", status = 301 }
+
+# Requests for other names get 404.
+[routes.site]
+listeners = ["https"]
+match = { hosts = ["example.com", "www.example.com"] }
+upstream = "app"
+compress = true
+response_headers = { set = { "Strict-Transport-Security" = "max-age=63072000" } }
+# Each client IP address may send 50 requests at once, then 50 a second; more get 429 with
+# Retry-After.
+rate_limit = { requests = 50, per = "1s" }
+max_body_size = "10MiB"
+
+# Requests take turns between the targets. Each target is probed every 5 seconds: one that fails
+# 3 probes in a row gets no requests until it passes 2, so that an update can restart the machines
+# one at a time. The application must answer GET /healthz with a status from 200 to 399.
+[upstreams.app]
+targets = ["10.0.0.11:8080", "10.0.0.12:8080"]
+health_check = { kind = "http", path = "/healthz", interval = "5s", unhealthy = 3, healthy = 2 }

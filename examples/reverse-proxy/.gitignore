@@ -1,0 +1,3 @@
+# The database, the Admin API token and the access log that Wormway writes next to the configuration
+/data/
+/logs/
