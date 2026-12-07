@@ -60,13 +60,22 @@ fn schema_file_is_up_to_date() {
     );
 }
 
-/// The example configurations are valid and produce no warnings.
+/// The example configurations, at the root and in each directory of `examples/`, are valid and
+/// produce no warnings.
 #[test]
 fn example_configs_are_valid() {
-    for file in ["wormway.example.toml", "examples/web-server/wormway.toml"] {
-        let run = check(&repo_file(file));
-        assert_eq!(run.code, Some(0), "{file}: {}", run.stderr);
-        assert_eq!(run.stderr, "", "{file}");
+    let mut files = vec![repo_file("wormway.example.toml")];
+    for entry in std::fs::read_dir(repo_file("examples")).expect("read examples/") {
+        let file = entry.expect("read examples/").path().join("wormway.toml");
+        if file.is_file() {
+            files.push(file);
+        }
+    }
+    assert!(files.len() > 1, "no configurations in examples/");
+    for file in files {
+        let run = check(&file);
+        assert_eq!(run.code, Some(0), "{}: {}", file.display(), run.stderr);
+        assert_eq!(run.stderr, "", "{}", file.display());
     }
 }
 
