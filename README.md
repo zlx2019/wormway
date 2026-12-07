@@ -19,15 +19,78 @@ Deliverables: a set of embeddable crates (`wormway-*`) and a single `wormway` bi
 
 Out of scope for now: end-user proxy clients (TUN, system proxy, client-side rule routing).
 
+## What works today
+
+The gateway is done; the proxy protocols, the forward proxy and the reverse tunnels are not
+started. `wormway run` is a reverse proxy that can stand in for Nginx in front of a few sites:
+
+- HTTP/1.1, HTTP/2 over TLS and h2c, with WebSocket, gRPC and server-sent events passed through.
+- Routes by host name (exact or wildcard), path (exact, prefix or regular expression), method and
+  headers; redirects, fixed responses, path rewrites, header changes and compression.
+- Upstreams with round robin, weights, least connections or consistent hashing; HTTPS and HTTP/2
+  to them, with their certificates checked; timeouts, retries, and active and passive health
+  checks.
+- Certificates from files, picked by the host name that clients send and read again without a
+  restart, or from Let's Encrypt and other ACME authorities (HTTP-01, or DNS-01 through
+  Cloudflare), renewed before they expire.
+- Rate limits by client, header or consumer, limits on requests in progress and body sizes;
+  authentication with Basic, API keys or JWTs.
+- Access logs (JSON, or the combined format of Nginx), Prometheus metrics, and the traffic of the
+  last minute in the dashboard.
+- Settings in a TOML file, or kept in SQLite with a version for each change and rollbacks: change
+  them through the Admin API, the dashboard or `wormway config apply`, without dropping
+  connections.
+
+## Quick start
+
+Build the dashboard, then Wormway (see [Development](#development) for what the build needs):
+
+```sh
+pnpm --dir ui install && pnpm --dir ui build
+cargo build --release -p wormway
+```
+
+A configuration that sends the requests to port 8080 on to an application on port 3000:
+
+```toml
+version = 1
+
+[config]
+source = "file"   # the settings below come from this file
+
+[listeners.web]
+listen = ["127.0.0.1:8080"]
+protocol = "http"
+
+[routes.all]
+upstream = "app"
+
+[upstreams.app]
+targets = ["127.0.0.1:3000"]
+```
+
+```sh
+target/release/wormway check -c wormway.toml
+target/release/wormway run -c wormway.toml
+```
+
+Edit the file and send SIGHUP to apply the changes. The dashboard is at
+<http://127.0.0.1:9872/ui/>, with the token in `data/admin.token` next to the configuration;
+settings that come from a file are read-only there. Without `[config]`, listeners, routes and the other
+dynamic settings live in the database instead, where the dashboard, the Admin API and
+`wormway config apply` change them, and the file keeps the settings of Wormway itself, such as
+`[admin]` and `[log]`. `wormway.example.toml` describes every setting, and
+[`examples/`](examples) has complete setups.
+
 ## Repository layout
 
 | Path | Content |
 |---|---|
 | `wormway-*/` | Library crates, one directory each: `wormway-core` (configuration model and route matching), `wormway-runtime` (listeners, configuration reloads and graceful shutdown), `wormway-gateway` (the HTTP gateway on Pingora: routes and load-balanced upstreams), `wormway-tls` (certificates picked by the host name the client sends), `wormway-acme` (certificates from Let's Encrypt and other ACME certificate authorities, renewed before they expire) and `wormway-control` (SQLite storage with configuration versions, the Admin API, Prometheus metrics and the dashboard). |
-| `apps/wormway/` | The `wormway` binary: `wormway run`, `wormway check` (validate a configuration file), `wormway schema`, and `wormway config export` and `wormway config apply` (the dynamic settings of a running Wormway, through its Admin API). No protocol is built in yet, so `wormway run` only accepts configurations without listeners. |
+| `apps/wormway/` | The `wormway` binary: `wormway run` (the gateway, the Admin API and the dashboard), `wormway check` (validate a configuration file), `wormway schema`, and `wormway config export` and `wormway config apply` (the dynamic settings of a running Wormway, through its Admin API). |
 | `ui/` | The dashboard (React and TypeScript). Wormway serves it under `/ui/` on the Admin API address, `http://127.0.0.1:9872/ui/` by default, and asks for the Admin API token. |
-| `benches/` | How performance is measured: the method, and scripts for open-loop load tests and for recording the test environment. |
-| `examples/` | Configurations to start from, one directory each: `web-server` answers like a fresh Nginx, with a welcome page and a 404 page. |
+| `benches/` | How performance is measured against Nginx on one Linux machine: the method, and `bench.py`, which runs the scenarios (request rates, TLS handshakes, memory of WebSocket and keep-alive connections, configuration reloads, CPU profiles) and records the test environment. |
+| `examples/` | Configurations to start from, one directory each: `web-server` answers like a fresh Nginx, with a welcome page and a 404 page; `reverse-proxy` puts HTTPS with a certificate from Let's Encrypt in front of an application on two machines, with health checks and a rate limit. |
 | `wormway.example.toml` | Example configuration. |
 | `wormway.schema.json` | JSON Schema of the configuration file, generated by `wormway schema`. Editors use it for completion and validation, for example VS Code with Even Better TOML through the `#:schema` line at the top of the example. |
 

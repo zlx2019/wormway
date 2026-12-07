@@ -19,15 +19,62 @@
 
 暂不涉及：面向终端用户的代理客户端（TUN、系统代理、客户端规则分流）。
 
+## 现在能用的
+
+网关已经完成；代理协议、正向代理和反向隧道还没有开始。`wormway run` 是一个反向代理，可以在几个站点前面替代 Nginx：
+
+- HTTP/1.1、TLS 上的 HTTP/2 与 h2c，WebSocket、gRPC 和 SSE（服务器推送事件）照常转发。
+- 按主机名（精确或通配）、路径（精确、前缀或正则）、方法和请求头路由；重定向、固定响应、路径重写、改写请求头与响应头、压缩。
+- 上游支持轮询、加权、最少连接和一致性哈希；可以用 HTTPS 与 HTTP/2 连接上游并校验其证书；超时、重试，以及主动与被动健康检查。
+- 证书来自文件（按客户端发送的主机名选择，不重启即可重新读取），或来自 Let's Encrypt 等 ACME 证书颁发机构（HTTP-01，或经 Cloudflare 的 DNS-01），到期前自动续期。
+- 按客户端、请求头或调用方限流，限制进行中的请求数与请求体大小；Basic、API Key 或 JWT 鉴权。
+- 访问日志（JSON，或 Nginx 的 combined 格式）、Prometheus 指标，以及在面板里查看最近一分钟的流量。
+- 配置写在 TOML 文件里，或存进 SQLite（每次修改一个版本，可以回滚），通过 Admin API、面板或 `wormway config apply` 修改，不断开连接。
+
+## 快速开始
+
+先编译面板，再编译 Wormway（编译需要的工具见[开发](#开发)）：
+
+```sh
+pnpm --dir ui install && pnpm --dir ui build
+cargo build --release -p wormway
+```
+
+把发到 8080 端口的请求转给 3000 端口上的应用：
+
+```toml
+version = 1
+
+[config]
+source = "file"   # the settings below come from this file
+
+[listeners.web]
+listen = ["127.0.0.1:8080"]
+protocol = "http"
+
+[routes.all]
+upstream = "app"
+
+[upstreams.app]
+targets = ["127.0.0.1:3000"]
+```
+
+```sh
+target/release/wormway check -c wormway.toml
+target/release/wormway run -c wormway.toml
+```
+
+修改文件后发送 SIGHUP 即可生效。面板在 <http://127.0.0.1:9872/ui/>，token 在配置文件旁边的 `data/admin.token` 里；配置来自文件时，面板只能查看。不写 `[config]` 时，监听器、路由等动态配置存在数据库里，通过面板、Admin API 或 `wormway config apply` 修改，文件里只放 Wormway 自身的设置，例如 `[admin]` 和 `[log]`。所有配置项的说明见 `wormway.example.toml`，完整的例子见 [`examples/`](examples)。
+
 ## 仓库结构
 
 | 路径 | 内容 |
 |---|---|
 | `wormway-*/` | 库 crate，每个一个目录：`wormway-core`（配置模型与路由匹配）、`wormway-runtime`（监听器、配置热更新与优雅关闭）、`wormway-gateway`（基于 Pingora 的 HTTP 网关：路由与负载均衡的上游）、`wormway-tls`（按客户端发送的主机名选择证书）、`wormway-acme`（从 Let's Encrypt 等 ACME 证书颁发机构申请证书，到期前自动续期）、`wormway-control`（SQLite 存储与配置版本、Admin API、Prometheus 指标、面板）。 |
-| `apps/wormway/` | `wormway` 二进制：`wormway run`、`wormway check`（校验配置文件）、`wormway schema`，以及 `wormway config export` 和 `wormway config apply`（通过 Admin API 导出、应用运行中 Wormway 的动态配置）。目前还没有内置任何协议，所以 `wormway run` 只接受不含监听器的配置。 |
+| `apps/wormway/` | `wormway` 二进制：`wormway run`（网关、Admin API 与面板）、`wormway check`（校验配置文件）、`wormway schema`，以及 `wormway config export` 和 `wormway config apply`（通过 Admin API 导出、应用运行中 Wormway 的动态配置）。 |
 | `ui/` | 面板（React 与 TypeScript）。Wormway 在 Admin API 地址的 `/ui/` 下提供面板，默认是 `http://127.0.0.1:9872/ui/`，登录时输入 Admin API 的 token。 |
-| `benches/` | 性能测量的方法，以及开放负载压测和记录测试环境的脚本。 |
-| `examples/` | 可以直接上手的配置，每个一个目录：`web-server` 像刚装好的 Nginx 一样，提供欢迎页和 404 页。 |
+| `benches/` | 在一台 Linux 机器上与 Nginx 对比性能的方法，以及 `bench.py`：运行各个场景（请求速率、TLS 握手、WebSocket 与 keep-alive 连接的内存、配置热更新、CPU 采样）并记录测试环境。 |
+| `examples/` | 可以直接上手的配置，每个一个目录：`web-server` 像刚装好的 Nginx 一样，提供欢迎页和 404 页；`reverse-proxy` 为部署在两台机器上的应用提供 HTTPS（Let's Encrypt 证书），带健康检查与限流。 |
 | `wormway.example.toml` | 示例配置。 |
 | `wormway.schema.json` | 配置文件的 JSON Schema，由 `wormway schema` 生成。编辑器用它补全和校验，例如 VS Code 装上 Even Better TOML 后，示例开头的 `#:schema` 一行即可生效。 |
 
