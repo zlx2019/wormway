@@ -13,7 +13,7 @@ updates:
     # fixed window between milestones
     ignore:
       - dependency-name: "pingora*"
-      # Held at the 1.53 LTS line until Pingora works with tokio 1.54 (see Cargo.toml)
+      # Held at the 1.53 LTS line (see Cargo.toml)
       - dependency-name: "tokio"
         versions: [">=1.54"]
       # The version Pingora uses, so that one copy is built (see Cargo.toml); moves with it

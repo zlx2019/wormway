@@ -75,8 +75,8 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 # The binary's other optional allocator, compared with the system's in benches/.
 tikv-jemallocator = "0.7.0"
-# Held at the 1.53 LTS line (supported until September 2027): Pingora 0.9.0 creates buffered
-# streams with zero capacity, which panic since tokio 1.54. Lift once Pingora is fixed.
+# Held at the 1.53 LTS line, which gets fixes until September 2027: move to the next LTS line
+# deliberately, between milestones. (Pingora 0.9.0 panics on tokio 1.54; the fork does not.)
 tokio = "~1.53"
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-util = "0.7.20"
