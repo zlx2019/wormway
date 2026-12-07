@@ -4,7 +4,10 @@ description = "TLS of Wormway: the certificates of the listeners, picked by the 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [dependencies]

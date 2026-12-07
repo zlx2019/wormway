@@ -7,7 +7,6 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.98"
 authors = ["Zero <zero9501@outlook.com>"]
-homepage = "https://github.com/zlx2019/wormway"
 repository = "https://github.com/zlx2019/wormway"
 license = "MIT"
 readme = "README.md"

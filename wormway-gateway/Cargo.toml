@@ -4,7 +4,10 @@ description = "HTTP gateway of Wormway: serves the HTTP listeners through Pingor
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [dependencies]

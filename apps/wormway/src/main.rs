@@ -21,6 +21,9 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[cfg(all(feature = "mimalloc", not(feature = "jemalloc")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// Built but not used when jemalloc is on too.
+#[cfg(all(feature = "mimalloc", feature = "jemalloc"))]
+use mimalloc as _;
 
 /// The allocator built in, for the log.
 const ALLOCATOR: &str = if cfg!(feature = "jemalloc") {

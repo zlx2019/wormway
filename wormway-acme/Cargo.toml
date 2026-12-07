@@ -4,7 +4,10 @@ description = "ACME of Wormway: gets and renews certificates from Let's Encrypt 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [dependencies]
