@@ -21,6 +21,7 @@ use wormway_tls::Challenges;
 
 use crate::access_log::{AccessLog, Record};
 use crate::compress;
+use crate::files;
 use crate::headers::{self, HeaderEdits, RequestId};
 use crate::limit::{self, Key};
 use crate::probe::describe;
@@ -192,7 +193,7 @@ impl ProxyHttp for Proxy {
 
     /// Answers the requests that do not go to an upstream: HTTP-01 challenges, 404 without a
     /// route, requests that the limits or the authentication of their route turn away, and the
-    /// redirects and fixed responses of routes.
+    /// redirects, fixed responses and files of routes.
     async fn request_filter(
         &self,
         session: &mut Session,
@@ -222,6 +223,7 @@ impl ProxyHttp for Proxy {
             Handler::Upstream(_) => return Ok(false),
             Handler::Redirect(target) => redirect(session, target, &route.response_headers).await?,
             Handler::Respond(fixed) => respond(session, fixed, &route.response_headers).await?,
+            Handler::Files(files) => files::serve(session, &route, files).await?,
         }
         Ok(true)
     }

@@ -40,6 +40,8 @@ h2 = "0.4.20"
 http = "1.5.0"
 # The HTTP client of the DNS provider APIs, with bytes: instant-acme brings these in already.
 http-body-util = "0.1.5"
+# The dates of the files of routes, in the forms HTTP allows: Pingora brings it in already.
+httpdate = "1.0.3"
 hyper-rustls = { version = "0.27.7", default-features = false, features = ["aws-lc-rs", "http1", "rustls-platform-verifier", "tls12"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 # ACME, with renewal information (time). The key and CSR of each certificate come from rcgen.

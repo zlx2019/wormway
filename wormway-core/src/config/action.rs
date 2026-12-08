@@ -111,8 +111,9 @@ pub struct Respond {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Files {
-    /// The directory, relative to the configuration file unless absolute. Symbolic links in it
-    /// are followed, to anywhere.
+    /// The directory, relative to the configuration file unless absolute. It may not hold the
+    /// configuration file, the data directory or the access log. Symbolic links in it are
+    /// followed, to anywhere.
     pub root: PathBuf,
     /// Files to try, in order, for a path that names a directory and ends with `/`. Default:
     /// `["index.html"]`; `[]` for none. A path that names a directory without the `/` is

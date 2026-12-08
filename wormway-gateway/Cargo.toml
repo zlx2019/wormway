@@ -17,6 +17,7 @@ base64.workspace = true
 bcrypt.workspace = true
 bytes.workspace = true
 http.workspace = true
+httpdate.workspace = true
 jsonwebtoken.workspace = true
 metrics.workspace = true
 pingora.workspace = true

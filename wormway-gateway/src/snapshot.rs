@@ -11,6 +11,7 @@ use wormway_runtime::{BoxFuture, Engine, HealthReport, Staged, UpstreamReport};
 use wormway_tls::Certificates;
 
 use crate::auth::{Consumers, PasswordChecks};
+use crate::files;
 use crate::health::UpstreamHealth;
 use crate::probe::Prober;
 use crate::route::CompiledRoute;
@@ -125,15 +126,26 @@ impl GatewaySnapshot {
             .filter(|(_, listener)| listener.protocol == Protocol::Http)
             .map(|(name, _)| name)
             .collect();
+        let mut files = files::load(config, certificates.base()).await;
         let mut routes = Vec::new();
         for (name, route) in &config.routes {
+            let files = match files.remove(name).transpose() {
+                Ok(files) => files,
+                Err(issue) => {
+                    issues.push(issue);
+                    continue;
+                }
+            };
             let running = self.routes.get(name).map(|running| &**running);
             let listeners: Vec<&Name> = http_listeners
                 .iter()
                 .copied()
                 .filter(|listener| on_listener(route, listener))
                 .collect();
-            match CompiledRoute::new(name, route, &listeners, &upstreams, &consumers, running) {
+            let compiled = CompiledRoute::new(
+                name, route, &listeners, &upstreams, &consumers, running, files,
+            );
+            match compiled {
                 Ok(compiled) => routes.push((route, Arc::new(compiled))),
                 Err(issue) => issues.push(issue),
             }

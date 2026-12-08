@@ -10,6 +10,7 @@ use wormway_core::config::{
 };
 
 use crate::auth::{Authentication, Consumers};
+use crate::files::FileServer;
 use crate::headers::HeaderEdits;
 use crate::limit::RateLimiter;
 use crate::stats::Window;
@@ -59,14 +60,16 @@ pub(crate) enum Handler {
     Redirect(RedirectTarget),
     /// Answer with a fixed response.
     Respond(FixedResponse),
+    /// Answer with a file.
+    Files(Arc<FileServer>),
 }
 
 impl CompiledRoute {
-    /// Compiles route `name` of `listeners`, with its upstream from `upstreams` and its
-    /// authentication with `consumers`. It keeps the traffic and the requests in progress of
-    /// `running`, the route of the same name in effect, and its rate limit if the settings are
-    /// the same. The route passed validation, so this fails only if the validation rules miss a
-    /// case.
+    /// Compiles route `name` of `listeners`, with its upstream from `upstreams`, its
+    /// authentication with `consumers` and its files, loaded already, if it answers with files.
+    /// It keeps the traffic and the requests in progress of `running`, the route of the same
+    /// name in effect, and its rate limit if the settings are the same. The route passed
+    /// validation, so this fails only if the validation rules miss a case.
     pub(crate) fn new(
         name: &Name,
         route: &Route,
@@ -74,6 +77,7 @@ impl CompiledRoute {
         upstreams: &BTreeMap<Name, Arc<CompiledUpstream>>,
         consumers: &Arc<Consumers>,
         running: Option<&CompiledRoute>,
+        files: Option<Arc<FileServer>>,
     ) -> Result<Self, Issue> {
         let at = |field: &str| format!("routes.{name}{field}");
         let handler = match route.action() {
@@ -89,11 +93,12 @@ impl CompiledRoute {
                     .map_err(|problem| Issue::new(at(".redirect.to"), problem))?,
             ),
             Some(Action::Respond(respond)) => Handler::Respond(FixedResponse::new(respond)),
-            Some(Action::Files(_)) => {
-                return Err(Issue::new(at(".files"), "files are not served yet"));
-            }
+            Some(Action::Files(_)) => match files {
+                Some(files) => Handler::Files(files),
+                None => return Err(Issue::new(at(".files"), "the files were not loaded")),
+            },
             None => {
-                let problem = "set exactly one of upstream, redirect and respond";
+                let problem = "set exactly one of upstream, redirect, respond and files";
                 return Err(Issue::new(at(""), problem));
             }
         };
@@ -146,7 +151,7 @@ impl CompiledRoute {
     pub(crate) fn upstream(&self) -> Option<&Arc<CompiledUpstream>> {
         match &self.handler {
             Handler::Upstream(upstream) => Some(upstream),
-            Handler::Redirect(_) | Handler::Respond(_) => None,
+            Handler::Redirect(_) | Handler::Respond(_) | Handler::Files(_) => None,
         }
     }
 }

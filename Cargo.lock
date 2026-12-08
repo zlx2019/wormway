@@ -4582,6 +4582,7 @@ dependencies = [
  "bytes",
  "h2",
  "http",
+ "httpdate",
  "jsonwebtoken",
  "metrics",
  "pingora",

@@ -333,7 +333,7 @@
           ]
         },
         "root": {
-          "description": "The directory, relative to the configuration file unless absolute. Symbolic links in it\nare followed, to anywhere.",
+          "description": "The directory, relative to the configuration file unless absolute. It may not hold the\nconfiguration file, the data directory or the access log. Symbolic links in it are\nfollowed, to anywhere.",
           "type": "string"
         }
       },

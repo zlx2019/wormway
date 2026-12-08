@@ -14,6 +14,7 @@
 mod access_log;
 mod auth;
 mod compress;
+mod files;
 mod headers;
 mod health;
 mod limit;
