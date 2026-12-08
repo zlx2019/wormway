@@ -89,6 +89,9 @@ impl CompiledRoute {
                     .map_err(|problem| Issue::new(at(".redirect.to"), problem))?,
             ),
             Some(Action::Respond(respond)) => Handler::Respond(FixedResponse::new(respond)),
+            Some(Action::Files(_)) => {
+                return Err(Issue::new(at(".files"), "files are not served yet"));
+            }
             None => {
                 let problem = "set exactly one of upstream, redirect and respond";
                 return Err(Issue::new(at(""), problem));

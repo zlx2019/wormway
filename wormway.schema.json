@@ -297,6 +297,51 @@
         }
       ]
     },
+    "Files": {
+      "additionalProperties": false,
+      "description": "Files from a directory, as a web server sends them. The path of a request, after `rewrite`,\nnames a file under `root`: `/css/site.css` is `css/site.css` in it. Paths with a segment that\nstarts with `.`, such as `/.git/config` or `/.env`, have no file, except under `.well-known`.\nGET and HEAD requests only, with conditional and range requests.",
+      "properties": {
+        "fallback": {
+          "description": "A file under `root`, such as `\"/index.html\"`, sent with status 200 for paths that have\nno file: the page of a single-page application, which routes them in the browser.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "index": {
+          "description": "Files to try, in order, for a path that names a directory and ends with `/`. Default:\n`[\"index.html\"]`; `[]` for none. A path that names a directory without the `/` is\nredirected to the path with it.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "not_found": {
+          "description": "A file under `root`, such as `\"/404.html\"`, sent with status 404 for paths that have no\nfile.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "precompressed": {
+          "description": "Send the copy of a file compressed ahead of time next to it, `site.css.br`,\n`site.css.zst` or `site.css.gz`, to clients that accept Brotli, zstd or gzip, in this\norder of preference. Default: `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "root": {
+          "description": "The directory, relative to the configuration file unless absolute. Symbolic links in it\nare followed, to anywhere.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    },
     "HashKey": {
       "description": "What `consistent_hash` hashes: `\"client_ip\"`, `\"uri\"`, `{ header = \"X-User\" }` or\n`{ cookie = \"session\" }`.",
       "oneOf": [
@@ -943,7 +988,7 @@
     },
     "Rewrite": {
       "additionalProperties": false,
-      "description": "Changes to the path of the requests sent to the upstream. They apply to the normalized path,\nwhich is then encoded again; the query stays as it is.",
+      "description": "Changes to the path of the requests sent to the upstream, or of the files looked up. They\napply to the normalized path, which is then encoded again; the query stays as it is.",
       "properties": {
         "add_prefix": {
           "description": "Added in front of the path, after `strip_prefix`, such as `/api`: `/users` becomes\n`/api/users`.",
@@ -964,7 +1009,7 @@
     },
     "Route": {
       "additionalProperties": false,
-      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or get a redirect\nor a fixed response. Exactly one of `upstream`, `redirect` and `respond` is set.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more header conditions;\n6. the route name in alphabetical order.",
+      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or get a redirect,\na fixed response or files. Exactly one of `upstream`, `redirect`, `respond` and `files` is\nset.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more header conditions;\n6. the route name in alphabetical order.",
       "properties": {
         "access_log": {
           "description": "Write the requests of the route to the access log, when `log.access` turns it on.\nDefault: `true`.",
@@ -999,6 +1044,17 @@
             "integer",
             "null"
           ]
+        },
+        "files": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Files"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Files from a directory to answer the requests with, such as\n`{ root = \"dist\", fallback = \"/index.html\" }`."
         },
         "listeners": {
           "description": "HTTP listeners whose requests the route sees. Without it, every HTTP listener.",
@@ -1087,7 +1143,7 @@
               "type": "null"
             }
           ],
-          "description": "Changes to the path of the requests sent to the upstream."
+          "description": "Changes to the path of the requests sent to the upstream, or of the files looked up."
         },
         "timeouts": {
           "allOf": [

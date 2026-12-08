@@ -6,11 +6,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use super::http::is_token;
 use super::upstream::is_host_name;
 use super::{
-    AcmeChallenge, ApiKeyHash, Balance, Config, ConfigSource, Duration, HashKey, HeaderName,
+    AcmeChallenge, ApiKeyHash, Balance, Config, ConfigSource, Duration, Files, HashKey, HeaderName,
     HeaderRules, HealthCheckKind, Issue, Name, PathPattern, RateLimitKey, Redirect, Route, Target,
     Upstream, UpstreamProtocol,
 };
-use crate::routing::normalize_path;
+use crate::routing::{is_hidden, normalize_path};
 
 /// Headers that frame a message or belong to one connection: routes may not change them.
 const MANAGED_HEADERS: [&str; 8] = [
@@ -344,16 +344,17 @@ fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Is
         route.upstream.is_some(),
         route.redirect.is_some(),
         route.respond.is_some(),
+        route.files.is_some(),
     ];
     match actions.into_iter().filter(|set| *set).count() {
         0 => issues.push(Issue::new(
             format!("routes.{name}"),
-            "set one of upstream, redirect and respond",
+            "set one of upstream, redirect, respond and files",
         )),
         1 => {}
         _ => issues.push(Issue::new(
             format!("routes.{name}"),
-            "set only one of upstream, redirect and respond",
+            "set only one of upstream, redirect, respond and files",
         )),
     }
     if let Some(upstream) = &route.upstream
@@ -388,6 +389,51 @@ fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Is
             ));
         }
     }
+    if let Some(files) = &route.files {
+        check_files(name, files, issues);
+    }
+}
+
+/// The files of a route come from a directory, with index files that are plain file names, and
+/// with at most one of a fallback and a page for 404, each the path of a file.
+fn check_files(name: &Name, files: &Files, issues: &mut Vec<Issue>) {
+    let at = format!("routes.{name}.files");
+    if files.root.as_os_str().is_empty() {
+        issues.push(Issue::new(format!("{at}.root"), "must not be empty"));
+    }
+    for (i, index) in files.index.iter().flatten().enumerate() {
+        if index.is_empty() || index.contains('/') || index.starts_with('.') {
+            issues.push(Issue::new(
+                format!("{at}.index[{i}]"),
+                "must be a file name, without \"/\", that does not start with \".\"",
+            ));
+        }
+    }
+    for (field, path) in [
+        ("fallback", &files.fallback),
+        ("not_found", &files.not_found),
+    ] {
+        if let Some(problem) = path.as_deref().and_then(file_path_problem) {
+            issues.push(Issue::new(format!("{at}.{field}"), problem));
+        }
+    }
+    if files.fallback.is_some() && files.not_found.is_some() {
+        issues.push(Issue::new(at, "set only one of fallback and not_found"));
+    }
+}
+
+/// Returns why `path` cannot name a file under the root of a route, if it cannot.
+fn file_path_problem(path: &str) -> Option<&'static str> {
+    if !path.starts_with('/') || path.ends_with('/') {
+        return Some("must start with \"/\" and name a file, so not end with \"/\"");
+    }
+    if *normalize_path(path.as_bytes()) != *path.as_bytes() {
+        return Some("must be written without %XX, \".\" or \"..\" segments and repeated slashes");
+    }
+    if is_hidden(path.as_bytes()) {
+        return Some("must not have a segment that starts with \".\": those files are never sent");
+    }
+    None
 }
 
 /// Returns what is wrong with the target of a redirect, if anything.
@@ -400,14 +446,14 @@ fn target_problem(redirect: &Redirect) -> Option<String> {
     redirect.parts().err()
 }
 
-/// The rewrite and the header rules of the route are sound, and the changes to upstream
-/// requests come with an upstream.
+/// The rewrite and the header rules of the route are sound, the rewrite comes with an upstream
+/// or files, and the changes to upstream requests come with an upstream.
 fn check_modifiers(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
     let only_upstream = "only for routes with an upstream";
     if let Some(rewrite) = &route.rewrite {
         let at = format!("routes.{name}.rewrite");
-        if route.upstream.is_none() {
-            issues.push(Issue::new(&at, only_upstream));
+        if route.upstream.is_none() && route.files.is_none() {
+            issues.push(Issue::new(&at, "only for routes with an upstream or files"));
         }
         if rewrite.strip_prefix.is_none() && rewrite.add_prefix.is_none() {
             issues.push(Issue::new(&at, "set strip_prefix, add_prefix or both"));
@@ -927,7 +973,7 @@ mod tests {
         );
         assert_eq!(
             issues[0].message,
-            "set only one of upstream, redirect and respond"
+            "set only one of upstream, redirect, respond and files"
         );
         assert_eq!(
             issues[4].message,
@@ -935,7 +981,65 @@ mod tests {
         );
         assert_eq!(
             issues[6].message,
-            "set one of upstream, redirect and respond"
+            "set one of upstream, redirect, respond and files"
+        );
+    }
+
+    /// Files come from a directory, index files are plain file names, and a fallback or a page
+    /// for 404, not both, is the normal path of a file that is not hidden.
+    #[test]
+    fn checks_route_files() {
+        let config = parse(
+            r#"
+            version = 1
+            [routes.both]
+            files = { root = "dist", fallback = "/index.html", not_found = "/404.html" }
+            [routes.empty]
+            files = { root = "", index = ["", "a/b.html", ".index.html", "index.html"] }
+            [routes.fine]
+            files = { root = "/srv/site", index = [], fallback = "/app/index.html", precompressed = true }
+            rewrite = { strip_prefix = "/app" }
+            [routes.paths]
+            files = { root = "dist", fallback = "index.html" }
+            [routes.pages]
+            files = { root = "dist", not_found = "/errors/" }
+            [routes.odd]
+            files = { root = "dist", fallback = "/a/../index.html" }
+            [routes.hidden]
+            files = { root = "dist", not_found = "/.errors/404.html" }
+            "#,
+        );
+        let issues = errors(&config);
+        assert_eq!(
+            paths(&issues),
+            [
+                "routes.both.files",
+                "routes.empty.files.root",
+                "routes.empty.files.index[0]",
+                "routes.empty.files.index[1]",
+                "routes.empty.files.index[2]",
+                "routes.hidden.files.not_found",
+                "routes.odd.files.fallback",
+                "routes.pages.files.not_found",
+                "routes.paths.files.fallback",
+            ]
+        );
+        assert_eq!(issues[0].message, "set only one of fallback and not_found");
+        assert_eq!(
+            issues[2].message,
+            "must be a file name, without \"/\", that does not start with \".\""
+        );
+        assert_eq!(
+            issues[5].message,
+            "must not have a segment that starts with \".\": those files are never sent"
+        );
+        assert_eq!(
+            issues[6].message,
+            "must be written without %XX, \".\" or \"..\" segments and repeated slashes"
+        );
+        assert_eq!(
+            issues[7].message,
+            "must start with \"/\" and name a file, so not end with \"/\""
         );
     }
 
@@ -978,7 +1082,10 @@ mod tests {
             issues[2].message,
             "cannot be changed: it frames the message or belongs to the connection"
         );
-        assert_eq!(issues[5].message, "only for routes with an upstream");
+        assert_eq!(
+            issues[5].message,
+            "only for routes with an upstream or files"
+        );
         assert_eq!(issues[6].message, "set strip_prefix, add_prefix or both");
     }
 

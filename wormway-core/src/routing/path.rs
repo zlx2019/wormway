@@ -1,5 +1,5 @@
-//! Request paths: the normal form in which routes compare them, and the rewrites of the paths
-//! sent to upstreams.
+//! Request paths: the normal form in which routes compare them, the rewrites of the paths sent
+//! to upstreams, and the paths whose files are never sent.
 
 use std::borrow::Cow;
 
@@ -128,6 +128,13 @@ pub fn rewrite_path(path: &[u8], rewrite: &Rewrite) -> Vec<u8> {
     rewritten
 }
 
+/// Whether `path`, a normalized path, has a segment that starts with `.`, other than
+/// `.well-known`: routes with files never send those, such as `/.git/config` or `/.env`.
+pub fn is_hidden(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/')
+        .any(|segment| segment.starts_with(b".") && segment != b".well-known")
+}
+
 /// Percent-encodes the bytes of `path` that a URL path cannot hold as they are, `%` included, so
 /// that the result names exactly the bytes of `path`. Decoded slashes stay slashes.
 pub fn encode_path(path: &[u8]) -> String {
@@ -148,6 +155,29 @@ pub fn encode_path(path: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Segments that start with "." are hidden, except ".well-known".
+    #[test]
+    fn finds_hidden_segments() {
+        for path in [
+            "/.env",
+            "/.git/config",
+            "/a/.htpasswd",
+            "/.well-known/.secret",
+            "/a/.b/",
+        ] {
+            assert!(is_hidden(path.as_bytes()), "{path}");
+        }
+        for path in [
+            "/",
+            "/index.html",
+            "/a.b/c.",
+            "/.well-known/security.txt",
+            "/a/.well-known/x",
+        ] {
+            assert!(!is_hidden(path.as_bytes()), "{path}");
+        }
+    }
 
     /// Normalizes a path given as text.
     fn normal(path: &str) -> Cow<'_, [u8]> {

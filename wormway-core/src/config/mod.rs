@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use action::{Action, HeaderRules, Redirect, RedirectPart, Respond, Rewrite};
+pub use action::{Action, Files, HeaderRules, Redirect, RedirectPart, Respond, Rewrite};
 pub use auth::{
     ApiKeyAuth, ApiKeyHash, Consumer, InvalidApiKeyHash, InvalidPasswordHash, Jwt, JwtAlgorithm,
     PasswordHash, RouteAuth,

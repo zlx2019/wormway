@@ -10,12 +10,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::http::is_header_value;
 use super::{
-    Action, ByteSize, HeaderName, HeaderRules, Method, Name, RateLimit, Redirect, Respond, Rewrite,
-    RouteAuth, RouteTimeouts,
+    Action, ByteSize, Files, HeaderName, HeaderRules, Method, Name, RateLimit, Redirect, Respond,
+    Rewrite, RouteAuth, RouteTimeouts,
 };
 
-/// A rule of the HTTP listeners: the requests it matches go to its upstream, or get a redirect
-/// or a fixed response. Exactly one of `upstream`, `redirect` and `respond` is set.
+/// A rule of the HTTP listeners: the requests it matches go to its upstream, or get a redirect,
+/// a fixed response or files. Exactly one of `upstream`, `redirect`, `respond` and `files` is
+/// set.
 ///
 /// When several routes match a request, they are compared in this order, and the first
 /// difference decides:
@@ -51,7 +52,11 @@ pub struct Route {
     /// `{ status = 503, body = "down for maintenance" }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub respond: Option<Respond>,
-    /// Changes to the path of the requests sent to the upstream.
+    /// Files from a directory to answer the requests with, such as
+    /// `{ root = "dist", fallback = "/index.html" }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Files>,
+    /// Changes to the path of the requests sent to the upstream, or of the files looked up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite: Option<Rewrite>,
     /// Changes to the headers of the requests sent to the upstream. They come after the
@@ -95,13 +100,14 @@ pub struct Route {
 }
 
 impl Route {
-    /// Returns what the route does, or `None` unless exactly one of `upstream`, `redirect` and
-    /// `respond` is set, which validation rules out.
+    /// Returns what the route does, or `None` unless exactly one of `upstream`, `redirect`,
+    /// `respond` and `files` is set, which validation rules out.
     pub fn action(&self) -> Option<Action<'_>> {
-        match (&self.upstream, &self.redirect, &self.respond) {
-            (Some(upstream), None, None) => Some(Action::Upstream(upstream)),
-            (None, Some(redirect), None) => Some(Action::Redirect(redirect)),
-            (None, None, Some(respond)) => Some(Action::Respond(respond)),
+        match (&self.upstream, &self.redirect, &self.respond, &self.files) {
+            (Some(upstream), None, None, None) => Some(Action::Upstream(upstream)),
+            (None, Some(redirect), None, None) => Some(Action::Redirect(redirect)),
+            (None, None, Some(respond), None) => Some(Action::Respond(respond)),
+            (None, None, None, Some(files)) => Some(Action::Files(files)),
             _ => None,
         }
     }
@@ -657,7 +663,7 @@ mod tests {
     }
 
     /// Actions and modifiers are read, written back in the same form, and the action is the
-    /// one field of upstream, redirect and respond that is set.
+    /// one field of upstream, redirect, respond and files that is set.
     #[test]
     fn reads_and_writes_actions_and_modifiers() {
         let route: Route = toml::from_str(
@@ -693,6 +699,9 @@ mod tests {
         assert!(!redirect.compress());
         let both: Route = toml::from_str("upstream = \"api\"\nrespond = { status = 200 }").unwrap();
         assert_eq!(both.action(), None);
+        let both: Route =
+            toml::from_str("upstream = \"api\"\nfiles = { root = \"dist\" }").unwrap();
+        assert_eq!(both.action(), None);
         assert_eq!(Route::default().action(), None);
 
         let bad_value = r#"response_headers = { set = { "X-A" = "a\nb" } }"#;
@@ -701,6 +710,51 @@ mod tests {
             error.message().starts_with("invalid header value"),
             "{error}"
         );
+    }
+
+    /// Files are read and written back in the same form, with the defaults of the fields left
+    /// out.
+    #[test]
+    fn reads_and_writes_files() {
+        let route: Route = toml::from_str(r#"files = { root = "dist" }"#).unwrap();
+        let Some(Action::Files(files)) = route.action() else {
+            panic!("{:?}", route.action());
+        };
+        assert_eq!(files.root, std::path::Path::new("dist"));
+        assert_eq!(files.index(), ["index.html"]);
+        assert_eq!((&files.fallback, &files.not_found), (&None, &None));
+        assert!(!files.precompressed());
+        assert_eq!(
+            serde_json::to_string(&route).unwrap(),
+            r#"{"files":{"root":"dist"}}"#
+        );
+
+        let route: Route = toml::from_str(
+            r#"files = { root = "/srv/site", index = ["index.htm", "index.html"], not_found = "/404.html", precompressed = true }"#,
+        )
+        .unwrap();
+        let Some(Action::Files(files)) = route.action() else {
+            panic!("{:?}", route.action());
+        };
+        assert_eq!(files.index(), ["index.htm", "index.html"]);
+        assert_eq!(files.not_found.as_deref(), Some("/404.html"));
+        assert!(files.precompressed());
+        let json = serde_json::to_string(&route).unwrap();
+        assert_eq!(
+            json,
+            r#"{"files":{"root":"/srv/site","index":["index.htm","index.html"],"not_found":"/404.html","precompressed":true}}"#
+        );
+        assert_eq!(serde_json::from_str::<Route>(&json).unwrap(), route);
+        let toml = toml::to_string(&route).unwrap();
+        assert_eq!(toml::from_str::<Route>(&toml).unwrap(), route);
+
+        let none: Route = toml::from_str(r#"files = { root = "dist", index = [] }"#).unwrap();
+        let Some(Action::Files(files)) = none.action() else {
+            panic!("{:?}", none.action());
+        };
+        assert!(files.index().is_empty());
+        assert!(toml::from_str::<Route>(r#"files = { root = "dist", spa = true }"#).is_err());
+        assert!(toml::from_str::<Route>(r#"files = { index = [] }"#).is_err());
     }
 
     /// Limits are read and written back in the same form; sizes need a unit.

@@ -1,7 +1,8 @@
-//! What a route does with the requests it takes: forward them to an upstream, redirect them or
-//! answer them, and the changes made to requests and responses on the way.
+//! What a route does with the requests it takes: forward them to an upstream, redirect them,
+//! answer them or serve files, and the changes made to requests and responses on the way.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,8 @@ pub enum Action<'a> {
     Redirect(&'a Redirect),
     /// Answer it with a fixed response.
     Respond(&'a Respond),
+    /// Answer it with a file from a directory.
+    Files(&'a Files),
 }
 
 /// An answer that sends the client elsewhere.
@@ -100,8 +103,57 @@ pub struct Respond {
     pub body: String,
 }
 
-/// Changes to the path of the requests sent to the upstream. They apply to the normalized path,
-/// which is then encoded again; the query stays as it is.
+/// Files from a directory, as a web server sends them. The path of a request, after `rewrite`,
+/// names a file under `root`: `/css/site.css` is `css/site.css` in it. Paths with a segment that
+/// starts with `.`, such as `/.git/config` or `/.env`, have no file, except under `.well-known`.
+/// GET and HEAD requests only, with conditional and range requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Files {
+    /// The directory, relative to the configuration file unless absolute. Symbolic links in it
+    /// are followed, to anywhere.
+    pub root: PathBuf,
+    /// Files to try, in order, for a path that names a directory and ends with `/`. Default:
+    /// `["index.html"]`; `[]` for none. A path that names a directory without the `/` is
+    /// redirected to the path with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Vec<String>>,
+    /// A file under `root`, such as `"/index.html"`, sent with status 200 for paths that have
+    /// no file: the page of a single-page application, which routes them in the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    /// A file under `root`, such as `"/404.html"`, sent with status 404 for paths that have no
+    /// file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_found: Option<String>,
+    /// Send the copy of a file compressed ahead of time next to it, `site.css.br`,
+    /// `site.css.zst` or `site.css.gz`, to clients that accept Brotli, zstd or gzip, in this
+    /// order of preference. Default: `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precompressed: Option<bool>,
+}
+
+impl Files {
+    /// Default of `index`.
+    pub const DEFAULT_INDEX: &str = "index.html";
+
+    /// Returns the index files in effect.
+    pub fn index(&self) -> Vec<&str> {
+        match &self.index {
+            Some(index) => index.iter().map(String::as_str).collect(),
+            None => vec![Self::DEFAULT_INDEX],
+        }
+    }
+
+    /// Whether copies compressed ahead of time are sent.
+    pub fn precompressed(&self) -> bool {
+        self.precompressed.unwrap_or(false)
+    }
+}
+
+/// Changes to the path of the requests sent to the upstream, or of the files looked up. They
+/// apply to the normalized path, which is then encoded again; the query stays as it is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
