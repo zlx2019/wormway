@@ -1,6 +1,7 @@
 # Benchmarks
 
 How the performance of Wormway is measured, and the scripts that measure it against Nginx.
+The latest results are in [RESULTS.md](RESULTS.md).
 
 ## Method
 

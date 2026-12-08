@@ -73,7 +73,7 @@ target/release/wormway run -c wormway.toml
 | `wormway-*/` | 库 crate，每个一个目录：`wormway-core`（配置模型与路由匹配）、`wormway-runtime`（监听器、配置热更新与优雅关闭）、`wormway-gateway`（基于 Pingora 的 HTTP 网关：路由与负载均衡的上游）、`wormway-tls`（按客户端发送的主机名选择证书）、`wormway-acme`（从 Let's Encrypt 等 ACME 证书颁发机构申请证书，到期前自动续期）、`wormway-control`（SQLite 存储与配置版本、Admin API、Prometheus 指标、面板）。 |
 | `apps/wormway/` | `wormway` 二进制：`wormway run`（网关、Admin API 与面板）、`wormway check`（校验配置文件）、`wormway schema`，以及 `wormway config export` 和 `wormway config apply`（通过 Admin API 导出、应用运行中 Wormway 的动态配置）。 |
 | `ui/` | 面板（React 与 TypeScript）。Wormway 在 Admin API 地址的 `/ui/` 下提供面板，默认是 `http://127.0.0.1:9872/ui/`，登录时输入 Admin API 的 token。 |
-| `benches/` | 在一台 Linux 机器上与 Nginx 对比性能的方法，以及 `bench.py`：运行各个场景（请求速率、TLS 握手、WebSocket 与 keep-alive 连接的内存、配置热更新、CPU 采样）并记录测试环境。 |
+| `benches/` | 在一台 Linux 机器上与 Nginx 对比性能的方法，以及 `bench.py`：运行各个场景（请求速率、TLS 握手、WebSocket 与 keep-alive 连接的内存、配置热更新、CPU 采样）并记录测试环境；最近一次的结果见 `benches/RESULTS.md`。 |
 | `examples/` | 可以直接上手的配置，每个一个目录：`web-server` 像刚装好的 Nginx 一样，提供欢迎页和 404 页；`reverse-proxy` 为部署在两台机器上的应用提供 HTTPS（Let's Encrypt 证书），带健康检查与限流。 |
 | `wormway.example.toml` | 示例配置。 |
 | `wormway.schema.json` | 配置文件的 JSON Schema，由 `wormway schema` 生成。编辑器用它补全和校验，例如 VS Code 装上 Even Better TOML 后，示例开头的 `#:schema` 一行即可生效。 |
