@@ -34,7 +34,8 @@ The latest results are in [RESULTS.md](RESULTS.md).
 ## Scenarios
 
 The upstream is a separate Nginx that answers `ok` on `/` and 1 MiB on `/1m`, kept alive by
-both proxies. Both proxies leave their access logs off unless a scenario turns them on. Nginx
+both proxies. In scenario 11 the proxies send files themselves, from a directory of the run:
+Nginx with `sendfile`, as its default configuration has it. Both proxies leave their access logs off unless a scenario turns them on. Nginx
 sets the headers that Wormway tells every upstream about the client with: `X-Real-IP`,
 `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Request-Id`.
 
@@ -50,6 +51,7 @@ sets the headers that Wormway tells every upstream about the client with: `X-Rea
 | 8 | A configuration change every second, SIGHUP for both | 5000 per second for 40 seconds, against the same load without changes |
 | 9 | Where the CPU time goes, with `perf`: counters per request, then sampled call stacks | 10000 per second as in scenario 1, with one thread or worker and with one per CPU; skipped without `perf` |
 | 10 | Memory of 10000 idle keep-alive connections, each after one request | resident memory before and while they are held |
+| 11 | Files from a directory: a page of 2 KiB, then 1 MiB | the rates of scenarios 1 and 4 |
 
 A rate ladder stops at the first rate where the proxy falls more than 10% behind, p99 passes
 50 ms, or more than 1% of the requests fail.

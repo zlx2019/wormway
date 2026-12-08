@@ -301,7 +301,8 @@ class Work:
 
     def prepare(self) -> None:
         """Creates the directory, an ECDSA P-256 certificate for 127.0.0.1 signed by a CA of its
-        own, and the 1 MiB file."""
+        own, the 1 MiB file, and the files that the proxies send from `static/`: a page of 2 KiB and
+        a copy of the 1 MiB file."""
         (self.root / "data").mkdir(parents=True, exist_ok=True)
         if not self.path("cert.pem").exists():
             curve = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
@@ -318,6 +319,12 @@ class Work:
         large = self.root / "1m.bin"
         if not large.exists():
             large.write_bytes(os.urandom(1 << 20))
+        static = self.root / "static"
+        static.mkdir(exist_ok=True)
+        if not (static / "1m.bin").exists():
+            (static / "1m.bin").write_bytes(large.read_bytes())
+        page = "<!doctype html>\n<title>Wormway bench</title>\n" + "<p>A paragraph of the page.</p>\n" * 64
+        (static / "page.html").write_text(page[:2048])
 
     def path(self, name: str) -> Path:
         """A file of the run."""
@@ -395,6 +402,10 @@ def wormway_config(work: Work, settings: Settings) -> str:
     if "apikey" in settings.features:
         lines.append("auth = { api_key = true }")
     lines += [
+        "[routes.static]",
+        'match = { paths = ["/static/"] }',
+        f'files = {{ root = "{work.path("static")}" }}',
+        'rewrite = { strip_prefix = "/static" }',
         "[routes.ws]",
         'match = { paths = ["/ws"] }',
         'upstream = "ws"',
@@ -481,6 +492,11 @@ def nginx_proxy_config(work: Work, settings: Settings) -> str:
         "            proxy_next_upstream_tries 2;",
         f'            add_header X-Bench-Generation "{settings.generation}";',
         *(f"            {line}" for line in route_extra),
+        "        }",
+        # Files as Nginx sends them in its default configuration, with sendfile.
+        "        location /static/ {",
+        f"            alias {work.path('static')}/;",
+        "            sendfile on;",
         "        }",
         "        location /ws {",
         "            proxy_pass http://ws;",
@@ -819,6 +835,19 @@ def scenario_4(proxy: Proxy, run: Run) -> None:
            run.out(4, proxy))
 
 
+def scenario_11(proxy: Proxy, run: Run) -> None:
+    """Files from a directory: a page of 2 KiB, then 1 MiB, over HTTP/1.1."""
+    proxy.start(run.settings())
+    out = run.out(11, proxy)
+    print("   a page of 2 KiB", flush=True)
+    ladder(proxy, run.layout, Load(f"{HTTP}/static/page.html"),
+           rates([2000, 5000, 10000, 15000, 20000, 30000, 40000], [2000, 10000], run.options), run.options,
+           out / "page")
+    print("   1 MiB", flush=True)
+    ladder(proxy, run.layout, Load(f"{HTTP}/static/1m.bin", connections=16),
+           rates([50, 100, 200, 400, 800], [50, 200], run.options), run.options, out / "1m")
+
+
 def scenario_5(proxy: Proxy, run: Run) -> None:
     """Memory of idle WebSocket connections: the growth of the resident memory of the proxy."""
     upstream = Process("ws-upstream", run.layout.pin(run.layout.tools, [sys.executable, __file__, "ws-upstream",
@@ -1111,7 +1140,7 @@ def profile(proxy: Proxy, run: Run, settings: Settings, out: Path) -> None:
 
 
 SCENARIOS = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4, 5: scenario_5, 6: scenario_6,
-             7: scenario_7, 8: scenario_8, 9: scenario_9, 10: scenario_10}
+             7: scenario_7, 8: scenario_8, 9: scenario_9, 10: scenario_10, 11: scenario_11}
 
 
 # ---- Variants of Wormway alone ----
