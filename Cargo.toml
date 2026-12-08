@@ -42,8 +42,8 @@ http = "1.5.0"
 http-body-util = "0.1.5"
 hyper-rustls = { version = "0.27.7", default-features = false, features = ["aws-lc-rs", "http1", "rustls-platform-verifier", "tls12"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
-# ACME, with the key and CSR of each certificate (rcgen) and renewal information (time).
-instant-acme = { version = "0.8.5", features = ["rcgen", "time"] }
+# ACME, with renewal information (time). The key and CSR of each certificate come from rcgen.
+instant-acme = { version = "0.8.5", features = ["time"] }
 # JWTs of the authentication of routes, checked with aws-lc-rs like the rest of the cryptography.
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 metrics = "0.24.6"

@@ -44,7 +44,7 @@ fn pebble() -> Option<(String, PathBuf)> {
 }
 
 /// Pebble checks the HTTP-01 challenges of two host names through the gateway, then issues a
-/// certificate for both, which is presented and stored.
+/// certificate for both, which is presented and stored with its P-256 key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn issues_certificates_through_pebble() {
     let Some((directory, ca)) = pebble() else {
@@ -106,5 +106,7 @@ async fn issues_certificates_through_pebble() {
     let stored = stored.expect("stored certificate");
     assert_eq!(stored.directory, directory);
     assert_eq!(stored.domains, ["site.wormway.test", "www.wormway.test"]);
+    let key = rcgen::KeyPair::from_pem(&stored.key).expect("stored key");
+    assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
     assert_eq!(storage.accounts.lock().expect("lock").len(), 1);
 }

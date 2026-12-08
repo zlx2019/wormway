@@ -653,7 +653,7 @@ mod tests {
     /// Writes the public key of a new P-256 key pair to `file` in `dir`, and returns the key
     /// that signs.
     fn ec_key(dir: &Path, file: &str) -> EncodingKey {
-        let pair = rcgen::KeyPair::generate().unwrap();
+        let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         std::fs::write(dir.join(file), pair.public_key_pem()).unwrap();
         EncodingKey::from_ec_pem(pair.serialize_pem().as_bytes()).unwrap()
     }

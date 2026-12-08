@@ -7,6 +7,10 @@ use instant_acme::{
     Account, AuthorizationStatus, ChallengeType, Identifier, NewOrder, Order as AcmeOrder,
     OrderStatus, RetryPolicy,
 };
+use rcgen::{
+    CertificateParams, CertificateSigningRequest, DistinguishedName, KeyPair,
+    PKCS_ECDSA_P256_SHA256,
+};
 use wormway_core::config::AcmeChallenge;
 use wormway_tls::Challenges;
 
@@ -45,6 +49,8 @@ pub(crate) async fn issue(
         Some(Dns::Cloudflare { token }) => Some(Cloudflare::new(token)?),
         None => None,
     };
+    let (key, request) = certificate_request(&order.domains)
+        .map_err(|error| format!("cannot make the certificate request: {error}"))?;
     let identifiers: Vec<Identifier> = order
         .domains
         .iter()
@@ -61,6 +67,7 @@ pub(crate) async fn issue(
         order.challenge,
         dns.as_ref(),
         &mut published,
+        request.der(),
     )
     .await;
     for token in &published.tokens {
@@ -73,19 +80,35 @@ pub(crate) async fn issue(
             }
         }
     }
-    result
+    result.map(|chain| (chain, key.serialize_pem()))
 }
 
-/// Answers the challenges of `acme`, of kind `kind`, then gets the certificate. Publishes
-/// every answer before the certificate authority checks the first, since DNS records take a
-/// while to spread; `published` collects them to withdraw.
+/// Makes the private key of a certificate for `domains`, and the request that asks the
+/// certificate authority to sign it. The key is ECDSA P-256, which every client takes and which
+/// signs handshakes faster than P-384, the default of rcgen since 0.14.11.
+fn certificate_request(
+    domains: &[String],
+) -> Result<(KeyPair, CertificateSigningRequest), rcgen::Error> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let mut params = CertificateParams::new(domains)?;
+    // The certificate authority takes the names from the subject alternative names alone.
+    params.distinguished_name = DistinguishedName::new();
+    let request = params.serialize_request(&key)?;
+    Ok((key, request))
+}
+
+/// Answers the challenges of `acme`, of kind `kind`, then has the certificate authority sign
+/// `csr`, a certificate request in DER, and returns the chain as PEM. Publishes every answer
+/// before the certificate authority checks the first, since DNS records take a while to
+/// spread; `published` collects them to withdraw.
 async fn complete(
     acme: &mut AcmeOrder,
     challenges: &Challenges,
     kind: AcmeChallenge,
     dns: Option<&Cloudflare>,
     published: &mut Published,
-) -> Result<(String, String), String> {
+    csr: &[u8],
+) -> Result<String, String> {
     let kind = match kind {
         AcmeChallenge::Http01 => ChallengeType::Http01,
         AcmeChallenge::Dns01 => ChallengeType::Dns01,
@@ -148,15 +171,12 @@ async fn complete(
     if status != OrderStatus::Ready {
         return Err(failures(acme).await);
     }
-    let key = acme
-        .finalize()
+    acme.finalize_csr(csr)
         .await
         .map_err(|error| format!("cannot finalize the order: {}", reason(&error)))?;
-    let chain = acme
-        .poll_certificate(&POLL)
+    acme.poll_certificate(&POLL)
         .await
-        .map_err(|error| format!("cannot get the certificate: {}", reason(&error)))?;
-    Ok((chain, key))
+        .map_err(|error| format!("cannot get the certificate: {}", reason(&error)))
 }
 
 /// Returns why the challenges of `acme` failed, as the certificate authority tells.
@@ -174,5 +194,28 @@ async fn failures(acme: &mut AcmeOrder) -> String {
         "the order became invalid".to_owned()
     } else {
         format!("the check failed: {}", reasons.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key is ECDSA P-256 whatever the default of rcgen, and the request names every
+    /// domain.
+    #[test]
+    fn requests_p256_certificates() {
+        let domains = ["example.com".to_owned(), "*.example.com".to_owned()];
+        let (key, request) = certificate_request(&domains).unwrap();
+        let stored = KeyPair::from_pem(&key.serialize_pem()).unwrap();
+        assert_eq!(stored.algorithm(), &PKCS_ECDSA_P256_SHA256);
+        let der: &[u8] = request.der();
+        for domain in domains {
+            assert!(
+                der.windows(domain.len())
+                    .any(|bytes| bytes == domain.as_bytes()),
+                "{domain} is not in the request"
+            );
+        }
     }
 }
