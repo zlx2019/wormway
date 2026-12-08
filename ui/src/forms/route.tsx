@@ -342,7 +342,8 @@ function HeadersSetting() {
   )
 }
 
-/** What the route does: pass requests on to an upstream, redirect them, or answer them. */
+/** What the route does: pass requests on to an upstream, redirect them, answer them, or
+ * answer them with files. */
 function ActionSetting() {
   const { t } = useTranslation()
   const upstreams = useNames("upstreams")
@@ -352,16 +353,26 @@ function ActionSetting() {
       ? "redirect"
       : "respond" in draft
         ? "respond"
-        : "upstream"
+        : "files" in draft
+          ? "files"
+          : "upstream"
   /** Switches to another action, leaving out the settings of the others. */
   function choose(next: string) {
     update((current) => {
-      const rest = without(current, ["upstream", "redirect", "respond"])
+      const rest = without(current, [
+        "upstream",
+        "redirect",
+        "respond",
+        "files",
+      ])
       if (next === "redirect") {
         return { ...rest, redirect: { to: "https://{host}{uri}" } }
       }
       if (next === "respond") {
         return { ...rest, respond: { status: 200 } }
+      }
+      if (next === "files") {
+        return { ...rest, files: { root: "" } }
       }
       return rest
     })
@@ -375,6 +386,7 @@ function ActionSetting() {
           { value: "upstream", label: t("routes.toUpstream") },
           { value: "redirect", label: t("routes.redirect") },
           { value: "respond", label: t("routes.respond") },
+          { value: "files", label: t("routes.files") },
         ]}
         onChange={choose}
       />
@@ -408,6 +420,39 @@ function ActionSetting() {
             path="respond.body"
             label={t("routes.body")}
             multiline={true}
+          />
+        </>
+      )}
+      {action === "files" && (
+        <>
+          <TextSetting
+            path="files.root"
+            label={t("routes.root")}
+            hint={t("routes.rootHint")}
+            placeholder="dist"
+          />
+          <LinesSetting
+            path="files.index"
+            label={t("routes.index")}
+            hint={t("routes.indexHint")}
+            placeholder="index.html"
+          />
+          <TextSetting
+            path="files.fallback"
+            label={t("routes.fallback")}
+            hint={t("routes.fallbackHint")}
+            placeholder="/index.html"
+          />
+          <TextSetting
+            path="files.not_found"
+            label={t("routes.notFound")}
+            hint={t("routes.notFoundHint")}
+            placeholder="/404.html"
+          />
+          <SwitchSetting
+            path="files.precompressed"
+            label={t("routes.precompressed")}
+            hint={t("routes.precompressedHint")}
           />
         </>
       )}

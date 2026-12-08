@@ -86,14 +86,17 @@ function paths(route: JsonObject): string {
     .join(", ")
 }
 
-/** Shows what `route` does: the upstream it passes requests to, where it redirects them, or
- * the status it answers with. */
+/** Shows what `route` does: the upstream it passes requests to, where it redirects them, the
+ * status it answers with, or the directory of its files. */
 function action(route: JsonObject, t: TFunction): string {
   if (isObject(route.redirect)) {
     return `${t("routes.redirect")} ${String(route.redirect.to)}`
   }
   if (isObject(route.respond)) {
     return `${t("routes.respond")} ${String(route.respond.status)}`
+  }
+  if (isObject(route.files)) {
+    return `${t("routes.files")} ${String(route.files.root)}`
   }
   return typeof route.upstream === "string" ? `→ ${route.upstream}` : "—"
 }

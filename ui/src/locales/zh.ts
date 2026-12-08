@@ -184,6 +184,21 @@ export const zh: Messages = {
       "URL 或路径；{host} 代表请求的主机名，{uri} 代表请求的路径与查询串。",
     status: "状态码",
     body: "正文",
+    files: "静态文件",
+    root: "目录",
+    rootHint:
+      "相对配置文件所在目录。以「.」开头的路径段下的文件不会发出，.well-known 除外。",
+    index: "索引文件",
+    indexHint: "路径以 / 结尾时依次尝试。留空为 index.html。",
+    fallback: "回退页面",
+    fallbackHint:
+      "目录里的一个文件，如 /index.html：没有对应文件的路径都回答它，状态 200，用于单页应用。",
+    notFound: "404 页面",
+    notFoundHint:
+      "目录里的一个文件，如 /404.html：没有对应文件的路径都回答它，状态 404。与回退页面二选一。",
+    precompressed: "预压缩文件",
+    precompressedHint:
+      "客户端接受时，用 app.js.br、app.js.zst 或 app.js.gz 代替 app.js 发送。",
     auth: "鉴权",
     authHint: "请求必须出示某个调用方的凭据，否则返回 401。",
     basic: "Basic",

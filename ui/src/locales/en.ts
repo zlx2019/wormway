@@ -194,6 +194,21 @@ export const en = {
       "A URL or a path; {host} and {uri} stand for the host and for the path and query of the request.",
     status: "Status",
     body: "Body",
+    files: "Files",
+    root: "Directory",
+    rootHint:
+      "Relative to the configuration file. Files under a segment that starts with a dot are never sent, except under .well-known.",
+    index: "Index files",
+    indexHint: "Tried in order for a path that ends with /. Empty: index.html.",
+    fallback: "Fallback",
+    fallbackHint:
+      "A file in the directory, such as /index.html, sent with 200 for paths without a file: the page of a single-page application.",
+    notFound: "Page for 404",
+    notFoundHint:
+      "A file in the directory, such as /404.html, sent with 404 for paths without a file. Set this or the fallback.",
+    precompressed: "Precompressed copies",
+    precompressedHint:
+      "Send app.js.br, app.js.zst or app.js.gz in place of app.js to clients that accept them.",
     auth: "Authentication",
     authHint: "Requests must show the credentials of a consumer, or get 401.",
     basic: "Basic",
