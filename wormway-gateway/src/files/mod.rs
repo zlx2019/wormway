@@ -256,7 +256,9 @@ async fn send(session: &mut Session, route: &CompiledRoute, reply: Reply) -> pin
     if route.compress {
         compress::skip_unsuitable(session, &response);
     }
-    route.response_headers.apply(&mut response)?;
+    if takes_route_headers(reply.status) {
+        route.response_headers.apply(&mut response)?;
+    }
     let empty = matches!(reply.body, Body::Empty);
     session
         .write_response_header(Box::new(response), empty)
@@ -298,7 +300,8 @@ async fn stream(
     Ok(())
 }
 
-/// Answers with `status`, no content, `header` if any, and the response headers of `route`.
+/// Answers with `status`, no content, `header` if any, and the response headers of `route` if
+/// the status takes them.
 async fn answer(
     session: &mut Session,
     route: &CompiledRoute,
@@ -310,8 +313,18 @@ async fn answer(
     if let Some((name, value)) = header {
         response.insert_header(name, value)?;
     }
-    route.response_headers.apply(&mut response)?;
+    if takes_route_headers(status) {
+        route.response_headers.apply(&mut response)?;
+    }
     session
         .write_response_header(Box::new(response), true)
         .await
+}
+
+/// Whether a response of a route with files gets the response headers of the route: a file,
+/// part of one, the news that the client has it already, or the redirect of a directory, as
+/// with `add_header` of Nginx. Errors go without them, so that a cache time set for the files
+/// does not keep a 404 in browsers and caches.
+fn takes_route_headers(status: u16) -> bool {
+    matches!(status, 200 | 206 | 301 | 304)
 }

@@ -65,7 +65,9 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "HeaderRules::is_empty")]
     pub request_headers: HeaderRules,
     /// Changes to the headers of the responses, whether they come from the upstream or from the
-    /// route.
+    /// route. On a route with files, as with `add_header` of Nginx, only responses with status
+    /// 200, 206, 304 and the redirects of directories get them: a cache time set for the files
+    /// must not keep a 404 in browsers and caches.
     #[serde(default, skip_serializing_if = "HeaderRules::is_empty")]
     pub response_headers: HeaderRules,
     /// Compress responses with gzip, Brotli or zstd, the first that the client accepts, when

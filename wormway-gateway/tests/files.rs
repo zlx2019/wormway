@@ -292,13 +292,55 @@ async fn redirects_directories_to_their_slash() {
     let moved = get(web, "any", "/static").await;
     assert_eq!(moved.status, 301);
     assert_eq!(moved.header("location"), Some("/static/"));
-    // No index file in assets/: 404, with the headers of the route.
-    let missing = get(web, "any", "/static/").await;
-    assert_eq!(missing.status, 404);
-    assert_eq!(missing.header("cache-control"), Some("max-age=60"));
+    // No index file in assets/.
+    assert_eq!(get(web, "any", "/static/").await.status, 404);
     let script = get(web, "any", "/static/app.js").await;
     assert_eq!((script.status, script.text()), (200, SCRIPT));
-    assert_eq!(script.header("cache-control"), Some("max-age=60"));
+}
+
+/// A request of [`keeps_route_headers_to_files`], by method, path and headers, then the status of
+/// its answer and whether the answer has the headers of the route.
+type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], u16, bool);
+
+/// The response headers of a route with files go to the responses with a file, to 304 and to
+/// the redirects of directories, but not to errors, so that a cache time set for the files does
+/// not keep a 404; neither to the pages for 404, nor to the answers of limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_route_headers_to_files() {
+    let site = site();
+    let routes = r#"
+        [routes.site]
+        files = { root = "site", not_found = "/404.html" }
+        response_headers = { set = { "Cache-Control" = "max-age=60" } }
+        rate_limit = { requests = 7, per = "1h" }
+    "#;
+    let server = common::start(&format!("{WEB}{routes}"), site.path()).await;
+    let web = addr(&server, "web").await;
+    let page = get(web, "any", "/index.html").await;
+    let tag = page.header("etag").expect("entity tag");
+    let cases: [Case<'_>; 6] = [
+        ("GET", "/index.html", &[("if-none-match", tag)], 304, true),
+        ("GET", "/index.html", &[("range", "bytes=0-1")], 206, true),
+        ("GET", "/about", &[], 301, true),
+        ("GET", "/missing", &[], 404, false),
+        ("POST", "/index.html", &[], 405, false),
+        ("GET", "/index.html", &[("range", "bytes=999-")], 416, false),
+    ];
+    assert_eq!(page.header("cache-control"), Some("max-age=60"));
+    for (method, path, headers, status, cached) in cases {
+        let response = fetch(web, method, "any", path, headers).await;
+        assert_eq!(response.status, status, "{method} {path}");
+        let expected = cached.then_some("max-age=60");
+        assert_eq!(
+            response.header("cache-control"),
+            expected,
+            "{method} {path}"
+        );
+    }
+    // The eighth request is over the limit.
+    let limited = get(web, "any", "/index.html").await;
+    assert_eq!(limited.status, 429);
+    assert_eq!(limited.header("cache-control"), None);
 }
 
 /// Files under a segment that starts with `.` are never sent, except under `.well-known`; dot

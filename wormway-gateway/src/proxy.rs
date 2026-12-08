@@ -842,9 +842,10 @@ fn limit_rate(
 }
 
 /// Answers a request that the limits or the authentication of `route` turn away, with the
-/// header changes of the route, such as the CORS headers that let browsers read the answer, and
-/// with the ways to authenticate when credentials are missing or wrong. Pingora closes the
-/// connection afterwards if the request body is still coming, rather than reading it.
+/// header changes of the route, such as the CORS headers that let browsers read the answer,
+/// unless the route answers with files, and with the ways to authenticate when credentials are
+/// missing or wrong. Pingora closes the connection afterwards if the request body is still
+/// coming, rather than reading it.
 async fn turn_away(
     session: &mut Session,
     rejection: &Rejection,
@@ -863,7 +864,10 @@ async fn turn_away(
         }
         Rejection::Busy | Rejection::TooLarge | Rejection::Forbidden => {}
     }
-    route.response_headers.apply(&mut response)?;
+    // The header changes of a route with files are for its files.
+    if !matches!(route.handler, Handler::Files(_)) {
+        route.response_headers.apply(&mut response)?;
+    }
     session
         .write_response_header(Box::new(response), true)
         .await

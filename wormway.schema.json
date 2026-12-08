@@ -1132,7 +1132,7 @@
               "$ref": "#/definitions/HeaderRules"
             }
           ],
-          "description": "Changes to the headers of the responses, whether they come from the upstream or from the\nroute."
+          "description": "Changes to the headers of the responses, whether they come from the upstream or from the\nroute. On a route with files, as with `add_header` of Nginx, only responses with status\n200, 206, 304 and the redirects of directories get them: a cache time set for the files\nmust not keep a 404 in browsers and caches."
         },
         "rewrite": {
           "anyOf": [
