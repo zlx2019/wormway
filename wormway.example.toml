@@ -106,6 +106,19 @@ match = { paths = ["/maintenance"] }
 respond = { status = 503, body = "down for maintenance" }
 access_log = false                       # default true; leaves the route out of the access log
 
+# Or with files from a directory, as Nginx with root and try_files. The path of the request names
+# a file under root, which is relative to this file; a directory gets its index file when the
+# path ends with "/", or else a redirect to the path with it. Paths without a file get fallback
+# with 200, such as the page of a single-page application, or not_found with 404. precompressed
+# sends the .br, .zst or .gz copy next to a file to the clients that accept it. Files under a
+# segment that starts with "." are never sent, except under .well-known, and root may not hold
+# this file, the data directory or the access log. response_headers go to the files, 304 and
+# redirects, not to errors. rewrite = { strip_prefix = "/docs" } works as alias of Nginx.
+[routes.site]
+match = { hosts = ["www.example.com"] }
+files = { root = "dist", index = ["index.html"], fallback = "/index.html", precompressed = false }
+response_headers = { set = { "Cache-Control" = "no-cache" } }
+
 # Targets are IP addresses or host names, with a port. Host names are resolved on every change
 # and every 30 seconds after; each of their addresses becomes a target with the weight of the
 # name. A change with a name that does not resolve is rejected.

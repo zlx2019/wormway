@@ -1,0 +1,47 @@
+#:schema ../../wormway.schema.json
+# A single-page application, as Nginx with root and try_files would serve it: the built files in
+# dist/ next to this file, the paths of the application answered with its page, which routes them
+# in the browser, and /api/ passed on to its backend. Replace dist/ with the build of your
+# application and the target with the address of the backend, see README.md.
+#
+#   wormway run -c examples/frontend/wormway.toml
+#   curl http://127.0.0.1:8080/
+#
+# The settings live in this file: edit it and send SIGHUP to apply the changes. A new build needs
+# nothing: the files are looked up for each request.
+
+version = 1
+
+[config]
+source = "file"
+
+[listeners.web]
+listen = ["127.0.0.1:8080"]   # ["0.0.0.0:80"] to serve every address on the usual port
+protocol = "http"
+
+# The page of the application, for / and for every path without a file, such as
+# /settings/profile. A new build changes it, so browsers ask each time whether it changed, and get
+# 304 while it has not.
+[routes.app]
+files = { root = "dist", fallback = "/index.html" }
+compress = true
+response_headers = { set = { "Cache-Control" = "no-cache" } }
+
+# The built files have a hash in their names and never change: browsers keep them for a year. A
+# missing one gets 404, not the page, and without the cache time, so that a file deployed after
+# the page that names it still arrives. Copies compressed at build time, such as
+# app-3f2a9c.js.br, go to the browsers that accept them; without such copies, compress = true
+# compresses on the fly.
+[routes.assets]
+match = { paths = ["/assets/"] }
+files = { root = "dist", precompressed = true }
+compress = true
+response_headers = { set = { "Cache-Control" = "public, max-age=31536000, immutable" } }
+
+# The API of the application.
+[routes.api]
+match = { paths = ["/api/"] }
+upstream = "backend"
+
+[upstreams.backend]
+targets = ["127.0.0.1:3000"]

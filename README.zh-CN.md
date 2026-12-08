@@ -25,6 +25,7 @@
 
 - HTTP/1.1、TLS 上的 HTTP/2 与 h2c，WebSocket、gRPC 和 SSE（服务器推送事件）照常转发。
 - 按主机名（精确或通配）、路径（精确、前缀或正则）、方法和请求头路由；重定向、固定响应、路径重写、改写请求头与响应头、压缩。
+- 像 Nginx 一样直接发送目录里的文件，例如前端的构建产物：索引文件，单页应用的回退页面或 404 页面，条件请求与 Range 请求，预压缩文件。
 - 上游支持轮询、加权、最少连接和一致性哈希；可以用 HTTPS 与 HTTP/2 连接上游并校验其证书；超时、重试，以及主动与被动健康检查。
 - 证书来自文件（按客户端发送的主机名选择，不重启即可重新读取），或来自 Let's Encrypt 等 ACME 证书颁发机构（HTTP-01，或经 Cloudflare 的 DNS-01），到期前自动续期。
 - 按客户端、请求头或调用方限流，限制进行中的请求数与请求体大小；Basic、API Key 或 JWT 鉴权。
@@ -74,7 +75,7 @@ target/release/wormway run -c wormway.toml
 | `apps/wormway/` | `wormway` 二进制：`wormway run`（网关、Admin API 与面板）、`wormway check`（校验配置文件）、`wormway schema`，以及 `wormway config export` 和 `wormway config apply`（通过 Admin API 导出、应用运行中 Wormway 的动态配置）。 |
 | `ui/` | 面板（React 与 TypeScript）。Wormway 在 Admin API 地址的 `/ui/` 下提供面板，默认是 `http://127.0.0.1:9872/ui/`，登录时输入 Admin API 的 token。 |
 | `benches/` | 在一台 Linux 机器上与 Nginx 对比性能的方法，以及 `bench.py`：运行各个场景（请求速率、TLS 握手、WebSocket 与 keep-alive 连接的内存、配置热更新、CPU 采样）并记录测试环境；最近一次的结果见 `benches/RESULTS.md`。 |
-| `examples/` | 可以直接上手的配置，每个一个目录：`web-server` 像刚装好的 Nginx 一样，提供欢迎页和 404 页；`reverse-proxy` 为部署在两台机器上的应用提供 HTTPS（Let's Encrypt 证书），带健康检查与限流。 |
+| `examples/` | 可以直接上手的配置，每个一个目录：`web-server` 像刚装好的 Nginx 一样，提供欢迎页和 404 页；`reverse-proxy` 为部署在两台机器上的应用提供 HTTPS（Let's Encrypt 证书），带健康检查与限流；`frontend` 发送单页应用的构建产物，并把 `/api/` 转给后端。 |
 | `wormway.example.toml` | 示例配置。 |
 | `wormway.schema.json` | 配置文件的 JSON Schema，由 `wormway schema` 生成。编辑器用它补全和校验，例如 VS Code 装上 Even Better TOML 后，示例开头的 `#:schema` 一行即可生效。 |
 
