@@ -391,7 +391,11 @@ impl TcpService {
         match relay(&mut client.stream, upstream, idle, &measured).await {
             End::Finished | End::Stopped => None,
             End::Idle => Some("silent for too long".into()),
-            End::Client(error) => Some(format!("client: {error}").into()),
+            End::Client(error) => {
+                // What the client has sent is not all that it wanted to.
+                upstream.break_off();
+                Some(format!("client: {error}").into())
+            }
             End::Upstream(error) => Some(format!("upstream: {error}").into()),
         }
     }

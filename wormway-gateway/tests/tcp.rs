@@ -7,6 +7,7 @@ mod common;
 #[path = "common/log_file.rs"]
 mod log_file;
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -290,6 +291,47 @@ async fn passes_connections_on() {
         .await
         .expect("apply nothing");
     assert_eq!(exchange(open, "still here").await, "still here");
+}
+
+/// The upstream sees whether a client has finished or broken off, which means that what it sent
+/// is not all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tells_upstreams_when_clients_break_off() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let target = upstream.local_addr().expect("address");
+    let server = start(&format!(
+        r#"
+        [listeners.files]
+        listen = ["127.0.0.1:0"]
+        protocol = "tcp"
+        [routes.files]
+        listeners = ["files"]
+        upstream = "files"
+        [upstreams.files]
+        targets = ["{target}"]
+        "#
+    ))
+    .await;
+    let files = addr(&server, "files").await;
+    for breaks_off in [false, true] {
+        let mut client = TcpStream::connect(files).await.expect("connect");
+        client.write_all(b"half of it").await.expect("send");
+        let (mut stream, _) = in_time(upstream.accept()).await.expect("accept");
+        let mut read = [0; 10];
+        in_time(stream.read_exact(&mut read)).await.expect("data");
+        if breaks_off {
+            client.set_zero_linger().expect("linger");
+        }
+        drop(client);
+        let end = in_time(stream.read(&mut read)).await;
+        let end = end.map_err(|error| error.kind());
+        let expected = if breaks_off {
+            Err(ErrorKind::ConnectionReset)
+        } else {
+            Ok(0)
+        };
+        assert_eq!(end, expected);
+    }
 }
 
 /// TLS that is passed on goes to the upstream that the host name belongs to, which answers with

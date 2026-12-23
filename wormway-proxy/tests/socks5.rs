@@ -5,10 +5,11 @@ mod common;
 #[path = "../../wormway-gateway/tests/common/log_file.rs"]
 mod log_file;
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::common::{LIMIT, addr, apply, closed, connect, consumer, echo, exchange, rest, start};
 use crate::log_file::LogFile;
@@ -128,6 +129,26 @@ async fn connects_consumers() {
         );
         assert!(line["error"].is_null() && line["route"].is_null(), "{line}");
     }
+}
+
+/// A server sees it when a client breaks off, so that it does not take what came for all of it.
+#[tokio::test]
+async fn tells_servers_when_clients_break_off() {
+    let dir = tempfile::tempdir().expect("directory");
+    let server = start(&config("private_networks = true", ""), dir.path(), None).await;
+    let proxy = addr(&server, "socks").await;
+    let destination = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let request = by_address(destination.local_addr().expect("address"));
+    let (mut client, reply) = ask(proxy, &request).await;
+    assert_eq!(reply, 0);
+    client.write_all(b"half of it").await.expect("send");
+    let (mut stream, _) = destination.accept().await.expect("accept");
+    assert_eq!(exchange(&mut stream, b"", 10).await, b"half of it");
+    client.set_zero_linger().expect("linger");
+    drop(client);
+    let end = tokio::time::timeout(LIMIT, stream.read(&mut [0])).await;
+    let error = end.expect("in time").expect_err("no end like any other");
+    assert_eq!(error.kind(), ErrorKind::ConnectionReset);
 }
 
 /// The messages may come in any pieces, all at once with what is for the destination, or byte by

@@ -58,6 +58,10 @@ impl Tunnel {
             end = relay(&mut self.client, &mut self.upstream, idle, tally) => end,
             reason = tally.ended() => return Some(reason.into()),
         };
+        if matches!(end, End::Client(_)) {
+            // What the client has sent is not all that it wanted to.
+            self.upstream.break_off();
+        }
         match end {
             End::Finished => None,
             End::Stopped => Some(USED_UP.into()),

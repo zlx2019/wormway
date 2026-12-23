@@ -36,6 +36,15 @@ impl Stream {
     pub fn boxed(stream: impl Duplex + 'static) -> Self {
         Self::Boxed(Box::new(stream))
     }
+
+    /// Has the connection break off when it is dropped, if it is one over TCP: the other side sees
+    /// that something is missing, rather than an end like any other.
+    pub fn break_off(&self) {
+        if let Self::Tcp(stream) = self {
+            // One that is gone already needs nothing.
+            let _ = stream.set_zero_linger();
+        }
+    }
 }
 
 impl From<TcpStream> for Stream {
