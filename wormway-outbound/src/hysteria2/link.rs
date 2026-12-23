@@ -1,11 +1,9 @@
 //! A connection to a server that speaks Hysteria 2. It carries whatever goes there: a stream for
 //! each connection to a destination, and the datagrams of all clients.
 
-use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -18,11 +16,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use wormway_core::config::Transport;
-use wormway_protocols::hysteria2::{HOST, PATH, Piece, SIGNED_IN, SignIn, Welcome};
+use wormway_protocols::hysteria2::{HOST, PATH, SIGNED_IN, SignIn, Welcome};
 use wormway_quic::{Salamander, Socket, Speed, Stream};
-use wormway_runtime::{Inbox, Reader, open_datagrams};
+use wormway_runtime::open_datagrams;
 
 use super::Outcome;
+use super::session::Inboxes;
 use crate::datagrams;
 use crate::dial::race;
 use crate::error::ConnectError;
@@ -76,10 +75,8 @@ pub(crate) struct Link {
     replaced: OnceLock<Instant>,
     /// Who uses it.
     users: Mutex<Users>,
-    /// Where datagrams go that come in, by the numbers of their sessions.
-    inboxes: Mutex<HashMap<u32, Arc<Inbox<()>>>>,
-    /// The number of the next session.
-    next: AtomicU32,
+    /// Where datagrams go that come in.
+    inboxes: Arc<Inboxes>,
 }
 
 /// Who uses a link.
@@ -121,6 +118,11 @@ impl Link {
     /// Returns the connection.
     pub(super) fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    /// Returns where the datagrams of its sessions come in.
+    pub(super) fn inboxes(&self) -> &Arc<Inboxes> {
+        &self.inboxes
     }
 
     /// Whether the server takes datagrams.
@@ -173,28 +175,6 @@ impl Link {
             self.retire();
         }
         opened
-    }
-
-    /// Returns the number for a new session, and where its datagrams come in until
-    /// [`Link::forget`].
-    pub(super) fn expect_datagrams(&self) -> (u32, Reader<()>) {
-        let (number, inbox) = (self.next.fetch_add(1, Ordering::Relaxed), Arc::default());
-        lock(&self.inboxes).insert(number, Arc::clone(&inbox));
-        (number, Reader::new(inbox))
-    }
-
-    /// Drops whatever else comes in for the session with this `number`.
-    pub(super) fn forget(&self, number: u32) {
-        lock(&self.inboxes).remove(&number);
-    }
-
-    /// Leaves a `datagram` that has come in for its session, if there still is one.
-    fn sort(&self, datagram: &[u8]) {
-        if let Some(piece) = Piece::read(datagram)
-            && let Some(inbox) = lock(&self.inboxes).get(&piece.session)
-        {
-            inbox.put(&(), datagram);
-        }
     }
 }
 
@@ -274,8 +254,7 @@ async fn connect(
                 count: 0,
                 takes_more: true,
             }),
-            inboxes: Mutex::default(),
-            next: AtomicU32::new(1),
+            inboxes: Arc::default(),
         }),
         http,
         speed,
@@ -402,7 +381,7 @@ impl Keeper {
         let ended = loop {
             tokio::select! {
                 received = link.connection.read_datagram() => match received {
-                    Ok(datagram) => link.sort(&datagram),
+                    Ok(datagram) => link.inboxes.sort(&datagram),
                     Err(error) => break error.to_string(),
                 },
                 error = &mut http => break error.to_string(),
