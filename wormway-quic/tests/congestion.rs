@@ -105,43 +105,65 @@ async fn tells_losses_apart() {
     }
 }
 
-/// Answers that come together do not make it look as if there was more room, or less.
+/// Answers that come together do not make it look as if there was more room, or less, also when they
+/// do so much less often than a round trip takes.
 #[tokio::test(start_paused = true)]
 async fn copes_with_answers_that_come_together() {
-    for (rtt, together) in [(50, 20), (20, 30)] {
-        let down = Line {
-            together: Duration::from_millis(together),
-            ..line(20.0, rtt, 2.0, 0.0)
-        };
-        let measured = send(down, ours, 5 * SECOND, 8 * SECOND).await;
+    for (rtt, both_ways, together) in [
+        (50, true, 20),
+        (20, true, 30),
+        (5, false, 20),
+        (10, false, 50),
+        (30, false, 100),
+    ] {
+        fastrand::seed(7);
+        let line = line(20.0, rtt, 5.0, 0.0);
+        let together = Duration::from_millis(together);
+        let batched = Line { together, ..line };
+        let down = if both_ways { batched } else { line };
+        let pair = Pair::connect(down, back(batched), ours()).await;
+        pair.flood();
+        let mut stream = pair.client.accept_uni().await.unwrap();
+        pair.measure(&mut stream, 5 * SECOND).await.unwrap();
+        let measured = pair.measure(&mut stream, 8 * SECOND).await.unwrap();
+        let measured = measured.of(down.speed);
         assert!(
             measured.speed > 0.85 && measured.loss < 0.02,
-            "{measured:?}"
+            "{rtt} ms, {together:?}: {measured:?}"
         );
     }
 }
 
-/// When a line becomes faster or slower, so does what is sent, within a few seconds.
+/// When a line becomes faster, slower or longer, so does what is sent, within a few seconds.
 #[tokio::test(start_paused = true)]
 async fn follows_changes() {
-    for (before, after) in [(20.0, 4.0), (4.0, 20.0)] {
+    for (before, after, wait) in [
+        ((20.0, 100), (4.0, 100), 4),
+        ((4.0, 100), (20.0, 100), 4),
+        // Nearly everything gets lost at first.
+        ((50.0, 100), (2.0, 100), 2),
+        // It takes ten seconds until the round trips of before mean nothing.
+        ((20.0, 20), (20.0, 200), 15),
+    ] {
         fastrand::seed(7);
-        let [first, then] = [before, after].map(|megabits| line(megabits, 100, 1.0, 0.0));
+        let [first, then] = [before, after].map(|(megabits, rtt)| line(megabits, rtt, 1.0, 0.0));
         let pair = Pair::connect(first, back(first), ours()).await;
         pair.flood();
         let mut stream = pair.client.accept_uni().await.unwrap();
         pair.measure(&mut stream, 5 * SECOND).await.unwrap();
         pair.change(then);
-        pair.measure(&mut stream, 4 * SECOND).await.unwrap();
+        pair.measure(&mut stream, wait * SECOND).await.unwrap();
         let measured = pair.measure(&mut stream, 5 * SECOND).await.unwrap();
         let measured = measured.of(then.speed);
-        assert!(measured.speed > 0.85, "{before} -> {after}: {measured:?}");
-        assert!(measured.loss < 0.03, "{before} -> {after}: {measured:?}");
+        assert!(
+            measured.speed > 0.85 && measured.loss < 0.03,
+            "{before:?} -> {after:?}: {measured:?}"
+        );
     }
 }
 
 /// Connections that share a line all get something, those that come later and those that do it in
-/// another way too.
+/// another way too, and not much gets lost.
 #[tokio::test(start_paused = true)]
 async fn shares_lines() {
     let cubic: Factory = || Arc::new(CubicConfig::default());
@@ -168,6 +190,7 @@ async fn shares_lines() {
             if counts {
                 assert!(one.speed.min(two.speed) > least, "{name}: {one:?} {two:?}");
                 assert!(one.speed + two.speed > 0.9, "{name}: {one:?} {two:?}");
+                assert!(one.loss < 0.03, "{name}: {one:?}");
             }
         }
     }

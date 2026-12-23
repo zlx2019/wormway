@@ -87,7 +87,7 @@ impl Controller for Sender {
     /// Counts what leaves.
     fn on_sent(&mut self, now: Instant, bytes: u64, _: u64) {
         self.bbr.departs(now, self.pace.in_flight);
-        self.pace.sent(bytes);
+        self.pace.sent(now, bytes);
     }
 
     /// Counts what has arrived.
@@ -105,8 +105,8 @@ impl Controller for Sender {
     }
 
     /// Lets out as much as is due by now.
-    fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, _: Option<u64>) {
-        self.bbr.go_on(now, in_flight, app_limited);
+    fn on_end_acks(&mut self, now: Instant, in_flight: u64, idle: bool, _: Option<u64>) {
+        self.bbr.go_on(now, in_flight, idle);
         let speed = match self.speed.fixed() {
             0 => self.bbr.speed(self.mtu),
             fixed => Some(self.brutal.speed(now, fixed, self.mtu)),
@@ -118,7 +118,8 @@ impl Controller for Sender {
         self.speed.room.store(room, Ordering::Relaxed);
         self.is_paced = speed.is_some();
         let speed = speed.unwrap_or_default();
-        self.pace.arrived(now, in_flight, speed, self.rtt, self.mtu);
+        let line = (self.rtt, self.mtu);
+        self.pace.arrived(now, in_flight, idle, speed, line);
     }
 
     /// Counts what got lost.
