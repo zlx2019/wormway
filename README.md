@@ -25,21 +25,27 @@ The gateway is done; the proxy protocols, the forward proxy and the reverse tunn
 started. `wormway run` is a reverse proxy that can stand in for Nginx in front of a few sites:
 
 - HTTP/1.1, HTTP/2 over TLS and h2c, with WebSocket, gRPC and server-sent events passed through.
-- Routes by host name (exact or wildcard), path (exact, prefix or regular expression), method and
-  headers; redirects, fixed responses, path rewrites, header changes and compression.
+- Routes by host name (exact or wildcard), path (exact, prefix or regular expression), method,
+  headers, query and client address; redirects, fixed responses, path rewrites, header changes
+  with placeholders for what the request holds, compression, and error pages of your own.
 - Files from a directory, as Nginx serves a frontend: index files, the page of a single-page
   application or a page for 404, conditional and range requests, and copies compressed ahead of
   time.
-- Upstreams with round robin, weights, least connections or consistent hashing; HTTPS and HTTP/2
-  to them, with their certificates checked; timeouts, retries, and active and passive health
-  checks.
+- Upstreams over TCP or Unix sockets, with round robin, weights, least connections or consistent
+  hashing, backups and limits per target; HTTPS and HTTP/2 to them, with their certificates
+  checked; timeouts, retries, active and passive health checks, and splits by weight between
+  upstreams.
 - Certificates from files, picked by the host name that clients send and read again without a
   restart, or from Let's Encrypt and other ACME authorities (HTTP-01, or DNS-01 through
   Cloudflare), renewed before they expire.
-- Rate limits by client, header or consumer, limits on requests in progress and body sizes;
-  authentication with Basic, API keys or JWTs.
-- Access logs (JSON, or the combined format of Nginx), Prometheus metrics, and the traffic of the
-  last minute in the dashboard.
+- The address of the client behind load balancers and CDNs, from `X-Forwarded-For`, another header
+  or the PROXY protocol, and access rules by address.
+- Limits on the rate of requests, on requests in progress, on body sizes and on the speed of
+  responses, by client, header or consumer.
+- Authentication with Basic, API keys, JWTs or client certificates (mutual TLS), or through a
+  service such as Authelia, Authentik or oauth2-proxy.
+- Access logs (JSON, the combined format of Nginx, or a line of your own), Prometheus metrics, and
+  the traffic of the last minute in the dashboard.
 - Settings in a TOML file, or kept in SQLite with a version for each change and rollbacks: change
   them through the Admin API, the dashboard or `wormway config apply`, without dropping
   connections.
