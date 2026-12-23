@@ -4,15 +4,14 @@
 
 use std::time::{Duration, Instant};
 
-/// The fewest packets that may be on their way: enough for the other side to answer at once.
-const MIN_PACKETS: u64 = 4;
 /// Packets leave together that are due within this time, as far as [`BATCH`] allows, since that is
 /// much less work than sending one by one.
 const TOGETHER: Duration = Duration::from_millis(1);
 /// The fewest and the most packets that are held back so that they leave together.
 const BATCH: (u64, u64) = (2, 10);
-/// A pause that others make before they answer, at least, which must not slow anything down.
-const PAUSE: Duration = Duration::from_millis(25);
+/// The longest pause that others make before they answer, as nearly all do for a single packet, with
+/// some time for them to notice that it is over. It must not slow anything down.
+const PAUSE: Duration = Duration::from_millis(40);
 
 /// Keeps what is sent to a speed.
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,13 +58,22 @@ impl Pace {
         self.in_flight = self.in_flight.saturating_sub(bytes);
     }
 
-    /// Returns how much may be on its way in packets of `mtu` bytes.
+    /// Returns how much may be on its way in packets of `mtu` bytes. There always is one, whose
+    /// answer lets the next ones out.
     pub(super) fn window(&self, mtu: u64) -> u64 {
-        let credit = if self.credit < self.batch {
+        // Hardly anything is left that would come back and let the others out.
+        let is_drained = self.in_flight < BATCH.0 * mtu;
+        let batch = if is_drained {
+            (BATCH.0 * mtu) as f64
+        } else {
+            self.batch
+        };
+        let credit = if self.credit < batch {
             0
         } else {
             self.credit as u64
         };
-        (self.in_flight + credit).max(MIN_PACKETS * mtu)
+        // One more byte than that, or quinn keeps it back.
+        (self.in_flight + credit).max(mtu + 1)
     }
 }

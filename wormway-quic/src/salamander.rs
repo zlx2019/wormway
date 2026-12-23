@@ -85,9 +85,12 @@ mod tests {
             assert_eq!(&sealed[..5], b"front");
             let sealed = &mut sealed[5..];
             assert_eq!(sealed.len(), Salamander::OVERHEAD + length);
-            assert_ne!(sealed, again);
-            assert_ne!(sealed[SALT..], datagram);
-            assert_ne!(others.open(&mut again).unwrap(), datagram);
+            // A single byte may well look the same.
+            if length > 1 {
+                assert_ne!(sealed, again);
+                assert_ne!(sealed[SALT..], datagram);
+                assert_ne!(others.open(&mut again).unwrap(), datagram);
+            }
             assert_eq!(ours.open(sealed).unwrap(), datagram);
         }
         for length in 0..=SALT {

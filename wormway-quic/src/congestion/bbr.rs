@@ -44,6 +44,9 @@ const SHARED_ROOM: f64 = 1.25;
 const CROWDED: (f64, f64) = (0.02, 1.25);
 /// For how many rounds that counts.
 const CROWDED_ROUNDS: u64 = 10;
+/// What may be on its way on any line, however short that is, so that both sides have something to
+/// do: as much as leaves in this time, and at most so many bytes.
+const WORK: (Duration, f64) = (Duration::from_millis(3), 3.0 * 65536.0);
 /// How much there is on its way when it sends little.
 const LITTLE: f64 = 0.5;
 /// A little less than what has room, so that queues become shorter.
@@ -240,15 +243,23 @@ impl Bbr {
         })
     }
 
+    /// Returns how much may always be on its way, in packets of `mtu` bytes: enough for the other side
+    /// to answer at once.
+    pub(super) fn least(mtu: u64) -> u64 {
+        MIN_PACKETS * mtu
+    }
+
     /// Returns how much may be on its way, in packets of `mtu` bytes.
     pub(super) fn window(&self, mtu: u64) -> u64 {
         let (room, burst) = (self.room(), self.burst.highest.get());
+        let (time, most) = WORK;
+        let work = (self.speed.get() * time.as_secs_f64()).min(most);
         let (window, fewest) = match self.phase {
-            Phase::Growing { .. } => (room * FASTER + burst, FIRST_PACKETS),
+            Phase::Growing { .. } => ((room * FASTER + burst).max(work), FIRST_PACKETS),
             Phase::Draining | Phase::Steady { .. } => {
                 let is_crowded = self.round < self.crowded;
                 let factor = if is_crowded { SHARED_ROOM } else { ROOM };
-                (room * factor + burst, MIN_PACKETS)
+                ((room * factor + burst).max(work), MIN_PACKETS)
             }
             Phase::Quiet { .. } => (room * LITTLE, MIN_PACKETS),
         };
@@ -380,5 +391,48 @@ impl Bbr {
                 _ => {}
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How long packets are.
+    const MTU: u64 = 1200;
+
+    /// Returns how much may be on its way once a packet has left every `step` for a while, each of
+    /// which arrives `way` later.
+    fn window(step: Duration, way: Duration) -> u64 {
+        let (mut bbr, began, mut in_flight) = (Bbr::new(), Instant::now(), 0);
+        let both = |packet| {
+            let departed = began + step * packet;
+            [(departed, None), (departed + way, Some(departed))]
+        };
+        let mut events: Vec<_> = (0..1000).flat_map(both).collect();
+        events.sort();
+        for (now, arrives) in events {
+            if let Some(departed) = arrives {
+                in_flight -= MTU;
+                bbr.arrive(now, departed, MTU);
+                bbr.go_on(now, in_flight, false);
+            } else {
+                bbr.departs(now, in_flight);
+                in_flight += MTU;
+            }
+        }
+        assert!(matches!(bbr.phase, Phase::Steady { .. }), "{bbr:?}");
+        bbr.window(MTU)
+    }
+
+    /// However short the way is, enough may be on it for both sides to have something to do, which is
+    /// little on a slow line.
+    #[test]
+    fn keeps_both_sides_busy() {
+        let [fast, slow] = [(12, 50), (1200, 1250)].map(|(step, way)| {
+            let [step, way] = [step, way].map(Duration::from_micros);
+            window(step, way)
+        });
+        assert_eq!((fast, slow), (WORK.1 as u64, MIN_PACKETS * MTU));
     }
 }

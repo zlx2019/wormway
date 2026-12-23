@@ -26,6 +26,8 @@ const FIRST_RTT: Duration = Duration::from_millis(100);
 pub struct Speed {
     /// The bytes per second that it was told, or zero.
     fixed: AtomicU64,
+    /// How many bytes may be on their way at once.
+    room: AtomicU64,
 }
 
 impl Speed {
@@ -38,6 +40,12 @@ impl Speed {
     /// Returns the bytes per second that the connection was told to send, or zero.
     pub fn fixed(&self) -> u64 {
         self.fixed.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many bytes may be on their way at once to get this fast, as far as is known. To
+    /// keep more than twice as many for the connection helps nobody.
+    pub fn room(&self) -> u64 {
+        self.room.load(Ordering::Relaxed)
     }
 }
 
@@ -103,6 +111,11 @@ impl Controller for Sender {
             0 => self.bbr.speed(self.mtu),
             fixed => Some(self.brutal.speed(now, fixed, self.mtu)),
         };
+        let room = match (self.speed.fixed(), speed) {
+            (0, _) | (_, None) => self.bbr.window(self.mtu),
+            (_, Some(speed)) => (speed * self.rtt.as_secs_f64()) as u64,
+        };
+        self.speed.room.store(room, Ordering::Relaxed);
         self.is_paced = speed.is_some();
         let speed = speed.unwrap_or_default();
         self.pace.arrived(now, in_flight, speed, self.rtt, self.mtu);
@@ -124,7 +137,8 @@ impl Controller for Sender {
     fn window(&self) -> u64 {
         let due = self.pace.window(self.mtu);
         match (self.speed.fixed(), self.is_paced) {
-            (0, true) => due.min(self.bbr.window(self.mtu)),
+            // It needs a few to find out anything.
+            (0, true) => due.max(Bbr::least(self.mtu)).min(self.bbr.window(self.mtu)),
             (0, false) => self.bbr.window(self.mtu),
             _ => due,
         }

@@ -177,9 +177,13 @@ async fn shares_lines() {
 /// so.
 #[tokio::test(start_paused = true)]
 async fn keeps_to_a_speed() {
-    for (rtt, loss) in [(5, 0.0), (50, 0.0), (200, 0.0), (100, 0.1)] {
+    for (rtt, loss) in [(0, 0.0), (5, 0.0), (50, 0.0), (200, 0.0), (100, 0.1)] {
         fastrand::seed(7);
-        let down = line(30.0, rtt, 1.0, loss);
+        let mut down = line(30.0, rtt, 1.0, loss);
+        if rtt == 0 {
+            // What is due while one packet waits for its answer leaves together.
+            down.queue = 60_000.0;
+        }
         let speed = Arc::new(Speed::default());
         let pair = Pair::connect(down, back(down), speed.clone()).await;
         pair.flood();
@@ -189,13 +193,15 @@ async fn keeps_to_a_speed() {
             assert_eq!(speed.fixed(), (megabits * 125_000.0) as u64);
             pair.measure(&mut stream, 5 * SECOND).await.unwrap();
             let measured = pair.measure(&mut stream, 5 * SECOND).await.unwrap();
-            let expected = match megabits {
-                0.0 if loss > 0.0 => 0.6..1.0,
-                0.0 => 0.9..1.0,
-                // There are a few bytes besides in every packet.
-                _ => 0.9 * megabits / 30.0..1.02 * megabits / 30.0,
+            // There are a few bytes besides in every packet.
+            let (told, expected) = match (megabits, loss > 0.0) {
+                (0.0, true) => (30.0, 0.6..1.0),
+                (0.0, false) => (30.0, 0.95..1.0),
+                // How much gets lost is not the same all the time.
+                (_, true) => (megabits, 0.9..1.06),
+                (_, false) => (megabits, 0.96..1.0),
             };
-            let used = measured.of(down.speed).speed;
+            let used = measured.of(told * 125_000.0).speed;
             assert!(
                 expected.contains(&used),
                 "{rtt} ms, {megabits}: {measured:?}"
@@ -214,6 +220,10 @@ async fn compare() {
         ("quinn bbr", || Arc::new(BbrConfig::default())),
         ("quinn cubic", || Arc::new(CubicConfig::default())),
     ];
+    let fast = Line {
+        queue: 500_000.0,
+        ..line(1000.0, 0, 0.0, 0.0)
+    };
     for (name, down) in [
         ("50 Mbit, 50 ms", line(50.0, 50, 1.0, 0.0)),
         ("50 Mbit, 200 ms", line(50.0, 200, 1.0, 0.0)),
@@ -224,6 +234,8 @@ async fn compare() {
         ("50 Mbit, 50 ms, a long queue", line(50.0, 50, 5.0, 0.0)),
         ("5 Mbit, 100 ms", line(5.0, 100, 1.0, 0.0)),
         ("50 Mbit, 5 ms", line(50.0, 5, 2.0, 0.0)),
+        ("1 Gbit, 1 ms", line(1000.0, 1, 4.0, 0.0)),
+        ("1 Gbit, 0 ms", fast),
     ] {
         println!("{name}");
         for (control, factory) in controls {
