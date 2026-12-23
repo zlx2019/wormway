@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::net::SocketAddr as UnixAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -31,7 +31,8 @@ use wormway_core::config::{
 };
 use wormway_outbound::{ConnectError, Destination, Failure, Host, Kind, Outbound};
 use wormway_runtime::{
-    Counted, Endpoint, Stream, TargetReport, TargetState, UpstreamReport, keep_alive, relay,
+    Counted, Endpoint, Stream, TargetReport, TargetState, UpstreamReport, keep_alive,
+    open_datagrams, relay,
 };
 
 use crate::changes;
@@ -312,16 +313,7 @@ impl Connect {
 
     /// Opens a UDP socket for datagrams to and from `target` only.
     fn open_datagrams(&self, target: &SocketAddr) -> io::Result<UdpSocket> {
-        let any = if target.is_ipv4() {
-            IpAddr::from(Ipv4Addr::UNSPECIFIED)
-        } else {
-            IpAddr::from(Ipv6Addr::UNSPECIFIED)
-        };
-        let source = SocketAddr::new(self.source(target).unwrap_or(any), 0);
-        let socket = std::net::UdpSocket::bind(source)?;
-        socket.set_nonblocking(true)?;
-        socket.connect(target)?;
-        UdpSocket::from_std(socket)
+        open_datagrams(*target, self.source(target))
     }
 
     /// Returns where to connect to `target` from, if the upstream says so.

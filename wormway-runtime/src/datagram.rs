@@ -104,6 +104,18 @@ pub fn connect_datagrams(socket: &UdpSocket, peer: SocketAddr) -> io::Result<()>
     SockRef::from(socket).connect(&peer.into())
 }
 
+/// Opens a socket for datagrams to and from `peer` only, at the address `local` if set. There may
+/// be one for every datagram, so this does no more than it has to: connecting picks an address and
+/// a port already.
+pub fn open_datagrams(peer: SocketAddr, local: Option<IpAddr>) -> io::Result<UdpSocket> {
+    let socket = create(peer)?;
+    if let Some(local) = local {
+        socket.bind(&SocketAddr::new(local, 0).into())?;
+    }
+    socket.connect(&peer.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
 /// Opens a socket for datagrams at `addr` with room for bursts of them. One for IPv6 takes
 /// nothing else.
 pub fn bind_datagrams(addr: SocketAddr) -> io::Result<UdpSocket> {
@@ -116,7 +128,7 @@ fn bind(
     addr: SocketAddr,
     prepare: impl FnOnce(&Socket) -> io::Result<()>,
 ) -> io::Result<std::net::UdpSocket> {
-    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    let socket = create(addr)?;
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
@@ -125,8 +137,20 @@ fn bind(
     let _ = socket.set_send_buffer_size(BUFFER);
     prepare(&socket)?;
     socket.bind(&addr.into())?;
-    socket.set_nonblocking(true)?;
     Ok(socket.into())
+}
+
+/// Creates a socket for datagrams of the version of IP that `addr` has. It never blocks.
+fn create(addr: SocketAddr) -> io::Result<Socket> {
+    // Linux does both at once.
+    #[cfg(target_os = "linux")]
+    let kind = Type::DGRAM.nonblocking();
+    #[cfg(not(target_os = "linux"))]
+    let kind = Type::DGRAM;
+    let socket = Socket::new(Domain::for_address(addr), kind, Some(Protocol::UDP))?;
+    #[cfg(not(target_os = "linux"))]
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
 /// The socket of a UDP listener.

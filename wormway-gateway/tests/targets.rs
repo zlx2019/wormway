@@ -250,10 +250,10 @@ async fn turns_requests_away_at_the_limit() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connects_from_other_addresses() {
-    let app =
-        axum::Router::new().fallback(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
-            peer.ip().to_string()
-        });
+    use axum::extract::ConnectInfo;
+
+    let answer = |ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.ip().to_string() };
+    let app = axum::Router::new().fallback(answer);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let app_addr = listener.local_addr().expect("address");
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
