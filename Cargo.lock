@@ -4577,12 +4577,28 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "wormway-accounts",
  "wormway-acme",
  "wormway-control",
  "wormway-core",
  "wormway-gateway",
  "wormway-runtime",
  "wormway-tls",
+]
+
+[[package]]
+name = "wormway-accounts"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "bcrypt",
+ "quick_cache",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "wormway-core",
+ "wormway-runtime",
 ]
 
 [[package]]
@@ -4604,6 +4620,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "wormway-accounts",
  "wormway-core",
  "wormway-gateway",
  "wormway-runtime",
@@ -4671,11 +4688,11 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "tracing",
+ "wormway-accounts",
  "wormway-core",
  "wormway-runtime",
  "wormway-tls",

@@ -9,7 +9,8 @@
 //! last minute, by route and by upstream. Every request takes the snapshot in effect when it
 //! starts and keeps it until it ends; a connection that is passed on keeps its route and its
 //! upstream. Listeners with TLS present the certificates of [`Certificates`], and HTTP listeners
-//! agree on HTTP/2 or HTTP/1.1 during the handshake. With an [`AccessLog`], every request and
+//! agree on HTTP/2 or HTTP/1.1 during the handshake; routes with authentication let the
+//! consumers of [`Accounts`] in. With an [`AccessLog`], every request and
 //! every connection that is passed on gets a line in it. They and their attempts at targets are
 //! counted in the metrics of the process-wide recorder of the `metrics` crate. Pingora types do
 //! not appear in the public API.
@@ -43,6 +44,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use pingora::server::configuration::ServerConf;
+use wormway_accounts::Accounts;
 use wormway_core::config::Protocol;
 use wormway_runtime::{AccessLog, Services};
 use wormway_tls::Certificates;
@@ -65,15 +67,15 @@ pub struct Gateway {
 
 impl Gateway {
     /// Creates a gateway for a data plane with `threads` worker threads, whose listeners with
-    /// TLS present `certificates`. The number of threads sizes the pools of idle upstream
-    /// connections.
-    pub fn new(threads: usize, certificates: Certificates) -> Self {
+    /// TLS present `certificates` and whose routes with authentication let the consumers of
+    /// `accounts` in. The number of threads sizes the pools of idle upstream connections.
+    pub fn new(threads: usize, certificates: Certificates, accounts: Accounts) -> Self {
         let conf = ServerConf {
             threads: threads.max(1),
             ..ServerConf::default()
         };
         Self {
-            snapshot: Arc::new(ArcSwap::from_pointee(GatewaySnapshot::default())),
+            snapshot: Arc::new(ArcSwap::from_pointee(GatewaySnapshot::new(accounts))),
             conf,
             certificates,
             access_log: None,
@@ -97,8 +99,8 @@ impl Gateway {
 
     /// Registers the gateway with `services`: the service factories of its protocols, the engine
     /// of its routes and upstreams, and the reports of the health of the upstreams and of the
-    /// traffic. The engine of the certificates is registered on its own, see
-    /// [`Certificates::register`].
+    /// traffic. The engines of the certificates and of the accounts are registered on their own,
+    /// see [`Certificates::register`] and [`Accounts::register`].
     pub fn register(self, services: &mut Services) {
         let routing = Routing::new(self.snapshot.clone(), self.certificates.clone());
         let report = Report(self.snapshot.clone());

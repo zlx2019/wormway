@@ -560,6 +560,36 @@ export const en = {
     copied: "Copied",
     conflict:
       "The consumer changed in the meantime, and shows as it is now. Try again.",
+    state: "State",
+    on: "On",
+    off: "Off",
+    expired: "Expired",
+    access: "Access and limits",
+    accessHint:
+      "Whether the consumer may come in, until when, and how much it may use.",
+    enabled: "May come in",
+    enabledHint:
+      "Turned off, its credentials count no longer, and neither does its name in a JWT, in a client certificate or from an authentication service.",
+    expires: "Until",
+    expiresHint:
+      "In the time zone of this browser. From then on the consumer counts as turned off; never when empty.",
+    limits: "Connections",
+    limitsHint:
+      "What its connections may take together. They are not for requests on routes, which have limits of their own.",
+    connections: "The most at once",
+    bandwidth: "Bandwidth",
+    bandwidthHint: "The most per second each way, such as 10MiB.",
+    quota: "Traffic quota",
+    quotaHint:
+      "Once the traffic is used up, its requests get 429 and its connections end, until the next period starts.",
+    traffic: "Traffic",
+    trafficHint: "What it sends and gets together, such as 200GiB or 1TiB.",
+    per: "Period",
+    perHint: "Periods start at midnight UTC.",
+    day: "A day",
+    week: "A week, from Monday on",
+    month: "A month",
+    total: "In total",
   },
   jwt: {
     title: "JWT settings",

@@ -13,6 +13,7 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
+use wormway_accounts::Accounts;
 use wormway_acme::Acme;
 use wormway_control::{Admin, AdminToken, Metrics, Store};
 use wormway_core::config::{
@@ -128,8 +129,8 @@ fn data_plane(threads: usize) -> std::io::Result<Runtime> {
 }
 
 /// Service factories and engines of the protocols built into this binary: the certificates,
-/// ACME as `acme` says, which keeps its accounts and certificates in `store`, and the HTTP
-/// gateway, which writes to `access_log` if set. `threads` is the number of data-plane workers,
+/// ACME as `acme` says, which keeps its accounts and certificates in `store`, the consumers, and
+/// the gateway, which writes to `access_log` if set. `threads` is the number of data-plane workers,
 /// and each listener keeps up to `pool_size` idle upstream connections per worker; relative
 /// paths are resolved against `config_dir`. Returns ACME as well, to run it.
 fn services(
@@ -145,7 +146,10 @@ fn services(
     certificates.register(&mut services);
     let acme = Acme::new(acme, certificates.clone(), AcmeStore(store), config_dir);
     acme.register(&mut services);
-    let gateway = Gateway::new(threads, certificates).with_upstream_keepalive_pool_size(pool_size);
+    let accounts = Accounts::new();
+    accounts.register(&mut services);
+    let gateway =
+        Gateway::new(threads, certificates, accounts).with_upstream_keepalive_pool_size(pool_size);
     match access_log {
         Some(access_log) => gateway.with_access_log(access_log),
         None => gateway,

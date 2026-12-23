@@ -166,6 +166,42 @@ export function NumberSetting({
   )
 }
 
+/** Returns `text`, RFC 3339, as inputs for a date and a time take it, in the time zone of the
+ * browser. */
+function localTime(text: string): string {
+  const time = new Date(text)
+  if (Number.isNaN(time.getTime())) {
+    return ""
+  }
+  const shifted = time.getTime() - time.getTimezoneOffset() * 60_000
+  return new Date(shifted).toISOString().slice(0, 16)
+}
+
+/** A moment, in the time zone of the browser; an empty one takes its default. */
+export function TimeSetting({ path, label, hint }: SettingProps) {
+  const id = useId()
+  const { value, set, messages, readOnly } = useSetting(path)
+  return (
+    <Row id={id} label={label} hint={hint} messages={messages}>
+      <Input
+        id={id}
+        type="datetime-local"
+        value={typeof value === "string" ? localTime(value) : ""}
+        disabled={readOnly}
+        aria-invalid={messages.length > 0}
+        onChange={(event) => {
+          const time = event.target.value
+          set(
+            time === ""
+              ? undefined
+              : new Date(time).toISOString().replace(".000Z", "Z")
+          )
+        }}
+      />
+    </Row>
+  )
+}
+
 /** One of the choices of a select. */
 export interface Option {
   value: string

@@ -5,12 +5,14 @@ import {
   InfoIcon,
   KeyRoundIcon,
   PlusIcon,
+  SaveIcon,
   Trash2Icon,
 } from "lucide-react"
 import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link, useNavigate, useParams } from "react-router"
 
+import { DraftProvider } from "@/components/draft"
 import { EntityList, useReadOnly } from "@/components/entity"
 import { ErrorAlert } from "@/components/error-alert"
 import { PageHeader } from "@/components/page-header"
@@ -51,6 +53,7 @@ import {
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
+import { ConsumerForm } from "@/forms/consumer"
 import {
   ApiError,
   api,
@@ -58,7 +61,21 @@ import {
   type NewApiKey,
   type Tagged,
 } from "@/lib/api"
-import { without } from "@/lib/draft"
+import { isObject, issuePath, without } from "@/lib/draft"
+
+/** The settings of a consumer that have controls of their own, which take effect at once. */
+const CREDENTIALS = ["password_hash", "api_keys"]
+
+/** Returns whether `consumer` may come in, as a key of the texts. */
+function stateOf(consumer: JsonObject): "on" | "off" | "expired" {
+  if (consumer.enabled === false) {
+    return "off"
+  }
+  const expires = consumer.expires_at
+  const expired =
+    typeof expires === "string" && new Date(expires).getTime() <= Date.now()
+  return expired ? "expired" : "on"
+}
 
 /** The consumers with their credentials, and the settings that check JWTs. */
 export function ConsumersPage() {
@@ -71,6 +88,15 @@ export function ConsumersPage() {
         title={t("consumers.title")}
         description={t("consumers.description")}
         columns={[
+          {
+            title: t("consumers.state"),
+            render: (consumer) => t(`consumers.${stateOf(consumer)}`),
+          },
+          {
+            title: t("consumers.quota"),
+            render: (consumer) =>
+              isObject(consumer.quota) ? String(consumer.quota.traffic) : "—",
+          },
           {
             title: t("consumers.password"),
             render: (consumer) =>
@@ -208,6 +234,8 @@ function Consumer({ name }: { name: string }) {
   const [settingPassword, setSettingPassword] = useState(false)
   const [newKey, setNewKey] = useState<NewApiKey | null>(null)
   const [deleting, setDeleting] = useState(false)
+  // What was edited of the settings besides the credentials, until it is saved.
+  const [draft, setDraft] = useState<JsonObject | null>(null)
   // Every change goes through here, so that one error shows at a time.
   const change = useMutation({
     mutationFn: (
@@ -240,9 +268,27 @@ function Consumer({ name }: { name: string }) {
   const conflict =
     change.error instanceof ApiError && change.error.status === 412
 
+  const issues =
+    change.error instanceof ApiError
+      ? change.error.details.map((issue) => ({
+          ...issue,
+          path: issuePath(issue, "consumers", name),
+        }))
+      : []
+
   /** Saves `next` in place of the consumer. */
   const replace = (next: JsonObject) =>
     change.mutate(() => api.saveEntity("consumers", name, next, etag))
+  /** Saves what was edited, with the credentials as they are now. */
+  const saveDraft = (edited: JsonObject) =>
+    change.mutate(async () => {
+      const credentials = Object.fromEntries(
+        Object.entries(consumer).filter(([key]) => CREDENTIALS.includes(key))
+      )
+      const next = { ...without(edited, CREDENTIALS), ...credentials }
+      await api.saveEntity("consumers", name, next, etag)
+      setDraft(null)
+    })
   return (
     <>
       <BackLink />
@@ -354,6 +400,35 @@ function Consumer({ name }: { name: string }) {
               ))}
             </ul>
           )}
+        </CardContent>
+      </Card>
+      <Card className="mb-6">
+        <CardHeader>
+          <CardTitle>{t("consumers.access")}</CardTitle>
+          <CardDescription>{t("consumers.accessHint")}</CardDescription>
+          {!readOnly && (
+            <CardAction>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={draft === null || change.isPending}
+                onClick={() => draft !== null && saveDraft(draft)}
+              >
+                <SaveIcon />
+                {t("entity.save")}
+              </Button>
+            </CardAction>
+          )}
+        </CardHeader>
+        <CardContent>
+          <DraftProvider
+            draft={draft ?? consumer}
+            update={(edit) => setDraft((current) => edit(current ?? consumer))}
+            issues={issues}
+            readOnly={readOnly}
+          >
+            <ConsumerForm />
+          </DraftProvider>
         </CardContent>
       </Card>
       <PasswordDialog

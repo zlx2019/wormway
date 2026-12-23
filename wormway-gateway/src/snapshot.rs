@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use wormway_accounts::Accounts;
 use wormway_core::config::{Config, HealthCheckKind, Issue, Name, Route, Upstream};
 use wormway_core::routing::{Request, Router};
 use wormway_runtime::{BoxFuture, Engine, HealthReport, Staged, UpstreamReport};
 use wormway_tls::Certificates;
 
-use crate::auth::{Consumers, PasswordChecks};
+use crate::auth::Consumers;
 use crate::changes;
 use crate::errors::{self, ErrorPages};
 use crate::files;
@@ -41,11 +42,20 @@ pub(crate) struct GatewaySnapshot {
     upstreams: BTreeMap<Name, Arc<CompiledUpstream>>,
     /// The traffic of all requests, kept by every next snapshot.
     pub(crate) all: Arc<Window>,
-    /// The checks of Basic passwords, kept by every next snapshot.
-    checks: Arc<PasswordChecks>,
+    /// The accounts of the consumers, the same for every next snapshot.
+    accounts: Accounts,
 }
 
 impl GatewaySnapshot {
+    /// Creates a snapshot without routes and upstreams, whose next ones let the consumers of
+    /// `accounts` in.
+    pub(crate) fn new(accounts: Accounts) -> Self {
+        Self {
+            accounts,
+            ..Self::default()
+        }
+    }
+
     /// Returns the route of `request` on `listener`.
     pub(crate) fn route(
         &self,
@@ -90,7 +100,7 @@ impl GatewaySnapshot {
         prober: &Arc<Prober>,
     ) -> Result<Self, Vec<Issue>> {
         let mut issues = Vec::new();
-        let consumers = Consumers::load(config, certificates.base(), self.checks.clone()).await;
+        let consumers = Consumers::load(config, certificates.base(), self.accounts.clone()).await;
         // The upstreams of routes that pass connections on, which go there without Pingora.
         let passed_on: HashSet<&Name> = config
             .routes
@@ -214,7 +224,7 @@ impl GatewaySnapshot {
             routes,
             upstreams,
             all: self.all.clone(),
-            checks: self.checks.clone(),
+            accounts: self.accounts.clone(),
         })
     }
 

@@ -16,9 +16,10 @@ use pingora::lb::Backend;
 use pingora::proxy::{FailToProxy, ProxyHttp, ProxyWarnLogContext, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorSource, ErrorType, HTTPStatus, RetryType};
+use wormway_accounts::Account;
 use wormway_core::config::{HashKey, LimitKey, Listener, Name};
 use wormway_core::routing::{self, Request};
-use wormway_runtime::{AccessLog, Record};
+use wormway_runtime::{AccessLog, Direction, Record};
 use wormway_tls::{Challenges, ClientIdentity};
 
 use crate::auth::{Authentication, Refusal};
@@ -119,6 +120,10 @@ pub(crate) struct RequestContext {
     turned_away: Option<Cow<'static, str>>,
     /// The consumer that the authentication of the route found.
     consumer: Option<String>,
+    /// Its account, if it is one of the configuration.
+    account: Option<Arc<Account>>,
+    /// The bytes of the request and of the response counted for the account so far.
+    accounted: [u64; 2],
     /// Headers for the client besides those of the response: the cookies of the authentication
     /// service of the route, and where the client stands with its rate limit.
     own_headers: Vec<(CasedHeaderName, HeaderValue)>,
@@ -219,6 +224,8 @@ impl ProxyHttp for Proxy {
             body_bytes: 0,
             turned_away: None,
             consumer: None,
+            account: None,
+            accounted: [0; 2],
             own_headers: Vec::new(),
             pace: None,
             replacement: None,
@@ -319,14 +326,18 @@ impl ProxyHttp for Proxy {
 
     /// Counts the request body against the size limit of its route, which bodies without a
     /// length can only meet as they arrive. A body over the limit ends the request with 413,
-    /// or cuts it off if the response has started.
+    /// or cuts it off if the response has started. What comes after an upgrade is no body.
     async fn request_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<Bytes>,
         _end_of_stream: bool,
         ctx: &mut RequestContext,
     ) -> pingora::Result<()> {
+        count_for_consumer(session, ctx);
+        if session.was_upgraded() {
+            return stay(ctx);
+        }
         let limit = ctx.route.as_ref().and_then(|route| route.max_body_size);
         if let (Some(limit), Some(chunk)) = (limit, body.as_ref()) {
             ctx.body_bytes = ctx.body_bytes.saturating_add(chunk.len() as u64);
@@ -555,6 +566,8 @@ impl ProxyHttp for Proxy {
             upstream.attempts.record(attempt_result(error));
         }
         count_traffic(ctx, status, duration);
+        count_for_consumer(session, ctx);
+        let route = ctx.route.as_ref();
         if let Some(access_log) = &self.access_log
             && route.is_none_or(|route| route.access_log)
         {
@@ -663,11 +676,15 @@ impl ProxyHttp for Proxy {
     /// long to wait before the content goes out under the bandwidth limit of the route.
     async fn response_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut RequestContext,
     ) -> pingora::Result<Option<Duration>> {
+        count_for_consumer(session, ctx);
+        if session.was_upgraded() {
+            stay(ctx)?;
+        }
         if ctx.replacement.is_some() {
             *body = ctx.replacement.take_if(|_| end_of_stream);
         }
@@ -728,7 +745,7 @@ impl Proxy {
             .check(session.req_header(), &self.facts(ctx))
             .await
             .map_err(|refusal| Rejection::from_auth(refusal, auth))?;
-        ctx.consumer = grant.consumer;
+        (ctx.consumer, ctx.account) = (grant.consumer, grant.account);
         let cookies = grant.cookies.into_iter();
         ctx.own_headers
             .extend(cookies.map(|cookie| (SET_COOKIE.clone(), cookie)));
@@ -1088,6 +1105,9 @@ enum Rejection {
     TooLarge,
     /// The key of the request has used up its requests for now: 429, with the time to wait.
     Limited(Duration),
+    /// The consumer has used up its traffic, or too many wrong passwords came from the client:
+    /// 429, with why.
+    Later(&'static str),
     /// The request shows no credentials of a consumer in a way the route takes, or wrong ones:
     /// 401, with why.
     Unauthenticated(&'static str),
@@ -1108,7 +1128,7 @@ impl Rejection {
         match self {
             Self::Busy => 503,
             Self::TooLarge => 413,
-            Self::Limited(_) => 429,
+            Self::Limited(_) | Self::Later(_) => 429,
             Self::Unauthenticated(_) => 401,
             Self::Refused | Self::Uncertified(_) | Self::Forbidden => 403,
             Self::Answered(answer) => answer.0.status.as_u16(),
@@ -1123,7 +1143,9 @@ impl Rejection {
             Self::Busy => "concurrency limit reached",
             Self::TooLarge => "request body larger than max_body_size",
             Self::Limited(_) => "rate limit reached",
-            Self::Unauthenticated(reason) | Self::Uncertified(reason) => reason,
+            Self::Later(reason) | Self::Unauthenticated(reason) | Self::Uncertified(reason) => {
+                reason
+            }
             Self::Forbidden => "consumer not allowed",
             Self::Answered(_) => "answered by the authentication service",
             Self::Unanswered(error) => {
@@ -1137,10 +1159,40 @@ impl Rejection {
         match refusal {
             Refusal::Credentials(reason) if auth.challenges.is_empty() => Self::Uncertified(reason),
             Refusal::Credentials(reason) => Self::Unauthenticated(reason),
+            Refusal::Later(reason) => Self::Later(reason),
             Refusal::Answered(answer) => Self::Answered(answer),
             Refusal::Unanswered(error) => Self::Unanswered(error),
         }
     }
+}
+
+/// Counts what has come and gone since the last time for the consumer of the request, if it is
+/// one of the configuration.
+fn count_for_consumer(session: &Session, ctx: &mut RequestContext) {
+    let Some(account) = &ctx.account else {
+        return;
+    };
+    let now = [session.body_bytes_read(), session.body_bytes_sent()].map(|bytes| bytes as u64);
+    for ((direction, now), before) in [Direction::Up, Direction::Down]
+        .into_iter()
+        .zip(now)
+        .zip(&mut ctx.accounted)
+    {
+        account.add(direction, now.saturating_sub(*before));
+        *before = now;
+    }
+}
+
+/// Ends an upgraded connection, which can go on for days, once its consumer may not come in any
+/// longer or has used up its traffic.
+fn stay(ctx: &mut RequestContext) -> pingora::Result<()> {
+    let Some(account) = &ctx.account else {
+        return Ok(());
+    };
+    account.check(SystemTime::now()).map_err(|refusal| {
+        ctx.turned_away = Some(refusal.as_str().into());
+        Error::explain(HTTPStatus(403), refusal.as_str())
+    })
 }
 
 /// Counts the request against the limits of `route` on the requests in progress and on their

@@ -142,7 +142,7 @@ rate_limit = { requests = 100, per = "1s", burst = 100, key = "client_ip", heade
 # number for each client and so on.
 concurrency_limit = { requests = 20, key = "client_ip" }
 bandwidth_limit = { rate = "1MiB", after = "10MiB" }         # per second for each response, after the first 10 MiB
-max_body_size = "10MiB"                  # B, KiB, MiB or GiB; larger bodies get 413
+max_body_size = "10MiB"                  # B, KiB, MiB, GiB or TiB; larger bodies get 413
 # Requests must show the credentials of a consumer, looked for in this order: an API key in
 # X-API-Key (api_key = { header = "..." } for another header), a JWT in "Authorization: Bearer",
 # then Basic authentication; the first one sent decides. Without any, or with wrong ones, 401;
@@ -307,6 +307,13 @@ acme = { domains = ["*.example.com"], challenge = "dns-01", dns = { provider = "
 [consumers.alice]
 password_hash = "$2y$05$OIJr/ChnzQmxxSUrhXIs3OLzBkutUd/3ZoROBDs230b86rPkUV.GG"
 api_keys = ["sha256:c14cb8906b06c260910200e295695e574323eacc20b9820ea5f6e54390ea27a5"]
+enabled = true                           # default; false: its credentials count no longer, nor its
+                                         # name from a JWT, a certificate or forward
+expires_at = "2099-01-01T00:00:00Z"      # default never; from then on as if turned off
+quota = { traffic = "1TiB", per = "month" }    # day, week, month (default) or total, in UTC: what it
+                                         # sends and gets together; then 429 until the next one
+limits = { connections = 200, bandwidth = "10MiB" }          # of its connections together, for
+                                         # each direction; not of requests on routes
 
 # Checks the JWTs of an issuer: the signature with this algorithm only, exp (required) and nbf,
 # with a minute of leeway, and iss and aud when issuer and audience are set. The consumer is the

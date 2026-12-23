@@ -6,6 +6,7 @@ use std::path::Path;
 use axum::extract::Request;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
+use wormway_accounts::Accounts;
 use wormway_core::config::Config;
 use wormway_gateway::Gateway;
 use wormway_runtime::{AccessLog, Server, Services};
@@ -65,7 +66,9 @@ pub async fn start_with(
     let config = parse(text);
     let mut services = Services::new();
     certificates.register(&mut services);
-    let gateway = Gateway::new(2, certificates)
+    let accounts = Accounts::new();
+    accounts.register(&mut services);
+    let gateway = Gateway::new(2, certificates, accounts)
         .with_upstream_keepalive_pool_size(config.server.upstream_keepalive_pool_size);
     match access_log {
         Some(access_log) => gateway.with_access_log(access_log),

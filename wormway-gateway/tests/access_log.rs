@@ -109,17 +109,22 @@ async fn writes_a_line_per_request() {
     assert_eq!(get(web, "/none").await, 404);
     assert_eq!(get(web, "/broken").await, 502);
 
-    // Lines come in the order of the requests, so the one of /quiet would be second.
+    // Lines are written once their requests are over, which may change their order a little.
     let lines = lines(&log, 3).await;
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert!(
         lines.iter().all(|line| !line.contains("/quiet")),
         "{lines:?}"
     );
+    let of = |uri: &str| {
+        let uri = format!(r#""uri":"{uri}""#);
+        let found = lines.iter().find(|line| line.contains(&uri));
+        found.unwrap_or_else(|| panic!("no line with {uri}: {lines:?}"))
+    };
+    let app = of("/app/x?q=1");
     let expected = [
         vec![
             r#""method":"GET""#.to_owned(),
-            r#""uri":"/app/x?q=1""#.to_owned(),
             r#""protocol":"HTTP/1.1""#.to_owned(),
             r#""status":200"#.to_owned(),
             r#""listener":"web","route":"app","upstream":"app""#.to_owned(),
@@ -129,7 +134,6 @@ async fn writes_a_line_per_request() {
             r#""client_ip":"127.0.0.1""#.to_owned(),
         ],
         vec![
-            r#""uri":"/none""#.to_owned(),
             r#""status":404"#.to_owned(),
             r#""route":null,"upstream":null,"target":null"#.to_owned(),
         ],
@@ -140,21 +144,17 @@ async fn writes_a_line_per_request() {
             r#""error":"connection refused""#.to_owned(),
         ],
     ];
-    for (line, parts) in lines.iter().zip(expected) {
+    for (line, parts) in [app, of("/none"), of("/broken")].iter().zip(expected) {
         for part in parts {
             assert!(line.contains(&part), "{part} not in {line}");
         }
     }
-    let upstream_time = lines[0]
+    let upstream_time = app
         .split(r#""upstream_duration":"#)
         .nth(1)
         .and_then(|rest| rest.split(',').next())
         .and_then(|seconds| seconds.parse::<f64>().ok());
-    assert!(
-        upstream_time.is_some_and(|seconds| seconds > 0.0),
-        "{}",
-        lines[0]
-    );
+    assert!(upstream_time.is_some_and(|seconds| seconds > 0.0), "{app}");
 }
 
 /// Lines of a format of their own, and JSON lines that ask for them, hold headers of the

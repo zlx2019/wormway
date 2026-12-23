@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wormway-core", "wormway-runtime", "wormway-control", "wormway-gateway", "wormway-tls", "wormway-acme", "apps/*"]
+members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-control", "wormway-gateway", "wormway-tls", "wormway-acme", "apps/*"]
 
 [workspace.package]
 version = "0.0.0"
@@ -13,6 +13,7 @@ readme = "README.md"
 publish = false
 
 [workspace.dependencies]
+wormway-accounts = { path = "wormway-accounts" }
 wormway-acme = { path = "wormway-acme" }
 wormway-control = { path = "wormway-control" }
 wormway-core = { path = "wormway-core" }

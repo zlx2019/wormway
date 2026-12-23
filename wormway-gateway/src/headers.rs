@@ -5,11 +5,9 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::LazyLock;
 
 use http::{HeaderName, HeaderValue};
 use pingora::http::{CasedHeaderName, RequestHeader, ResponseHeader};
-use rustls::crypto::SecureRandom;
 use wormway_core::config::{self, HeaderRules, Template, TextRegex};
 
 use crate::client::Client;
@@ -386,13 +384,6 @@ impl RequestId {
         // Hex digits are always UTF-8.
         std::str::from_utf8(&self.0).unwrap_or_default()
     }
-}
-
-/// The random generator of aws-lc, through the crypto provider of rustls.
-pub(crate) fn random() -> &'static dyn SecureRandom {
-    static RANDOM: LazyLock<&'static dyn SecureRandom> =
-        LazyLock::new(|| rustls::crypto::aws_lc_rs::default_provider().secure_random);
-    *RANDOM
 }
 
 #[cfg(test)]

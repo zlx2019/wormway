@@ -167,10 +167,19 @@ fn check_certificates(config: &Config, issues: &mut Vec<Issue>) {
     }
 }
 
-/// Each API key belongs to one consumer, listed once.
+/// Each API key belongs to one consumer, listed once, and limits leave something.
 fn check_consumers(config: &Config, issues: &mut Vec<Issue>) {
     let mut owners: HashMap<&ApiKeyHash, &Name> = HashMap::new();
     for (name, consumer) in &config.consumers {
+        for (field, size) in [
+            ("limits.bandwidth", consumer.limits.bandwidth),
+            ("quota.traffic", consumer.quota.map(|quota| quota.traffic)),
+        ] {
+            if size.is_some_and(|size| size.bytes() == 0) {
+                let problem = "must be more than 0: enabled = false turns a consumer off";
+                issues.push(Issue::new(format!("consumers.{name}.{field}"), problem));
+            }
+        }
         for (i, key) in consumer.api_keys.iter().enumerate() {
             let at = format!("consumers.{name}.api_keys[{i}]");
             match owners.get(key) {
@@ -1791,8 +1800,8 @@ mod tests {
         "sha256:fd61a03af4f77d870fc21e05e7e80678095c92d808cfb3b5c279ee04c74aca13",
     ];
 
-    /// An API key belongs to one consumer, listed once; JWT settings have the key their
-    /// algorithm needs, and a claim for the consumer.
+    /// An API key belongs to one consumer, listed once, and limits leave something; JWT settings
+    /// have the key their algorithm needs, and a claim for the consumer.
     #[test]
     fn checks_consumers_and_jwt_settings() {
         let [test, test2, test3] = KEYS;
@@ -1803,6 +1812,8 @@ mod tests {
             api_keys = ["{test}", "{test2}", "{test}"]
             [consumers.bob]
             api_keys = ["{test3}", "{test2}"]
+            limits = {{ connections = 1, bandwidth = "0KiB" }}
+            quota = {{ traffic = "0B" }}
             [jwt.hmac]
             algorithm = "HS256"
             secret = {{ env = "JWT_SECRET" }}
@@ -1824,6 +1835,8 @@ mod tests {
             paths(&issues),
             [
                 "consumers.alice.api_keys[2]",
+                "consumers.bob.limits.bandwidth",
+                "consumers.bob.quota.traffic",
                 "consumers.bob.api_keys[1]",
                 "jwt.hmac-with-key.secret",
                 "jwt.hmac-with-key.public_key",
@@ -1837,6 +1850,8 @@ mod tests {
             messages,
             [
                 "listed twice",
+                "must be more than 0: enabled = false turns a consumer off",
+                "must be more than 0: enabled = false turns a consumer off",
                 "also a key of consumer \"alice\"",
                 "needed by the HS algorithms",
                 "only for the RS, PS, ES and EdDSA algorithms",

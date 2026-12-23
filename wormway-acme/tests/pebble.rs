@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::runtime::Handle;
 use tokio::time::Instant;
+use wormway_accounts::Accounts;
 use wormway_acme::Acme;
 use wormway_core::config::{Config, Name};
 use wormway_gateway::Gateway;
@@ -74,7 +75,9 @@ async fn issues_certificates_through_pebble() {
     certificates.register(&mut services);
     let acme = Acme::new(&config.acme, certificates.clone(), storage.clone(), ".");
     acme.register(&mut services);
-    Gateway::new(2, certificates.clone()).register(&mut services);
+    let accounts = Accounts::new();
+    accounts.register(&mut services);
+    Gateway::new(2, certificates.clone(), accounts).register(&mut services);
     let _server = Server::start(Handle::current(), services, config)
         .await
         .expect("server");

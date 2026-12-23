@@ -7,18 +7,21 @@
     reason = "these tests need upstreams that decide when each byte leaves, not the shared ones"
 )]
 mod common;
+#[path = "common/websocket.rs"]
+mod websocket;
 
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use wormway_runtime::Server;
 
 use crate::common::addr;
+use crate::websocket::{GREETING, UPGRADE, header, read_head, websocket_upstream};
 
 /// How long any exchange of a test may take, so that a test that hangs fails instead.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -26,9 +29,6 @@ const LIMIT: Duration = Duration::from_secs(10);
 /// A listener on any free loopback port, which also accepts HTTP/2 without TLS.
 const WEB: &str =
     "[listeners.web]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"http\"\nhttp = { h2c = true }\n";
-
-/// What the upstream of [`websocket_upstream`] sends before it echoes anything.
-const GREETING: &[u8] = b"hello from the upstream";
 
 /// The events of [`events_upstream`]: the first leaves at once, the second when the test says.
 const EVENTS: [&str; 2] = ["data: first\n\n", "data: second\n\n"];
@@ -49,70 +49,6 @@ async fn start(upstream: SocketAddr) -> Server {
         "#
     );
     common::start(&text, Path::new(".")).await
-}
-
-/// Reads `stream` up to the empty line that ends a message head, byte by byte so that nothing
-/// after it is taken, and returns the head.
-async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> std::io::Result<String> {
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(stream.read_u8().await?);
-    }
-    Ok(String::from_utf8_lossy(&head).into_owned())
-}
-
-/// The value of the header `name` in a message head, if it is there.
-fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    head.split("\r\n").skip(1).find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.eq_ignore_ascii_case(name).then(|| value.trim())
-    })
-}
-
-/// An upstream started by [`websocket_upstream`], with what it saw.
-struct Echo {
-    /// Where it listens.
-    addr: SocketAddr,
-    /// The request head of each connection.
-    heads: mpsc::UnboundedReceiver<String>,
-    /// A message for each connection that ended because the other side closed it.
-    ends: mpsc::UnboundedReceiver<()>,
-}
-
-/// Starts an upstream that switches each connection to WebSocket after its request head, sends
-/// [`GREETING`], then echoes what it reads until the other side closes the connection.
-async fn websocket_upstream() -> Echo {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local address");
-    let (heads, head_receiver) = mpsc::unbounded_channel();
-    let (ends, end_receiver) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let (heads, ends) = (heads.clone(), ends.clone());
-            tokio::spawn(async move {
-                let Ok(head) = read_head(&mut stream).await else {
-                    return;
-                };
-                let _ = heads.send(head);
-                let response = b"HTTP/1.1 101 Switching Protocols\r\n\
-                    Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
-                if stream.write_all(response).await.is_err()
-                    || stream.write_all(GREETING).await.is_err()
-                {
-                    return;
-                }
-                let (mut reader, mut writer) = stream.split();
-                if tokio::io::copy(&mut reader, &mut writer).await.is_ok() {
-                    let _ = ends.send(());
-                }
-            });
-        }
-    });
-    Echo {
-        addr,
-        heads: head_receiver,
-        ends: end_receiver,
-    }
 }
 
 /// Starts an upstream that answers each request with a stream of server-sent events in
@@ -215,9 +151,7 @@ async fn relays_upgraded_connections_both_ways() {
     let server = start(echo.addr).await;
     let web = addr(&server, "web").await;
     let mut client = TcpStream::connect(web).await.expect("connect");
-    let request = "GET /chat HTTP/1.1\r\nHost: app\r\nConnection: Upgrade\r\n\
-        Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let request = format!("{UPGRADE}\r\n");
     client.write_all(request.as_bytes()).await.expect("send");
 
     let exchange = async {

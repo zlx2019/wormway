@@ -6,13 +6,15 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 /// A size in bytes in the configuration, written as an integer and a unit, such as `"512KiB"`
-/// or `"10MiB"`. The units are `B`, `KiB`, `MiB` and `GiB`, each 1024 times the one before.
+/// or `"10MiB"`. The units are `B`, `KiB`, `MiB`, `GiB` and `TiB`, each 1024 times the one
+/// before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ByteSize(u64);
 
 /// Units from the largest to the smallest, with their size in bytes.
-const UNITS: [(&str, u64); 4] = [
+const UNITS: [(&str, u64); 5] = [
+    ("TiB", 1 << 40),
     ("GiB", 1 << 30),
     ("MiB", 1 << 20),
     ("KiB", 1 << 10),
@@ -100,7 +102,7 @@ impl schemars::JsonSchema for ByteSize {
 
     /// An integer and a unit; keep the units in sync with `UNITS`.
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({ "type": "string", "pattern": "^[0-9]+(B|KiB|MiB|GiB)$" })
+        schemars::json_schema!({ "type": "string", "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$" })
     }
 }
 
@@ -109,7 +111,7 @@ impl schemars::JsonSchema for ByteSize {
 pub enum ParseByteSizeError {
     /// The text is not an integer followed by a unit.
     #[error(
-        "invalid size {0:?}, expected an integer and a unit (B, KiB, MiB or GiB) such as \"10MiB\""
+        "invalid size {0:?}, expected an integer and a unit (B, KiB, MiB, GiB or TiB) such as \"10MiB\""
     )]
     Invalid(String),
     /// The size does not fit in 64 bits.
@@ -134,6 +136,7 @@ mod tests {
         assert_eq!(bytes("512KiB"), 512 * 1024);
         assert_eq!(bytes("10MiB"), 10 * 1024 * 1024);
         assert_eq!(bytes("2GiB"), 2 * 1024 * 1024 * 1024);
+        assert_eq!(bytes("3TiB"), 3 * 1024 * 1024 * 1024 * 1024);
     }
 
     /// Missing numbers or units, other units, signs, fractions, spaces and several parts are
@@ -155,7 +158,7 @@ mod tests {
     /// Sizes beyond 64 bits are reported as too large.
     #[test]
     fn rejects_overflow() {
-        for text in ["18446744073709551616B", "17179869184GiB"] {
+        for text in ["18446744073709551616B", "17179869184GiB", "16777216TiB"] {
             assert_eq!(
                 text.parse::<ByteSize>(),
                 Err(ParseByteSizeError::TooLarge(text.to_owned())),
@@ -173,6 +176,7 @@ mod tests {
             ("1536B", "1536B"),
             ("10240KiB", "10MiB"),
             ("3072MiB", "3GiB"),
+            ("2048GiB", "2TiB"),
         ] {
             let size: ByteSize = text.parse().unwrap();
             assert_eq!(size.to_string(), expected);

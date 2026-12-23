@@ -1,16 +1,14 @@
 //! Authentication of routes: the credentials of consumers in API keys, JWTs and Basic
 //! authentication, checked against the consumers and the JWT settings of the configuration, the
-//! certificates that listeners checked, and the word of an authentication service.
-//!
-//! bcrypt takes milliseconds of CPU on purpose, so Basic passwords are checked on the blocking
-//! pool, at most one per CPU core at once, and credentials that it accepted are taken for five
-//! minutes without checking them again, as long as the consumer keeps the same password hash.
+//! certificates that listeners checked, and the word of an authentication service. Whoever has
+//! the name of a consumer of the configuration, wherever the name is from, counts as that
+//! consumer: it has to be turned on, and its traffic counts for its quota.
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZero;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::SystemTime;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -21,43 +19,35 @@ use jsonwebtoken::errors::{ErrorKind, Result as JwtResult};
 use jsonwebtoken::{Algorithm, AlgorithmFamily, DecodingKey, Validation};
 use pingora::Error;
 use pingora::http::{CasedHeaderName, RequestHeader, ResponseHeader};
-use quick_cache::sync::Cache;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use wormway_accounts::{Account, Accounts};
 use wormway_core::config::{Config, Issue, Jwt, JwtAlgorithm, Name, RouteAuth};
 
 use crate::forward_auth::ForwardAuth;
-use crate::headers::random;
 use crate::template::Facts;
 
-/// How long Basic credentials that bcrypt accepted are taken without checking them again.
-const ACCEPTED_FOR: Duration = Duration::from_secs(5 * 60);
-/// Most Basic credentials kept as accepted.
-const MAX_ACCEPTED: usize = 10_000;
 /// The realm of the challenges of 401 answers.
 const REALM: &str = "wormway";
 
-/// The consumers and the JWT settings of a configuration, ready to check credentials.
+/// The consumers, and the JWT settings of a configuration, ready to check credentials.
 pub(crate) struct Consumers {
-    /// The bcrypt hash of the password of each consumer that has one.
-    passwords: HashMap<Name, Arc<str>>,
-    /// The consumer of each API key, by the SHA-256 of the key.
-    api_keys: HashMap<[u8; 32], Name>,
+    /// The accounts of the consumers in effect.
+    accounts: Accounts,
     /// The JWT settings, by name.
     jwt: HashMap<Name, Arc<JwtCheck>>,
-    /// The checks of Basic passwords, which the configurations share.
-    checks: Arc<PasswordChecks>,
 }
 
+/// The consumer that a request comes from: its name, and its account if it is one of the
+/// configuration.
+type Caller = (String, Option<Arc<Account>>);
+
 impl Consumers {
-    /// Reads the consumers and the JWT settings of `config`, the keys and the secrets of the
-    /// JWT settings on the blocking pool, with paths relative to `base`. Basic passwords are
-    /// checked through `checks`.
+    /// Reads the JWT settings of `config`, their keys and secrets on the blocking pool, with
+    /// paths relative to `base`. The consumers are those of `accounts`.
     pub(crate) async fn load(
         config: &Config,
         base: &Path,
-        checks: Arc<PasswordChecks>,
+        accounts: Accounts,
     ) -> Result<Self, Vec<Issue>> {
         let (settings, base) = (config.jwt.clone(), base.to_owned());
         let loaded = tokio::task::spawn_blocking(move || {
@@ -83,145 +73,44 @@ impl Consumers {
         if !issues.is_empty() {
             return Err(issues);
         }
-        let passwords = config
-            .consumers
-            .iter()
-            .filter_map(|(name, consumer)| {
-                let hash = consumer.password_hash.as_ref()?;
-                Some((name.clone(), Arc::from(hash.as_str())))
-            })
-            .collect();
-        let api_keys = config
-            .consumers
-            .iter()
-            .flat_map(|(name, consumer)| {
-                consumer
-                    .api_keys
-                    .iter()
-                    .map(move |key| (*key.bytes(), name.clone()))
-            })
-            .collect();
-        Ok(Self {
-            passwords,
-            api_keys,
-            jwt,
-            checks,
-        })
+        Ok(Self { accounts, jwt })
     }
 
     /// Returns the consumer of API key `key`.
-    fn api_key(&self, key: &[u8]) -> Result<String, &'static str> {
-        let hash: [u8; 32] = Sha256::digest(key).into();
-        self.api_keys
-            .get(&hash)
-            .map(Name::to_string)
-            .ok_or("unknown API key")
+    fn api_key(&self, key: &[u8]) -> Result<Caller, Refusal> {
+        Ok(caller(self.accounts.by_api_key(key)?))
     }
 
-    /// Returns the consumer of Basic credentials `encoded`, in base64, once bcrypt accepts the
-    /// password for the hash of the consumer, or accepted it lately.
-    async fn basic(&self, encoded: &[u8]) -> Result<String, &'static str> {
-        let malformed = "malformed Basic credentials";
-        let credentials = BASE64.decode(encoded).map_err(|_| malformed)?;
+    /// Returns the consumer of Basic credentials `encoded`, in base64, that a client at `from`
+    /// shows.
+    async fn basic(&self, encoded: &[u8], from: IpAddr) -> Result<Caller, Refusal> {
+        let malformed = || Refusal::Credentials("malformed Basic credentials");
+        let credentials = BASE64.decode(encoded).map_err(|_| malformed())?;
         let colon = credentials
             .iter()
             .position(|&b| b == b':')
-            .ok_or(malformed)?;
+            .ok_or_else(malformed)?;
         let (name, password) = (&credentials[..colon], &credentials[colon + 1..]);
-        let (name, hash) = std::str::from_utf8(name)
-            .ok()
-            .and_then(|name| self.passwords.get_key_value(name))
-            .ok_or("unknown consumer")?;
-        let key = self.checks.key(&credentials);
-        if self.checks.accepted(&key, hash, Instant::now()) {
-            return Ok(name.to_string());
+        // Names of consumers are plain text: one that is not is nobody's.
+        let name = String::from_utf8_lossy(name);
+        let account = self.accounts.sign_in(&name, password, from).await?;
+        Ok(caller(account))
+    }
+
+    /// Returns the consumer called `name`, with its account if it is one of the configuration,
+    /// which has to be one that may come in then.
+    fn named(&self, name: String) -> Result<Caller, Refusal> {
+        let account = self.accounts.find(&name);
+        if let Some(account) = &account {
+            account.check(SystemTime::now())?;
         }
-        match self.checks.verify(password.to_vec(), hash.clone()).await {
-            Ok(true) => {
-                self.checks.accept(key, hash.clone(), Instant::now());
-                Ok(name.to_string())
-            }
-            Ok(false) => Err("wrong password"),
-            Err(error) => {
-                tracing::error!(consumer = %name, "cannot check the password: {error}");
-                Err("password not checked")
-            }
-        }
+        Ok((name, account))
     }
 }
 
-/// The checks of Basic passwords, which the configurations share: the credentials that bcrypt
-/// accepted lately, and how many checks may run at once.
-pub(crate) struct PasswordChecks {
-    /// The password hash that each credential matched, and when, by the SHA-256 of the salt and
-    /// the credential.
-    accepted: Cache<[u8; 32], (Arc<str>, Instant)>,
-    /// Random bytes hashed in front of each credential, so that the keys do not give the
-    /// passwords away.
-    salt: [u8; 16],
-    /// One permit per CPU core: a flood of guesses waits for them rather than taking every core
-    /// from the other requests.
-    permits: Arc<Semaphore>,
-}
-
-impl Default for PasswordChecks {
-    /// No credentials accepted yet, a new salt, and a permit per CPU core.
-    fn default() -> Self {
-        let mut salt = [0; 16];
-        // The generator of aws-lc does not fail in practice; a salt of zeros would still keep
-        // the passwords out of the keys of the cache, if less well.
-        let _ = random().fill(&mut salt);
-        let cores = std::thread::available_parallelism().map_or(1, NonZero::get);
-        Self {
-            accepted: Cache::new(MAX_ACCEPTED),
-            salt,
-            permits: Arc::new(Semaphore::new(cores)),
-        }
-    }
-}
-
-impl PasswordChecks {
-    /// Returns the key of `credentials`, the user name and the password as sent.
-    fn key(&self, credentials: &[u8]) -> [u8; 32] {
-        Sha256::new()
-            .chain_update(self.salt)
-            .chain_update(credentials)
-            .finalize()
-            .into()
-    }
-
-    /// Whether bcrypt accepted the credentials of `key` for password hash `hash` less than
-    /// [`ACCEPTED_FOR`] before `now`.
-    fn accepted(&self, key: &[u8; 32], hash: &str, now: Instant) -> bool {
-        self.accepted.get(key).is_some_and(|(matched, at)| {
-            *matched == *hash && now.saturating_duration_since(at) < ACCEPTED_FOR
-        })
-    }
-
-    /// Notes that bcrypt accepted the credentials of `key` for password hash `hash` at `now`.
-    fn accept(&self, key: [u8; 32], hash: Arc<str>, now: Instant) {
-        self.accepted.insert(key, (hash, now));
-    }
-
-    /// Whether `password` matches bcrypt hash `hash`, checked on the blocking pool once a
-    /// permit is free.
-    async fn verify(&self, password: Vec<u8>, hash: Arc<str>) -> Result<bool, String> {
-        let permit = self
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|error| error.to_string())?;
-        tokio::task::spawn_blocking(move || {
-            // The permit goes with the check, which runs to its end even if the request stops
-            // waiting for it.
-            let _permit = permit;
-            bcrypt::verify(password, &hash)
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
-    }
+/// Returns the consumer with `account`.
+fn caller(account: Arc<Account>) -> Caller {
+    (account.name().to_string(), Some(account))
 }
 
 /// JWT settings ready to check tokens.
@@ -376,6 +265,8 @@ pub(crate) struct Grant {
     /// The consumer that the request comes from. Only an authentication service may leave it
     /// out.
     pub(crate) consumer: Option<String>,
+    /// Its account, if it is one of the configuration.
+    pub(crate) account: Option<Arc<Account>>,
     /// Headers of the authentication service for the upstream of the route.
     pub(crate) headers: Vec<(CasedHeaderName, HeaderValue)>,
     /// Cookies of the authentication service for the client.
@@ -386,10 +277,24 @@ pub(crate) struct Grant {
 pub(crate) enum Refusal {
     /// It shows no credentials that the route takes, or wrong ones, with why.
     Credentials(&'static str),
+    /// It has to wait, with why: the consumer has used up its traffic, or too many wrong
+    /// passwords came from the address of the client.
+    Later(&'static str),
     /// The authentication service has this answer for the client.
     Answered(Box<(ResponseHeader, Bytes)>),
     /// The authentication service gave no verdict.
     Unanswered(Box<Error>),
+}
+
+impl From<wormway_accounts::Refusal> for Refusal {
+    /// Tells what waiting helps against from what it does not.
+    fn from(refusal: wormway_accounts::Refusal) -> Self {
+        use wormway_accounts::Refusal::{QuotaUsedUp, TooManyConnections, TooManyGuesses};
+        match refusal {
+            QuotaUsedUp | TooManyConnections | TooManyGuesses => Self::Later(refusal.as_str()),
+            _ => Self::Credentials(refusal.as_str()),
+        }
+    }
 }
 
 /// The authentication of a route, ready to check requests.
@@ -477,19 +382,23 @@ impl Authentication {
         request: &RequestHeader,
         facts: &Facts<'_>,
     ) -> Result<Grant, Refusal> {
-        let consumer = match self.credentials(request, facts).await {
-            Some(consumer) => consumer.map_err(Refusal::Credentials)?,
-            None => {
-                return match &self.forward {
-                    Some(service) => service.ask(request, facts).await,
-                    None => Err(Refusal::Credentials("no credentials")),
-                };
-            }
+        if let Some(caller) = self.credentials(request, facts).await {
+            let (consumer, account) = caller?;
+            return Ok(Grant {
+                consumer: Some(consumer),
+                account,
+                ..Grant::default()
+            });
+        }
+        let Some(service) = &self.forward else {
+            return Err(Refusal::Credentials("no credentials"));
         };
-        Ok(Grant {
-            consumer: Some(consumer),
-            ..Grant::default()
-        })
+        let mut grant = service.ask(request, facts).await?;
+        if let Some(name) = grant.consumer.take() {
+            let (consumer, account) = self.consumers.named(name)?;
+            (grant.consumer, grant.account) = (Some(consumer), account);
+        }
+        Ok(grant)
     }
 
     /// Returns the consumer of the credentials that `request` carries, or why they do not
@@ -498,7 +407,11 @@ impl Authentication {
         &self,
         request: &RequestHeader,
         facts: &Facts<'_>,
-    ) -> Option<Result<String, &'static str>> {
+    ) -> Option<Result<Caller, Refusal>> {
+        let named = |name: Result<String, &'static str>| {
+            let name = name.map_err(Refusal::Credentials)?;
+            self.consumers.named(name)
+        };
         if let Some(header) = &self.api_key
             && let Some(key) = request.headers.get(header)
         {
@@ -507,19 +420,21 @@ impl Authentication {
         if let Some(jwt) = &self.jwt
             && let Some(token) = authorization(request, "Bearer")
         {
-            return Some(jwt.consumer(token));
+            return Some(named(jwt.consumer(token)));
         }
         if self.basic
             && let Some(credentials) = authorization(request, "Basic")
         {
-            return Some(self.consumers.basic(credentials).await);
+            // Requests over a Unix socket have no address, and count as one client.
+            let from = facts.client.ip.unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+            return Some(self.consumers.basic(credentials, from).await);
         }
         let identity = facts.identity.filter(|_| self.certificate)?;
-        Some(if fits_header(&identity.name) {
+        Some(named(if fits_header(&identity.name) {
             Ok(identity.name.clone())
         } else {
             Err("certificate without a name that can be a header value")
-        })
+        }))
     }
 
     /// Whether `consumer`, or a request that the authentication service lets pass without one,
@@ -546,6 +461,7 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use jsonwebtoken::{EncodingKey, Header};
     use serde_json::json;
+    use wormway_runtime::Engine;
     use wormway_tls::ClientIdentity;
 
     use super::*;
@@ -564,11 +480,9 @@ mod tests {
     /// The consumers and the JWT settings of `text`, with files relative to `base`.
     async fn consumers(text: &str, base: &Path) -> Arc<Consumers> {
         let config = parse(text);
-        Arc::new(
-            Consumers::load(&config, base, Arc::default())
-                .await
-                .unwrap(),
-        )
+        let accounts = Accounts::new();
+        accounts.prepare(&config).await.ok().unwrap().commit();
+        Arc::new(Consumers::load(&config, base, accounts).await.unwrap())
     }
 
     /// The authentication of route `api` in `text`, with the consumers of `consumers`.
@@ -607,7 +521,7 @@ mod tests {
         };
         match auth.check(request, &facts).await {
             Ok(grant) => Ok(grant.consumer.unwrap()),
-            Err(Refusal::Credentials(reason)) => Err(reason),
+            Err(Refusal::Credentials(reason) | Refusal::Later(reason)) => Err(reason),
             Err(_) => panic!("no authentication service was asked"),
         }
     }
@@ -654,15 +568,6 @@ mod tests {
             check(&auth, &[("Authorization", &wrong)]).await,
             Err("wrong password")
         );
-        // Accepted credentials need no bcrypt check, and so no permit, for a while.
-        let permits = consumers.checks.permits.clone();
-        let all = u32::try_from(permits.available_permits()).unwrap();
-        let taken = permits.acquire_many_owned(all).await.unwrap();
-        let credentials = basic("alice", "secret");
-        let headers = [("Authorization", credentials.as_str())];
-        let again = tokio::time::timeout(Duration::from_secs(5), check(&auth, &headers)).await;
-        assert_eq!(again, Ok(alice.clone()), "the password was checked again");
-        drop(taken);
         // The password is everything after the first colon.
         let carol = basic("carol", "a:b");
         assert_eq!(
@@ -702,50 +607,6 @@ mod tests {
             Err("no credentials")
         );
         assert_eq!(check(&keys_only, &[("X-Token", "test")]).await, alice);
-    }
-
-    /// Accepted credentials count for five minutes, for the password hash they matched; their
-    /// keys depend on a salt of each instance, so they do not give the passwords away.
-    #[test]
-    fn takes_accepted_passwords_for_a_while() {
-        let checks = PasswordChecks::default();
-        let key = checks.key(b"alice:secret");
-        let now = Instant::now();
-        assert!(!checks.accepted(&key, "hash", now));
-        checks.accept(key, Arc::from("hash"), now);
-        assert!(checks.accepted(&key, "hash", now));
-        let later = now + ACCEPTED_FOR - Duration::from_secs(1);
-        assert!(checks.accepted(&key, "hash", later));
-        assert!(!checks.accepted(&key, "hash", now + ACCEPTED_FOR));
-        assert!(!checks.accepted(&key, "new hash", now));
-        assert!(!checks.accepted(&checks.key(b"alice:other"), "hash", now));
-        assert_ne!(key, PasswordChecks::default().key(b"alice:secret"));
-        assert_ne!(key, <[u8; 32]>::from(Sha256::digest(b"alice:secret")));
-    }
-
-    /// bcrypt checks wait for a permit, one per CPU core, which they give back when done.
-    #[tokio::test]
-    async fn bounds_the_password_checks_at_once() {
-        let checks = PasswordChecks::default();
-        let cores = std::thread::available_parallelism().map_or(1, NonZero::get);
-        assert_eq!(checks.permits.available_permits(), cores);
-        let hash: Arc<str> = Arc::from(bcrypt::hash("secret", 4).unwrap());
-        let taken = checks
-            .permits
-            .clone()
-            .acquire_many_owned(u32::try_from(cores).unwrap())
-            .await
-            .unwrap();
-        let waiting = checks.verify(b"secret".to_vec(), hash.clone());
-        let waited = tokio::time::timeout(Duration::from_millis(200), waiting).await;
-        assert!(waited.is_err(), "the check ran without a permit");
-        drop(taken);
-        assert_eq!(
-            checks.verify(b"secret".to_vec(), hash.clone()).await,
-            Ok(true)
-        );
-        assert_eq!(checks.verify(b"wrong".to_vec(), hash).await, Ok(false));
-        assert_eq!(checks.permits.available_permits(), cores);
     }
 
     /// Writes the public key of a new P-256 key pair to `file` in `dir`, and returns the key
@@ -900,7 +761,7 @@ mod tests {
             public_key = "ec.pub"
             "#,
         );
-        let issues = Consumers::load(&config, dir.path(), Arc::default())
+        let issues = Consumers::load(&config, dir.path(), Accounts::new())
             .await
             .err()
             .unwrap();
@@ -1014,5 +875,42 @@ mod tests {
             &consumers,
         );
         assert!(certificates.challenges.is_empty());
+    }
+
+    /// Whoever has the name of a consumer that is turned off or has used up its traffic is
+    /// refused, wherever the name is from; names of nobody in the configuration pass.
+    #[tokio::test]
+    async fn holds_names_to_their_consumers() {
+        let text = format!(
+            "[consumers.off]\nenabled = false\napi_keys = [\"{TEST_KEY}\"]\n\
+             [consumers.spent]\nquota = {{ traffic = \"1B\" }}\n[consumers.fine]\n"
+        );
+        let consumers = consumers(&text, Path::new(".")).await;
+        let spent = consumers.accounts.find("spent").unwrap();
+        spent.add(wormway_runtime::Direction::Up, 1);
+        let route = "[routes.api]\nrespond = { status = 204 }\n";
+        let auth = authentication(
+            &format!("{route}auth = {{ certificate = true, api_key = true }}\n"),
+            &consumers,
+        );
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        let by_name = async |name: &str| {
+            let identity = ClientIdentity {
+                certificate: Vec::new(),
+                subject: String::new(),
+                name: name.to_owned(),
+                serial: String::new(),
+                fingerprint: String::new(),
+            };
+            let request = RequestHeader::build("GET", b"/", None).unwrap();
+            check_request(&auth, &request, Some(&identity)).await
+        };
+        assert_eq!(by_name("off").await, Err("consumer turned off"));
+        assert_eq!(by_name("spent").await, Err("traffic quota used up"));
+        assert_eq!(by_name("fine").await, Ok("fine".to_owned()));
+        assert_eq!(by_name("elsewhere").await, Ok("elsewhere".to_owned()));
+        request.insert_header("X-API-Key", "test").unwrap();
+        let by_key = check_request(&auth, &request, None).await;
+        assert_eq!(by_key, Err("consumer turned off"));
     }
 }

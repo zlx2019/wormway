@@ -13,6 +13,7 @@ mod access;
 mod action;
 mod auth;
 mod certificate;
+mod consumer;
 mod duration;
 mod error;
 mod error_pages;
@@ -27,6 +28,7 @@ mod settings;
 mod size;
 mod template;
 mod time_format;
+mod timestamp;
 mod upstream;
 mod validate;
 
@@ -39,11 +41,12 @@ pub use access::AccessRules;
 pub use action::{
     Action, Files, HeaderReplace, HeaderRules, Redirect, Respond, Rewrite, SplitPart,
 };
-pub use auth::{
-    ApiKeyAuth, ApiKeyHash, Consumer, ForwardAuth, InvalidApiKeyHash, InvalidPasswordHash, Jwt,
-    JwtAlgorithm, PasswordHash, RouteAuth,
-};
+pub use auth::{ApiKeyAuth, ForwardAuth, Jwt, JwtAlgorithm, RouteAuth};
 pub use certificate::{AcmeCertificate, AcmeChallenge, Certificate, DnsProvider};
+pub use consumer::{
+    ApiKeyHash, Consumer, ConsumerLimits, InvalidApiKeyHash, InvalidPasswordHash, PasswordHash,
+    Quota, QuotaPeriod,
+};
 pub use duration::{Duration, ParseDurationError};
 pub use error::{ConfigError, Issue, ParseError, Position};
 pub use error_pages::{ErrorPages, ErrorStatus, InvalidErrorStatus};
@@ -66,6 +69,7 @@ pub use settings::{
 pub use size::{ByteSize, ParseByteSizeError};
 pub use template::{CertField, Part, Placeholder, Template, UnknownPlaceholder};
 pub use time_format::{InvalidTimeFormat, TimeFormat};
+pub use timestamp::{InvalidTimestamp, Timestamp};
 pub use upstream::{
     Balance, HashKey, HealthCheck, HealthCheckKind, InvalidTargetAddress, PassiveCheck,
     RouteTimeouts, Target, TargetAddress, Timeouts, Upstream, UpstreamProtocol, UpstreamTls,

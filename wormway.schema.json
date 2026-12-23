@@ -228,7 +228,7 @@
       "properties": {
         "after": {
           "description": "How much of each response goes out at full speed first, such as `\"10MiB\"`. Default:\nnothing.",
-          "pattern": "^[0-9]+(B|KiB|MiB|GiB)$",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$",
           "type": [
             "string",
             "null"
@@ -236,7 +236,7 @@
         },
         "rate": {
           "description": "The most per second, such as `\"512KiB\"`.",
-          "pattern": "^[0-9]+(B|KiB|MiB|GiB)$",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$",
           "type": "string"
         }
       },
@@ -379,11 +379,69 @@
           },
           "type": "array"
         },
+        "enabled": {
+          "description": "Whether the consumer may come in. The credentials of one that is turned off count no\nlonger, and so does its name in a JWT, in the certificate of a client or from an\nauthentication service. Default: `true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expires_at": {
+          "description": "When the consumer may come in no longer, as if it were turned off then: RFC 3339 with an\noffset, such as `\"2027-06-30T00:00:00Z\"`. Default: never.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ConsumerLimits"
+            }
+          ],
+          "description": "What the connections of the consumer may take together."
+        },
         "password_hash": {
           "description": "The bcrypt hash of the password, as `htpasswd -nbB <name> <password>` prints it after\nthe colon, such as `\"$2y$05$...\"`.",
           "pattern": "^\\$2[abxy]\\$(0[4-9]|[12][0-9]|3[01])\\$[./A-Za-z0-9]{53}$",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "quota": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Quota"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How much traffic the consumer may have, such as `{ traffic = \"200GiB\", per = \"month\" }`.\nDefault: no limit."
+        }
+      },
+      "type": "object"
+    },
+    "ConsumerLimits": {
+      "additionalProperties": false,
+      "description": "What the connections of a consumer may take together. They are not for requests on routes,\nwhich have limits of their own with `key = \"consumer\"`.",
+      "properties": {
+        "bandwidth": {
+          "description": "The most bytes per second each way, such as `\"10MiB\"`. Default: no limit.",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "connections": {
+          "description": "The most connections at once. Default: no limit.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
             "null"
           ]
         }
@@ -1226,6 +1284,57 @@
         }
       ]
     },
+    "Quota": {
+      "additionalProperties": false,
+      "description": "The traffic that a consumer may have in a period: what it sends and what it gets. Once it is\nused up, its requests get 429 and its connections end, until the next period starts.",
+      "properties": {
+        "per": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/QuotaPeriod"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The period, which starts at midnight UTC. Default: `\"month\"`."
+        },
+        "traffic": {
+          "description": "The most bytes, such as `\"200GiB\"`.",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "traffic"
+      ],
+      "type": "object"
+    },
+    "QuotaPeriod": {
+      "description": "The period of a [`Quota`].",
+      "oneOf": [
+        {
+          "const": "day",
+          "description": "A day.",
+          "type": "string"
+        },
+        {
+          "const": "week",
+          "description": "A week, from Monday on.",
+          "type": "string"
+        },
+        {
+          "const": "month",
+          "description": "A calendar month.",
+          "type": "string"
+        },
+        {
+          "const": "total",
+          "description": "All the time: the traffic does not come back.",
+          "type": "string"
+        }
+      ]
+    },
     "RateLimit": {
       "additionalProperties": false,
       "description": "A limit on the rate of the requests of a route, counted by key: each key may make `burst`\nrequests at once and gets them back evenly, `requests` of them over `per`, so that on average\nit makes at most `requests` requests per `per`. Requests over the limit are answered with 429\nand a `Retry-After` header. Each instance of Wormway counts on its own.",
@@ -1453,7 +1562,7 @@
         },
         "max_body_size": {
           "description": "The largest request body, such as `\"10MiB\"`; larger ones are answered with 413. Without\nit, any size.",
-          "pattern": "^[0-9]+(B|KiB|MiB|GiB)$",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$",
           "type": [
             "string",
             "null"

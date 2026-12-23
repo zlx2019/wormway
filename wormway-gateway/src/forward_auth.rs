@@ -225,6 +225,7 @@ impl ForwardAuth {
         let values = |name: &HeaderName| response.headers.get_all(name).iter().cloned();
         Ok(Grant {
             consumer,
+            account: None,
             headers: self
                 .copied
                 .iter()
