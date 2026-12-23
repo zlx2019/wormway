@@ -474,6 +474,8 @@ export const zh: Messages = {
     tls: "TLS",
     tlsHint: "用所选的证书提供 HTTPS；HTTP/2 在握手时协商。",
     tlsEndHint: "用所选的证书在这里终结 TLS，上游收到解密后的内容。",
+    tlsTrojanHint:
+      "Trojan 必须有它：流量走在 TLS 连接里，和普通网站的一样，证书如下。",
     tlsProxyHint:
       "客户端与代理之间使用 TLS，证书如下；HTTP 客户端此时可以使用 HTTP/2。",
     alpn: "应用层协议",
@@ -492,11 +494,18 @@ export const zh: Messages = {
         "HTTP 代理，支持 CONNECT 与普通请求。客户端自己说明目的地，代理规则决定怎么去。",
       shadowsocks:
         "Shadowsocks 服务端，在同样的地址上收 TCP 与 UDP。客户端自己说明目的地，代理规则决定怎么去。",
+      trojan:
+        "Trojan 服务端，走 TLS。客户端出示调用方的密码；在其他人看来，它就是下面所选的网站。",
     },
     mixed: "代理：SOCKS5 与 HTTP",
     socks5: "代理：SOCKS5",
     httpProxy: "代理：HTTP",
     shadowsocks: "代理：Shadowsocks",
+    trojan: "代理：Trojan",
+    fallback: "其他人看到的网站",
+    fallbackHint:
+      "没有出示密码的连接由这个 HTTP 监听器来回答，和直接连到它一样：用它的路由、访问规则和上限。",
+    noFallback: "没有：直接关闭他们的连接",
     shadowsocksHint: "客户端怎么加密，两边的设置要一致。",
     method: "加密方法",
     methodHint:
@@ -526,6 +535,7 @@ export const zh: Messages = {
     udpHint:
       "SOCKS5 客户端请求时会得到一个自己专用的 UDP 端口。数据报没有加密，因此启用 TLS 时默认关闭。",
     udpHereHint: "数据报从同样的地址进来，走 UDP。",
+    udpInsideHint: "数据报从客户端的连接里进来。",
     udpPorts: "UDP 端口",
     udpPortsHint:
       "客户端把数据报发往这些端口，同一时间每个客户端占用一个，防火墙需要放行；留空则使用任意空闲端口。",

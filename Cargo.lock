@@ -4979,6 +4979,7 @@ dependencies = [
  "wormway-core",
  "wormway-dns",
  "wormway-outbound",
+ "wormway-protocols",
  "wormway-proxy",
  "wormway-runtime",
  "wormway-testing",

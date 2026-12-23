@@ -15,6 +15,7 @@ use crate::connections::Connections;
 use crate::consumers::AccountsReport;
 use crate::datagram::{DatagramClient, StartedFlow};
 use crate::engine::Engine;
+use crate::handover::{Decrypted, Handover};
 use crate::health::HealthReport;
 use crate::stats::StatsReport;
 use crate::tls::{AcmeReport, TlsReport};
@@ -49,6 +50,13 @@ pub struct Connection {
 pub trait Service: Send + Sync + 'static {
     /// Serves one connection until it ends. Services of UDP listeners get none.
     fn serve(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> BoxFuture<'static> {
+        drop((conn, shutdown));
+        Box::pin(async {})
+    }
+
+    /// Serves one connection that another listener has accepted and ended the TLS of, until it
+    /// ends. Services that no other listener names get none.
+    fn serve_decrypted(self: Arc<Self>, conn: Decrypted, shutdown: Shutdown) -> BoxFuture<'static> {
         drop((conn, shutdown));
         Box::pin(async {})
     }
@@ -109,6 +117,8 @@ pub struct Services {
     stats: Option<Arc<dyn StatsReport>>,
     /// The connections that services pass on.
     connections: Connections,
+    /// Has listeners serve what others have accepted.
+    handover: Handover,
 }
 
 impl Services {
@@ -155,6 +165,11 @@ impl Services {
     /// Returns the list of open connections, which services add those to that they pass on.
     pub fn connections(&self) -> &Connections {
         &self.connections
+    }
+
+    /// Returns what services have other listeners serve a connection with.
+    pub fn handover(&self) -> &Handover {
+        &self.handover
     }
 
     /// Returns the factory of `protocol`.

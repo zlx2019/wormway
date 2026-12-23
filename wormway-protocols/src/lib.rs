@@ -9,5 +9,6 @@ pub mod address;
 mod destination;
 mod random;
 pub mod shadowsocks;
+pub mod trojan;
 
 pub use crate::destination::{Destination, Host};

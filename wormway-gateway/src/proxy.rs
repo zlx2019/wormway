@@ -61,8 +61,6 @@ pub(crate) struct Proxy {
     body_timeout: Duration,
     /// How long a client may take in nothing more of a response.
     send_timeout: Duration,
-    /// Whether the listener has TLS, for `X-Forwarded-Proto`.
-    tls: bool,
     /// Tells the clients behind the trusted proxies.
     clients: Clients,
     /// Where the line of each request goes, if the access log is on.
@@ -81,6 +79,8 @@ pub(crate) struct RequestContext {
     started: Instant,
     /// Who sent the request.
     client: Client,
+    /// Whether its connection has TLS.
+    tls: bool,
     /// The certificate that the client showed the listener, if any.
     identity: Option<Arc<ClientIdentity>>,
     /// When the first target was picked.
@@ -139,6 +139,21 @@ pub(crate) struct RequestContext {
     intercepted: bool,
 }
 
+impl RequestContext {
+    /// Returns what Wormway knows about the request besides its header.
+    fn facts(&self) -> Facts<'_> {
+        Facts {
+            client: &self.client,
+            identity: self.identity.as_deref(),
+            tls: self.tls,
+            id: &self.request_id,
+            consumer: self.consumer.as_deref(),
+            own: &self.own_headers,
+            regexes: self.route.as_ref().map_or(&[], |route| &route.regexes),
+        }
+    }
+}
+
 impl Proxy {
     /// Creates the application of listener `name` with `settings`, keeping HTTP/1.1 connections
     /// for `keepalive` seconds, counting with `strangers` what clients use that nobody knows,
@@ -161,7 +176,6 @@ impl Proxy {
             keepalive,
             body_timeout: settings.http.body_timeout().get(),
             send_timeout: settings.http.send_timeout().get(),
-            tls: settings.tls.is_some(),
             clients: Clients::new(settings)?,
             access_log,
             challenges,
@@ -187,19 +201,6 @@ impl Proxy {
         };
         snapshot.route(self.listener.as_str(), &request).cloned()
     }
-
-    /// Returns what Wormway knows about the request of `ctx` besides its header.
-    fn facts<'a>(&self, ctx: &'a RequestContext) -> Facts<'a> {
-        Facts {
-            client: &ctx.client,
-            identity: ctx.identity.as_deref(),
-            tls: self.tls,
-            id: &ctx.request_id,
-            consumer: ctx.consumer.as_deref(),
-            own: &ctx.own_headers,
-            regexes: ctx.route.as_ref().map_or(&[], |route| &route.regexes),
-        }
-    }
 }
 
 #[async_trait]
@@ -211,6 +212,7 @@ impl ProxyHttp for Proxy {
         RequestContext {
             started: Instant::now(),
             client: Client::default(),
+            tls: false,
             identity: None,
             upstream_started: None,
             attempt_started: None,
@@ -260,6 +262,8 @@ impl ProxyHttp for Proxy {
         session.set_total_drain_timeout(Some(DRAIN_TIMEOUT));
         let request = session.req_header();
         ctx.client = self.clients.identify(peer(session), request);
+        let tls = session.digest().map(|digest| digest.ssl_digest.as_ref());
+        ctx.tls = tls.flatten().is_some();
         ctx.identity = identity(session);
         if request.method == Method::GET
             && let Some(token) = request.uri.path().strip_prefix(CHALLENGE_PATH)
@@ -311,14 +315,14 @@ impl ProxyHttp for Proxy {
                 let Some(rewrite) = &route.rewrite else {
                     return Ok(false);
                 };
-                ctx.target = rewrite.target(session.req_header(), &self.facts(ctx));
+                ctx.target = rewrite.target(session.req_header(), &ctx.facts());
                 if ctx.target.is_some() {
                     return Ok(false);
                 }
                 self.answer_error(session, ctx, 400, Vec::new()).await?;
             }
             Handler::Redirect(target) => {
-                let facts = self.facts(ctx);
+                let facts = ctx.facts();
                 match target.location(session.req_header(), &facts) {
                     Some(to) => {
                         redirect(session, target, to, &route.response_headers, &facts).await?;
@@ -327,10 +331,10 @@ impl ProxyHttp for Proxy {
                 }
             }
             Handler::Respond(fixed) => {
-                respond(session, fixed, &route.response_headers, &self.facts(ctx)).await?;
+                respond(session, fixed, &route.response_headers, &ctx.facts()).await?;
             }
             Handler::Files(files) => {
-                let refusal = files::serve(session, &route, files, &self.facts(ctx)).await?;
+                let refusal = files::serve(session, &route, files, &ctx.facts()).await?;
                 if let Some(refusal) = refusal {
                     let headers = refusal.header.into_iter().collect();
                     self.answer_error(session, ctx, refusal.status, headers)
@@ -631,14 +635,14 @@ impl ProxyHttp for Proxy {
         headers::set_forwarded(
             upstream_request,
             &ctx.client,
-            self.tls,
+            ctx.tls,
             &ctx.request_id,
             consumer,
         )?;
         let Some(route) = &ctx.route else {
             return Ok(());
         };
-        let (request, facts) = (session.req_header(), self.facts(ctx));
+        let (request, facts) = (session.req_header(), ctx.facts());
         if let Some(service) = route.auth.as_ref().and_then(|auth| auth.forward.as_ref()) {
             // Once more, as a client can name them in `Connection` to have them left out.
             for name in service.reserved() {
@@ -685,7 +689,7 @@ impl ProxyHttp for Proxy {
         }
         route
             .response_headers
-            .finish(response, session.req_header(), &self.facts(ctx))
+            .finish(response, session.req_header(), &ctx.facts())
     }
 
     /// Sends the error page that takes the place of the content of the upstream, once that has
@@ -759,7 +763,7 @@ impl Proxy {
             }
         }
         let grant = auth
-            .check(session.req_header(), &self.facts(ctx))
+            .check(session.req_header(), &ctx.facts())
             .await
             .map_err(|refusal| Rejection::from_auth(refusal, auth))?;
         ctx.counter = grant.account.map(|account| account.counter(&self.listener));
@@ -862,7 +866,7 @@ impl Proxy {
     ) -> pingora::Result<()> {
         match &ctx.route {
             Some(route) if !matches!(route.handler, Handler::Files(_)) => {
-                let (request, facts) = (session.req_header(), self.facts(ctx));
+                let (request, facts) = (session.req_header(), ctx.facts());
                 route.response_headers.finish(response, request, &facts)
             }
             _ => headers::add_own(response, &ctx.own_headers),

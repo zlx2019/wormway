@@ -12,6 +12,7 @@ use wormway_core::config::{Listener, Name};
 use wormway_core::net::{AccessList, IpSet};
 
 use crate::datagram::{DatagramClient, Flow};
+use crate::handover::Decrypted;
 use crate::proxy_protocol;
 use crate::service::{Connection, Service, Shutdown};
 use crate::telemetry::ConnectionMetrics;
@@ -128,6 +129,15 @@ impl Host {
             }
         } else if self.door.admits(peer) && self.has_room(peer) {
             self.track(self.service.clone().serve(conn, shutdown));
+        }
+    }
+
+    /// Serves `conn`, which another listener has accepted, like [`Host::spawn`].
+    pub(crate) fn spawn_decrypted(&self, conn: Decrypted) {
+        self.door.metrics.accepted.increment(1);
+        if self.door.admits(conn.peer) && self.has_room(conn.peer) {
+            let (service, shutdown) = (self.service.clone(), self.shutdown.subscribe());
+            self.track(service.serve_decrypted(conn, shutdown));
         }
     }
 

@@ -26,7 +26,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) client: &'a Client,
     /// The certificate that the client showed the listener, if any.
     pub(crate) identity: Option<&'a ClientIdentity>,
-    /// Whether the listener has TLS.
+    /// Whether the connection of the client has TLS.
     pub(crate) tls: bool,
     /// Its ID.
     pub(crate) id: &'a RequestId,

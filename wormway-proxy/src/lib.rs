@@ -1,18 +1,19 @@
-//! The proxies of Wormway: clients name where they want to go, with SOCKS5, HTTP or Shadowsocks,
-//! and the rules of the configuration say how they get there.
+//! The proxies of Wormway: clients name where they want to go, with SOCKS5, HTTP, Shadowsocks or
+//! Trojan, and the rules of the configuration say how they get there.
 //!
-//! [`Proxy`] serves the listeners with protocol `socks5`, `http_proxy`, `mixed` and `shadowsocks`. A
-//! client signs in as a consumer unless the listener has no `auth`, and asks for a connection to a
-//! destination, sends datagrams, or a plain HTTP request for a server. The first of the rules that match decides which
-//! outbound that goes through: straight to the destination, to another proxy, or nowhere. What
-//! goes straight out does not get to destinations that are not on the internet unless the
-//! listener has `private_networks`, whatever names stand for them.
+//! [`Proxy`] serves the listeners with protocol `socks5`, `http_proxy`, `mixed`, `shadowsocks` and
+//! `trojan`. A client signs in as a consumer unless the listener has no `auth`, and asks for a
+//! connection to a destination, sends datagrams, or a plain HTTP request for a server. The first of
+//! the rules that match decides which outbound that goes through: straight to the destination, to
+//! another proxy, or nowhere. What goes straight out does not get to destinations that are not on
+//! the internet unless the listener has `private_networks`, whatever names stand for them.
 //!
 //! What clients ask for counts towards the limits of their consumer, and each connection and each
 //! request gets a line in the access log.
 
 mod association;
 mod datagrams;
+mod disguise;
 mod guard;
 mod http;
 mod passage;
@@ -32,9 +33,10 @@ use wormway_core::config::Protocol;
 use wormway_dns::Resolver;
 use wormway_outbound::Outbounds;
 use wormway_protocols::shadowsocks::Replays;
-use wormway_runtime::{AccessLog, Connections, Services};
+use wormway_runtime::{AccessLog, Connections, Handover, Services};
 use wormway_tls::Certificates;
 
+use crate::disguise::{Registry, Users};
 use crate::guard::Guard;
 use crate::rules::Ruling;
 use crate::service::{ProxyListeners, Shared};
@@ -67,6 +69,8 @@ impl Proxy {
                 rules: Arc::new(ArcSwapOption::empty()),
                 shadowsocks: Arc::new(ArcSwap::default()),
                 replays: Replays::default(),
+                users: Arc::new(ArcSwap::from_pointee(Users::default())),
+                handover: Handover::default(),
                 guard: Guard::default(),
                 connections: Connections::default(),
                 access_log: None,
@@ -85,6 +89,7 @@ impl Proxy {
     pub fn register(mut self, services: &mut Services) {
         telemetry::describe();
         self.shared.connections = services.connections().clone();
+        self.shared.handover = services.handover().clone();
         services.add_engine(Ruling {
             target: self.shared.rules.clone(),
             outbounds: self.outbounds,
@@ -94,12 +99,17 @@ impl Proxy {
             accounts: self.shared.accounts.clone(),
             base: self.shared.certificates.base().to_owned(),
         });
+        services.add_engine(Registry {
+            target: self.shared.users.clone(),
+            accounts: self.shared.accounts.clone(),
+        });
         let listeners = ProxyListeners(Arc::new(self.shared));
         for protocol in [
             Protocol::Socks5,
             Protocol::HttpProxy,
             Protocol::Mixed,
             Protocol::Shadowsocks,
+            Protocol::Trojan,
         ] {
             services.register(protocol, listeners.clone());
         }

@@ -14,8 +14,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::upstream::is_host_name;
 use super::{Duration, IpNet, Name, TextRegex};
 
-/// Settings of a listener that is a proxy, with protocol `socks5`, `http_proxy`, `mixed` or
-/// `shadowsocks`: who may use it, and how far it goes.
+/// Settings of a listener that is a proxy, with protocol `socks5`, `http_proxy`, `mixed`,
+/// `shadowsocks` or `trojan`: who may use it, and how far it goes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -23,11 +23,11 @@ pub struct ProxySettings {
     /// Ask clients for the name and the password of a consumer. Without it, whoever can connect
     /// may use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are
     /// found and abused within hours. With protocol `shadowsocks`, the key of the listener is what
-    /// clients need instead. Default: `true`.
+    /// clients need instead; `trojan` cannot do without. Default: `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<bool>,
-    /// The consumers that may use the proxy. Default: every one with a password, which protocol
-    /// `shadowsocks` needs as `password`, since a hash is not enough to encrypt with.
+    /// The consumers that may use the proxy. Default: every one with a password, which protocols
+    /// `shadowsocks` and `trojan` need as `password`, since its hash does not tell them enough.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub consumers: Vec<Name>,
     /// Let clients reach addresses that are not on the internet as well: those of this machine,
@@ -45,8 +45,8 @@ pub struct ProxySettings {
     pub idle_timeout: Option<Duration>,
     /// Pass datagrams on as well. Clients that speak SOCKS5 get a UDP port of their own when they
     /// ask for it; what they send there is not encrypted, so with `tls` the default is `false`.
-    /// With protocol `shadowsocks`, datagrams come in at the addresses of the listener. Default:
-    /// `true` otherwise.
+    /// With protocol `shadowsocks`, datagrams come in at the addresses of the listener, and with
+    /// `trojan` over the connections of the clients. Default: `true` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp: Option<bool>,
     /// The ports that clients send their datagrams to with SOCKS5, such as `"40000-40999"`, one

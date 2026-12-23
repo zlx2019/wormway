@@ -11,8 +11,8 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::runtime::Handle;
 use wormway_core::config::{Config, ConfigError, Issue, Listener, Name, Protocol};
 use wormway_runtime::{
-    ApplyError, BoxError, BoxFuture, Connection, Engine, Server, Service, ServiceFactory, Services,
-    Shutdown, Staged,
+    ApplyError, BoxError, BoxFuture, Connection, Decrypted, Duplex, Engine, Handover, Server,
+    Service, ServiceFactory, Services, Shutdown, Staged, TlsFacts,
 };
 
 /// Answers every line with `<generation> <draining> <line>`, and the line `who` with the address
@@ -26,23 +26,73 @@ struct Echo {
 impl Service for Echo {
     /// Echoes lines until the client closes the connection.
     fn serve(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> BoxFuture<'static> {
+        Box::pin(self.echo(conn.stream, conn.peer, conn.proxy, shutdown))
+    }
+
+    /// Does the same for the connections of others.
+    fn serve_decrypted(self: Arc<Self>, conn: Decrypted, shutdown: Shutdown) -> BoxFuture<'static> {
+        Box::pin(self.echo(conn.stream, conn.peer, None, shutdown))
+    }
+}
+
+impl Echo {
+    /// Echoes the lines of the client at `peer`, which `proxy` has told, over `stream`.
+    async fn echo(
+        self: Arc<Self>,
+        stream: impl Duplex,
+        peer: SocketAddr,
+        proxy: Option<SocketAddr>,
+        shutdown: Shutdown,
+    ) {
+        let proxy = proxy.map_or("-".to_owned(), |proxy| proxy.ip().to_string());
+        let who = format!("{peer} {proxy}\n");
+        let (read, mut write) = tokio::io::split(stream);
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let reply = match line.as_str() {
+                "who" => who.clone(),
+                line => format!("{} {} {line}\n", self.generation, *shutdown.borrow()),
+            };
+            if write.write_all(reply.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Has listener `web` serve its connections. It builds itself.
+#[derive(Clone)]
+struct Passer {
+    /// Reaches the other listener.
+    handover: Handover,
+    /// Connections that nobody took.
+    lost: Arc<AtomicUsize>,
+}
+
+impl Service for Passer {
+    /// Passes the connection on.
+    fn serve(self: Arc<Self>, conn: Connection, _: Shutdown) -> BoxFuture<'static> {
         Box::pin(async move {
-            let proxy = conn
-                .proxy
-                .map_or("-".to_owned(), |proxy| proxy.ip().to_string());
-            let who = format!("{} {proxy}\n", conn.peer);
-            let (read, mut write) = conn.stream.into_split();
-            let mut lines = BufReader::new(read).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let reply = match line.as_str() {
-                    "who" => who.clone(),
-                    line => format!("{} {} {line}\n", self.generation, *shutdown.borrow()),
-                };
-                if write.write_all(reply.as_bytes()).await.is_err() {
-                    break;
-                }
+            let decrypted = Decrypted {
+                peer: conn.peer,
+                tls: TlsFacts {
+                    version: "TLSv1_3",
+                    cipher: "TLS13_AES_128_GCM_SHA256",
+                    http2: false,
+                },
+                stream: Box::new(conn.stream),
+            };
+            if !self.handover.pass(&name("web"), decrypted) {
+                self.lost.fetch_add(1, Ordering::SeqCst);
             }
         })
+    }
+}
+
+impl ServiceFactory for Passer {
+    /// All of them are the same.
+    fn create(&self, _: &Name, _: &Listener) -> Result<Arc<dyn Service>, BoxError> {
+        Ok(Arc::new(self.clone()))
     }
 }
 
@@ -125,6 +175,11 @@ impl Staged for Recorded {
 const WEB: &str = "[listeners.web]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"http\"\n";
 /// A second listener on any free loopback port.
 const API: &str = "[listeners.api]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"http\"\n";
+
+/// Makes a name of `text`.
+fn name(text: &str) -> Name {
+    text.parse().expect("a name")
+}
 
 /// Parses a configuration, adding `version = 1` in front.
 fn parse(text: &str) -> Config {
@@ -766,4 +821,55 @@ async fn closes_connections_beyond_the_limit() {
         assert!(Instant::now() < deadline, "the place is not given back");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Listeners serve connections that others have accepted like their own: by their own rules and
+/// limits, with the service that they have at the time, and until that ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serves_connections_of_other_listeners() {
+    let port = free_port();
+    let front = format!(
+        "[listeners.front]\nlisten = [\"127.0.0.1:{port}\"]\nprotocol = \"socks5\"\nproxy = {{ auth = false }}\n"
+    );
+    let with = |web: &str| parse(&format!("{front}{web}"));
+    let mut services = Services::new();
+    services.register(Protocol::Http, EchoFactory::default());
+    let passer = Passer {
+        handover: services.handover().clone(),
+        lost: Arc::default(),
+    };
+    services.register(Protocol::Socks5, passer.clone());
+    let limited = format!("{WEB}max_connections = 1\n");
+    let server = Server::start(Handle::current(), services, with(&limited)).await;
+    let server = server.expect("start");
+    let front = addr(&server, "front").await;
+
+    let mut first = Client::connect(front).await;
+    let who = first.ask("who").await.expect("an answer");
+    assert!(
+        who.starts_with("127.0.0.1:") && who.ends_with(" -"),
+        "{who}"
+    );
+    assert_eq!(first.ask("one").await.as_deref(), Some("1 false one"));
+    assert_eq!(Client::connect(front).await.ask("two").await, None);
+
+    // The service has changed, and the one before keeps what it has.
+    server.apply(with(WEB)).await.expect("apply");
+    assert_eq!(first.ask("three").await.as_deref(), Some("1 true three"));
+    let mut second = Client::connect(front).await;
+    assert_eq!(second.ask("four").await.as_deref(), Some("2 false four"));
+    let closed = format!("{WEB}access = {{ deny = [\"127.0.0.1\"] }}\n");
+    server.apply(with(&closed)).await.expect("apply");
+    assert_eq!(Client::connect(front).await.ask("five").await, None);
+    assert_eq!(passer.lost.load(Ordering::SeqCst), 0);
+
+    server.apply(with("")).await.expect("apply");
+    assert_eq!(Client::connect(front).await.ask("six").await, None);
+    // The client may know a moment before.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while passer.lost.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "nobody says that it is lost");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(second.ask("seven").await.as_deref(), Some("2 true seven"));
 }

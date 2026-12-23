@@ -48,6 +48,13 @@ pub(crate) trait Caller: Send {
     /// get lost now and then, so nobody has to know if this one does.
     fn answer(&mut self, from: &[u8], payload: &[u8]);
 
+    /// Has the answers leave that wait for others to go with. It is ready once the client cannot be
+    /// reached any longer.
+    fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let _ = cx;
+        Poll::Pending
+    }
+
     /// Gives back what it holds only for when much comes at once.
     fn rest(&mut self) {}
 }
@@ -121,6 +128,9 @@ impl Association {
         });
         if let Poll::Ready(reason) = polled {
             return Poll::Ready(Some(reason));
+        }
+        if self.caller.poll_send(cx).is_ready() {
+            return Poll::Ready(None);
         }
         while looks.poll_tick(cx).is_ready() {
             if progress.heard.elapsed() >= self.idle {

@@ -23,7 +23,7 @@ metrics.workspace = true
 nix.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 wormway-accounts.workspace = true
 wormway-core.workspace = true

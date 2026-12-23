@@ -82,17 +82,9 @@ async fn connect(
     request: Accepted,
 ) -> Option<Opened> {
     let mut passage = Passage::new(service.clone(), client, PROTOCOL);
-    passage.heads_for(&request.destination);
-    let connecting = async {
-        let account = request.user.and_then(|user| server.account(user));
-        if let Some(account) = account {
-            passage.consumer = Some(account.name().clone());
-            service.admit(account)?;
-        }
-        passage.count(account)?;
-        service.reach(&request.destination, &mut passage).await
-    };
-    match connecting.await {
+    let account = request.user.and_then(|user| server.account(user));
+    let leading = service.lead(account, &request.destination, &mut passage);
+    match leading.await {
         Ok(upstream) => Some(Opened::Tunnel(Tunnel {
             client: Stream::boxed(request.speech.over(stream)),
             first: request.first,

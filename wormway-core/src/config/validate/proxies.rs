@@ -18,6 +18,7 @@ pub(super) fn check_listener(
         let problem = "only for protocol \"shadowsocks\"";
         issues.push(Issue::new(at("shadowsocks"), problem));
     }
+    check_fallback(config, name, listener, issues);
     if !listener.protocol.is_proxy() {
         if !proxy.is_default() {
             let problem = "only for listeners that are proxies, such as with protocol \"mixed\"";
@@ -41,6 +42,11 @@ pub(super) fn check_listener(
     if encrypts {
         check_shadowsocks(name, listener, issues);
     }
+    let trojan = listener.protocol == Protocol::Trojan;
+    if trojan && listener.tls.is_none() {
+        let problem = "missing: protocol \"trojan\" does not encrypt by itself";
+        issues.push(Issue::new(at("tls"), problem));
+    }
     if proxy.auth() {
         for (i, consumer) in proxy.consumers.iter().enumerate() {
             let problem = match config.consumers.get(consumer) {
@@ -48,9 +54,10 @@ pub(super) fn check_listener(
                 Some(known) if !known.has_password() => {
                     format!("consumer \"{consumer}\" has no password, which the proxy asks for")
                 }
-                Some(known) if encrypts && known.password.is_none() => {
+                Some(known) if (encrypts || trojan) && known.password.is_none() => {
                     format!(
-                        "consumer \"{consumer}\" has only the hash of its password, which is not enough to encrypt with"
+                        "consumer \"{consumer}\" has only the hash of its password, and protocol \"{}\" needs the password itself",
+                        listener.protocol
                     )
                 }
                 Some(_) => continue,
@@ -63,11 +70,35 @@ pub(super) fn check_listener(
         let problem = "needs auth: without it, clients do not say who they are";
         issues.push(Issue::new(at("proxy.consumers"), problem));
     }
+    if trojan {
+        let problem = "not false with protocol \"trojan\", where the password is all that tells clients from others";
+        issues.push(Issue::new(at("proxy.auth"), problem));
+        return;
+    }
     let reachable = listener.listen.iter().any(|addr| !addr.ip().is_loopback());
     if reachable && listener.access.allow.is_empty() && !encrypts {
         let problem = "false would open the proxy to everyone: listen on loopback addresses only, or name the networks that may use it in access.allow";
         issues.push(Issue::new(at("proxy.auth"), problem));
     }
+}
+
+/// Only listeners that look like a web server to strangers have a fallback, which is one.
+fn check_fallback(config: &Config, name: &Name, listener: &Listener, issues: &mut Vec<Issue>) {
+    let Some(fallback) = &listener.fallback else {
+        return;
+    };
+    let problem = match config.listeners.get(fallback) {
+        _ if listener.protocol != Protocol::Trojan => "only for protocol \"trojan\"".to_owned(),
+        None => format!("unknown listener \"{fallback}\""),
+        Some(known) if known.protocol != Protocol::Http => {
+            format!(
+                "listener \"{fallback}\" has protocol \"{}\", not \"http\"",
+                known.protocol
+            )
+        }
+        Some(_) => return,
+    };
+    issues.push(Issue::new(format!("listeners.{name}.fallback"), problem));
 }
 
 /// The settings for datagrams of listener `name` mean something with its protocol.
@@ -81,8 +112,8 @@ fn check_datagrams(name: &Name, listener: &Listener, issues: &mut Vec<Issue>) {
         let problem = match listener.protocol {
             Protocol::HttpProxy => "not with protocol \"http_proxy\": HTTP has no datagrams",
             _ if field == "udp" => continue,
-            Protocol::Shadowsocks => {
-                "only for SOCKS5: with protocol \"shadowsocks\", datagrams come in at the addresses of the listener"
+            Protocol::Shadowsocks | Protocol::Trojan => {
+                "only for SOCKS5: with this protocol, datagrams come in at the addresses of the listener"
             }
             _ if !listener.proxies_datagrams() => "needs udp, which is off",
             _ => continue,
@@ -218,6 +249,15 @@ mod tests {
             protocol = "shadowsocks"
             shadowsocks = {{ method = "chacha20-ietf-poly1305", key = "any text" }}
             proxy = {{ auth = false, udp = false }}
+            [listeners.trojan]
+            listen = ["0.0.0.0:443"]
+            protocol = "trojan"
+            tls = {{ certificates = ["site"] }}
+            fallback = "web"
+            proxy = {{ consumers = ["carol"], udp = false }}
+            [listeners.web]
+            listen = ["127.0.0.1:80"]
+            protocol = "http"
             [rules.mail]
             match = {{ ports = [25], listeners = ["all", "ss"], consumers = ["keys-only"] }}
             outbound = "block"
@@ -277,6 +317,21 @@ mod tests {
             listen = ["127.0.0.1:1090"]
             protocol = "mixed"
             shadowsocks = {{ key = "unused" }}
+            [listeners.k-bare]
+            listen = ["127.0.0.1:1091"]
+            protocol = "trojan"
+            fallback = "l-more"
+            proxy = {{ auth = false, udp_ports = "1-2" }}
+            [listeners.l-more]
+            listen = ["127.0.0.1:1092"]
+            protocol = "trojan"
+            tls = {{ certificates = ["site"] }}
+            fallback = "none"
+            proxy = {{ consumers = ["alice"] }}
+            [listeners.m-mixed]
+            listen = ["127.0.0.1:1093"]
+            protocol = "mixed"
+            fallback = "c-web"
             [routes.r]
             listeners = ["b-odd"]
             respond = {{ status = 204 }}
@@ -306,6 +361,14 @@ mod tests {
             "listeners.h-shared.shadowsocks.key",
             "listeners.i-new.shadowsocks.key",
             "listeners.j-mixed.shadowsocks",
+            "listeners.k-bare.fallback",
+            "listeners.k-bare.proxy.udp_ports",
+            "listeners.k-bare.tls",
+            "listeners.k-bare.proxy.auth",
+            "listeners.l-more.fallback",
+            "listeners.l-more.proxy.consumers[0]",
+            "listeners.l-more.tls.certificates[0]",
+            "listeners.m-mixed.fallback",
             "routes.r.listeners[0]",
             "rules.r.outbound",
             "rules.r.match.listeners[1]",

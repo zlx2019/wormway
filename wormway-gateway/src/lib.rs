@@ -23,6 +23,7 @@ mod errors;
 mod fetch;
 mod files;
 mod forward_auth;
+mod handed;
 mod headers;
 mod health;
 mod l4;

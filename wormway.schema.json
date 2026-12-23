@@ -1123,6 +1123,14 @@
           ],
           "description": "Which addresses may connect; the connections of the others are closed. It goes by the\naddress that connects, or the one that the PROXY protocol tells. Behind proxies that tell\nthe client in a header, use `access` of the routes instead."
         },
+        "fallback": {
+          "description": "The listener with protocol `http` that serves whoever is no client of the proxy, for protocol\n`trojan`: to everyone who does not know a password, the addresses are those of a web server.\nIt serves these connections as its own, with its access rules and limits, whether it has\nTLS or not. Default: they are closed.",
+          "pattern": "^[a-z0-9_-]{1,64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "http": {
           "allOf": [
             {
@@ -1514,6 +1522,11 @@
           "const": "shadowsocks",
           "description": "A Shadowsocks server: connections and datagrams, encrypted with keys that both sides\nknow. Clients name their destinations as with the other proxies. Needs `shadowsocks`.",
           "type": "string"
+        },
+        {
+          "const": "trojan",
+          "description": "A Trojan server: clients show their password over TLS and name their destination, for\nconnections and datagrams. Needs `tls`. Whoever shows none gets to the listener in\n`fallback`.",
+          "type": "string"
         }
       ]
     },
@@ -1534,10 +1547,10 @@
     },
     "ProxySettings": {
       "additionalProperties": false,
-      "description": "Settings of a listener that is a proxy, with protocol `socks5`, `http_proxy`, `mixed` or\n`shadowsocks`: who may use it, and how far it goes.",
+      "description": "Settings of a listener that is a proxy, with protocol `socks5`, `http_proxy`, `mixed`,\n`shadowsocks` or `trojan`: who may use it, and how far it goes.",
       "properties": {
         "auth": {
-          "description": "Ask clients for the name and the password of a consumer. Without it, whoever can connect\nmay use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are\nfound and abused within hours. With protocol `shadowsocks`, the key of the listener is what\nclients need instead. Default: `true`.",
+          "description": "Ask clients for the name and the password of a consumer. Without it, whoever can connect\nmay use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are\nfound and abused within hours. With protocol `shadowsocks`, the key of the listener is what\nclients need instead; `trojan` cannot do without. Default: `true`.",
           "type": [
             "boolean",
             "null"
@@ -1552,7 +1565,7 @@
           ]
         },
         "consumers": {
-          "description": "The consumers that may use the proxy. Default: every one with a password, which protocol\n`shadowsocks` needs as `password`, since a hash is not enough to encrypt with.",
+          "description": "The consumers that may use the proxy. Default: every one with a password, which protocols\n`shadowsocks` and `trojan` need as `password`, since its hash does not tell them enough.",
           "items": {
             "pattern": "^[a-z0-9_-]{1,64}$",
             "type": "string"
@@ -1575,7 +1588,7 @@
           ]
         },
         "udp": {
-          "description": "Pass datagrams on as well. Clients that speak SOCKS5 get a UDP port of their own when they\nask for it; what they send there is not encrypted, so with `tls` the default is `false`.\nWith protocol `shadowsocks`, datagrams come in at the addresses of the listener. Default:\n`true` otherwise.",
+          "description": "Pass datagrams on as well. Clients that speak SOCKS5 get a UDP port of their own when they\nask for it; what they send there is not encrypted, so with `tls` the default is `false`.\nWith protocol `shadowsocks`, datagrams come in at the addresses of the listener, and with\n`trojan` over the connections of the clients. Default: `true` otherwise.",
           "type": [
             "boolean",
             "null"

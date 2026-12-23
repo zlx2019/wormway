@@ -1,0 +1,329 @@
+//! Trojan: over TLS, a client starts with a hash of its password, and then says where it wants to
+//! go. Whatever starts otherwise is for the web server that the server looks like.
+//!
+//! After the request, a connection is as good as one to the destination. Clients that send
+//! datagrams have each one behind its destination and its length, on the same connection, and
+//! what comes back likewise.
+
+use std::ops::Range;
+
+use aws_lc_rs::digest::{SHA224, digest};
+use bytes::{BufMut, BytesMut};
+
+use crate::address;
+use crate::destination::Destination;
+
+/// What stands for a password: the digits of its SHA-224.
+pub type PasswordHash = [u8; 56];
+/// The end of a line.
+const END: [u8; 2] = *b"\r\n";
+/// The command that asks for a connection.
+const CONNECT: u8 = 1;
+/// The command that announces datagrams.
+const ASSOCIATE: u8 = 3;
+
+/// Returns what stands for `password`.
+pub fn hash(password: &str) -> PasswordHash {
+    let hash = digest(&SHA224, password.as_bytes());
+    let mut digits = [0; 56];
+    for (pair, byte) in digits.as_chunks_mut().0.iter_mut().zip(hash.as_ref()) {
+        let digit = |value: u8| b"0123456789abcdef"[usize::from(value)];
+        *pair = [digit(byte >> 4), digit(byte & 0xf)];
+    }
+    digits
+}
+
+/// What a client starts with.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Opening<'a> {
+    /// The hash of a password, and what comes after it.
+    Password(&'a PasswordHash, &'a [u8]),
+    /// Something else.
+    Other,
+    /// Too little to tell.
+    More,
+}
+
+impl<'a> Opening<'a> {
+    /// Looks at the first `bytes` of a client.
+    pub fn read(bytes: &'a [u8]) -> Self {
+        let digits = bytes.len().min(size_of::<PasswordHash>());
+        let is_digit = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+        if !bytes[..digits].iter().all(is_digit) {
+            return Self::Other;
+        }
+        let Some((hash, rest)) = bytes.split_first_chunk() else {
+            return Self::More;
+        };
+        match rest {
+            [b'\r', b'\n', rest @ ..] => Self::Password(hash, rest),
+            [] | [b'\r'] => Self::More,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Something that makes no sense.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("malformed")]
+pub struct Malformed;
+
+/// What a client asks for after its password.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// A connection to this destination.
+    Connect(Destination),
+    /// To send datagrams.
+    Associate,
+}
+
+impl Request {
+    /// Reads what a client asks for from `bytes`, and returns it with the number of bytes that it
+    /// takes, or `None` if there are too few so far.
+    pub fn read(bytes: &[u8]) -> Result<Option<(Self, usize)>, Malformed> {
+        let [command, rest @ ..] = bytes else {
+            return Ok(None);
+        };
+        if !matches!(*command, CONNECT | ASSOCIATE) {
+            return Err(Malformed);
+        }
+        let Some((written, rest)) = split_address(rest)? else {
+            return Ok(None);
+        };
+        let Some((end, _)) = rest.split_first_chunk() else {
+            return Ok(None);
+        };
+        if *end != END {
+            return Err(Malformed);
+        }
+        let request = match *command {
+            CONNECT => Self::Connect(address::read(written).ok_or(Malformed)?),
+            // Where the client would like to send them says nothing yet.
+            _ => Self::Associate,
+        };
+        Ok(Some((request, 1 + written.len() + END.len())))
+    }
+
+    /// Writes the request of a client with the password that `hash` stands for.
+    pub fn write(&self, hash: &PasswordHash) -> Vec<u8> {
+        let (command, written) = match self {
+            Self::Connect(destination) => (CONNECT, address::write(destination)),
+            // No destination in particular.
+            Self::Associate => (ASSOCIATE, vec![address::IPV4, 0, 0, 0, 0, 0, 0]),
+        };
+        [&hash[..], &END, &[command], &written, &END].concat()
+    }
+}
+
+/// What bytes start with, and the rest of them.
+type Split<'a> = (&'a [u8], &'a [u8]);
+
+/// Splits `bytes` behind the destination that they start with, or returns `None` if there are too
+/// few of them so far.
+fn split_address(bytes: &[u8]) -> Result<Option<Split<'_>>, Malformed> {
+    match (address::length(bytes), bytes) {
+        (Some(length), _) => Ok(bytes.split_at_checked(length)),
+        (None, [] | [address::NAME]) => Ok(None),
+        (None, _) => Err(Malformed),
+    }
+}
+
+/// A datagram on a connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Datagram {
+    /// Where its destination is, in the form of SOCKS5, or where it comes from.
+    pub address: Range<usize>,
+    /// Where the bytes are that go there.
+    pub payload: Range<usize>,
+}
+
+impl Datagram {
+    /// Finds the datagram that `bytes` start with, whose payload is the last of it, or returns
+    /// `None` if there are too few so far.
+    pub fn read(bytes: &[u8]) -> Result<Option<Self>, Malformed> {
+        let Some((written, rest)) = split_address(bytes)? else {
+            return Ok(None);
+        };
+        let Some(([high, low, end @ ..], _)) = rest.split_first_chunk::<4>() else {
+            return Ok(None);
+        };
+        if *end != END {
+            return Err(Malformed);
+        }
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        let start = written.len() + 4;
+        Ok((bytes.len() >= start + length).then_some(Self {
+            address: 0..written.len(),
+            payload: start..start + length,
+        }))
+    }
+
+    /// Writes `payload`, which goes to the place that is `written` in the form of SOCKS5, or comes
+    /// from there, at the end of `out`. Nothing is written if it is too long, which no datagram is.
+    pub fn write(written: &[u8], payload: &[u8], out: &mut BytesMut) {
+        let Ok(length) = u16::try_from(payload.len()) else {
+            return;
+        };
+        out.reserve(written.len() + 4 + payload.len());
+        out.put_slice(written);
+        out.put_u16(length);
+        out.put_slice(&END);
+        out.put_slice(payload);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wormway_testing::garbled;
+
+    use super::*;
+    use crate::destination::Host;
+
+    /// The hash of `password` as `printf password | shasum -a 224` prints it.
+    const HASH: &[u8; 56] = b"d63dc919e201d7bc4c825630d2cf25fdc93d4b2f0d46706d29038d01";
+
+    /// Where a client wants to go.
+    fn destination() -> Destination {
+        Destination::new(Host::parse("site.test").unwrap(), 443).unwrap()
+    }
+
+    /// Passwords are told from whatever else a client may start with as soon as possible.
+    #[test]
+    fn tells_passwords_from_other_openings() {
+        assert_eq!(&hash("password"), HASH);
+        let line = [&HASH[..], b"\r\n\x01rest"].concat();
+        assert_eq!(Opening::read(&line), Opening::Password(HASH, b"\x01rest"));
+        for length in [0, 1, 20, 56, 57] {
+            assert_eq!(Opening::read(&line[..length]), Opening::More, "{length}");
+        }
+        for other in [
+            &b"GET / HTTP/1.1\r\n"[..],
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            b"abc GET",
+            &[&HASH[..], b"\n"].concat(),
+            &[&HASH[..], b"\r\r"].concat(),
+            &HASH.to_ascii_uppercase(),
+            &[&HASH[..], b"0\r\n"].concat(),
+        ] {
+            assert_eq!(Opening::read(other), Opening::Other, "{other:?}");
+        }
+    }
+
+    /// Requests are read the way that they were written, once all of them is there.
+    #[test]
+    fn reads_and_writes_requests() {
+        for request in [Request::Connect(destination()), Request::Associate] {
+            let written = request.write(HASH);
+            let Opening::Password(hash, rest) = Opening::read(&written) else {
+                panic!("no password");
+            };
+            assert_eq!(hash, HASH);
+            for length in 0..rest.len() {
+                assert_eq!(Request::read(&rest[..length]), Ok(None), "{length}");
+            }
+            let more = [rest, b"more"].concat();
+            assert_eq!(Request::read(&more), Ok(Some((request, rest.len()))));
+        }
+        for broken in [
+            &b"\x02\x01\x7f\0\0\x01\0\x50\r\n"[..],
+            b"\x01\x02",
+            b"\x01\x01\x7f\0\0\x01\0\x50\n\n",
+            b"\x01\x01\x7f\0\0\x01\0\0\r\n",
+        ] {
+            assert_eq!(Request::read(broken), Err(Malformed), "{broken:?}");
+        }
+    }
+
+    /// Datagrams on a connection are split where one ends and the next one starts.
+    #[test]
+    fn reads_and_writes_datagrams() {
+        let to = address::write(&destination());
+        let mut bytes = BytesMut::new();
+        for payload in [&b"one"[..], b"", &[7; 1400]] {
+            Datagram::write(&to, payload, &mut bytes);
+        }
+        let mut rest = &bytes[..];
+        for payload in [&b"one"[..], b"", &[7; 1400]] {
+            for length in 0..to.len() + 4 + payload.len() {
+                assert_eq!(Datagram::read(&rest[..length]), Ok(None), "{length}");
+            }
+            let datagram = Datagram::read(rest).unwrap().unwrap();
+            assert_eq!(rest[datagram.address], to);
+            assert_eq!(rest[datagram.payload.clone()], *payload);
+            rest = &rest[datagram.payload.end..];
+        }
+        assert_eq!(Datagram::read(rest), Ok(None));
+        for broken in [&b"\x05"[..], b"\x01\x7f\0\0\x01\0\x50\0\x01ab"] {
+            assert_eq!(Datagram::read(broken), Err(Malformed), "{broken:?}");
+        }
+        let before = bytes.len();
+        Datagram::write(&to, &vec![0; 0x10000], &mut bytes);
+        assert_eq!(bytes.len(), before);
+    }
+
+    /// Returns the bytes that `digits` stand for.
+    fn bytes(digits: &str) -> Vec<u8> {
+        let (pairs, _) = digits.as_bytes().as_chunks::<2>();
+        let byte = |pair: &[u8; 2]| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16);
+        pairs.iter().map(|pair| byte(pair).unwrap()).collect()
+    }
+
+    /// What mihomo 1.19.4 sends with this password: a request for site.test:443 with `hello`
+    /// behind it, and a datagram for 192.0.2.9:443 with `question` in it.
+    #[test]
+    fn understands_another_client() {
+        let password = "62653637386563623065316531336664306331343430393935663433323235\
+                        636138336165623636373137653865613739306238363766320d0a";
+        let requests = [
+            ("010309736974652e7465737401bb0d0a", "68656c6c6f"),
+            (
+                "0301c000020901bb0d0a",
+                "01c000020901bb00080d0a7175657374696f6e",
+            ),
+        ];
+        let [connect, associate] = requests.map(|(request, rest)| {
+            let sent = bytes(&[password, request, rest].concat());
+            let Opening::Password(shown, asked) = Opening::read(&sent) else {
+                panic!("no password");
+            };
+            assert_eq!(*shown, hash("correct horse"));
+            let (request, length) = Request::read(asked).unwrap().unwrap();
+            (request, asked[length..].to_vec())
+        });
+        assert_eq!(connect.0, Request::Connect(destination()));
+        assert_eq!(connect.1, b"hello");
+        assert_eq!(associate.0, Request::Associate);
+        let datagram = Datagram::read(&associate.1).unwrap().unwrap();
+        let to = address::read(&associate.1[datagram.address]).unwrap();
+        assert_eq!(to.to_string(), "192.0.2.9:443");
+        assert_eq!(&associate.1[datagram.payload], b"question");
+    }
+
+    /// Whatever comes in, what is read is where it says, and never more than there is.
+    #[test]
+    fn puts_up_with_anything() {
+        let to = address::write(&destination());
+        let mut datagrams = BytesMut::new();
+        Datagram::write(&to, b"payload", &mut datagrams);
+        let messages = [
+            Request::Connect(destination()).write(HASH),
+            Request::Associate.write(HASH),
+            datagrams.to_vec(),
+        ];
+        let mut read = 0;
+        for bytes in garbled(&messages, 20_000) {
+            if let Opening::Password(_, rest) = Opening::read(&bytes)
+                && let Ok(Some((_, length))) = Request::read(rest)
+            {
+                assert!(length <= rest.len());
+                read += 1;
+            }
+            if let Ok(Some(datagram)) = Datagram::read(&bytes) {
+                assert!(datagram.address.end < datagram.payload.start);
+                assert!(datagram.payload.end <= bytes.len());
+                read += 1;
+            }
+        }
+        assert!(read > 1000, "{read}");
+    }
+}

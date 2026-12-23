@@ -4,6 +4,8 @@
 mod common;
 #[path = "../../wormway-gateway/tests/common/log_file.rs"]
 mod log_file;
+#[path = "common/tls.rs"]
+mod tls;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -21,15 +23,12 @@ use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::common::{
     LIMIT, addr, apply, closed, connect, consumer, echo, exchange, rest, serve, start,
 };
 use crate::log_file::LogFile;
+use crate::tls::{certificate, connect_tls};
 
 /// A listener called `proxy` with `protocol` and the settings `more`, for alice and `rest`.
 fn config(protocol: &str, more: &str, rest: &str) -> String {
@@ -465,35 +464,6 @@ async fn keeps_requests_to_the_quota() {
     let error = lines[0]["error"].as_str().expect("why");
     assert!(error.contains("traffic quota used up"), "{error}");
     assert_eq!(lines[1]["status"], 429);
-}
-
-/// The certificate and the key of `site.test` in `dir`, and the settings that use them. Returns
-/// the certificate for clients.
-fn certificate(dir: &std::path::Path) -> (String, RootCertStore) {
-    let made = rcgen::generate_simple_self_signed(["site.test".to_owned()]).expect("certificate");
-    std::fs::write(dir.join("site.pem"), made.cert.pem()).expect("write");
-    std::fs::write(dir.join("site.key"), made.signing_key.serialize_pem()).expect("write");
-    let mut roots = RootCertStore::empty();
-    roots.add(made.cert.der().clone()).expect("root");
-    let settings = "[certificates.site]\ncert = \"site.pem\"\nkey = \"site.key\"\n";
-    (settings.to_owned(), roots)
-}
-
-/// Connects to `address` with TLS, offering the application protocols `alpn`.
-async fn connect_tls(
-    address: SocketAddr,
-    roots: RootCertStore,
-    alpn: &[&[u8]],
-) -> TlsStream<TcpStream> {
-    let config = ClientConfig::builder_with_provider(wormway_tls::provider());
-    let config = config.with_safe_default_protocol_versions();
-    let config = config.expect("versions").with_root_certificates(roots);
-    let mut config = config.with_no_client_auth();
-    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
-    let name = ServerName::try_from("site.test").expect("name");
-    let connecting = TlsConnector::from(Arc::new(config)).connect(name, connect(address).await);
-    let connecting = tokio::time::timeout(LIMIT, connecting);
-    connecting.await.expect("in time").expect("handshake")
 }
 
 /// Over HTTP/2, one connection has many tunnels and requests at the same time, each with its

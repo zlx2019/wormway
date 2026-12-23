@@ -253,6 +253,7 @@ impl Server {
         {
             let mut state = self.state.lock().await;
             state.closed = true;
+            self.services.handover().publish(std::iter::empty());
             for socket in state.sockets.drain(..) {
                 socket.close();
             }
@@ -390,6 +391,9 @@ impl Server {
     /// Switches the running listeners over to `plan`. Everything that can fail happened in
     /// [`Server::plan`].
     fn commit(&self, state: &mut State, plan: Plan) {
+        // New listeners may name others as soon as they accept something.
+        let hosts = plan.hosts.iter().map(|(name, (_, host))| (name, host));
+        self.services.handover().publish(hosts);
         let mut current: Vec<Option<Socket>> = state.sockets.drain(..).map(Some).collect();
         let mut sockets = Vec::with_capacity(plan.sockets.len());
         for (owner, planned) in plan.sockets {

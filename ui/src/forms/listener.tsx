@@ -16,7 +16,7 @@ import {
   TextSetting,
   useDraft,
 } from "@/components/draft"
-import { useNames } from "@/components/entity"
+import { useEntities, useNames } from "@/components/entity"
 import { randomKey } from "@/components/password"
 import { FieldGroup } from "@/components/ui/field"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
@@ -25,21 +25,23 @@ import { isObject, setIn, without } from "@/lib/draft"
 
 /** The protocols of listeners, and the settings that each one does not have. */
 const PROTOCOLS = {
-  http: ["proxy", "shadowsocks"],
-  tcp: ["http", "proxy", "shadowsocks"],
-  tls: ["http", "proxy", "shadowsocks", "tls"],
+  http: ["proxy", "shadowsocks", "fallback"],
+  tcp: ["http", "proxy", "shadowsocks", "fallback"],
+  tls: ["http", "proxy", "shadowsocks", "fallback", "tls"],
   udp: [
     "http",
     "proxy",
     "shadowsocks",
+    "fallback",
     "tls",
     "trusted_proxies",
     "proxy_protocol",
   ],
-  mixed: ["http", "shadowsocks"],
-  socks5: ["http", "shadowsocks"],
-  http_proxy: ["http", "shadowsocks"],
-  shadowsocks: ["http", "tls"],
+  mixed: ["http", "shadowsocks", "fallback"],
+  socks5: ["http", "shadowsocks", "fallback"],
+  http_proxy: ["http", "shadowsocks", "fallback"],
+  shadowsocks: ["http", "fallback", "tls"],
+  trojan: ["http", "shadowsocks"],
 } as const
 
 /** A protocol of a listener. */
@@ -51,7 +53,8 @@ export function isProxy(protocol: Json | undefined): boolean {
     protocol === "mixed" ||
     protocol === "socks5" ||
     protocol === "http_proxy" ||
-    protocol === "shadowsocks"
+    protocol === "shadowsocks" ||
+    protocol === "trojan"
   )
 }
 
@@ -71,6 +74,7 @@ const DEFAULT_METHOD = "2022-blake3-aes-128-gcm"
 function ProtocolSetting({ protocol }: { protocol: Protocol }) {
   const { t } = useTranslation()
   const { update } = useDraft()
+  const certificates = useNames("certificates")
   /** Switches to protocol `next`. */
   function choose(next: Protocol) {
     update((current) => {
@@ -79,11 +83,17 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
       if (next !== "tcp" && isObject(changed.tls)) {
         changed = setIn(changed, "tls.alpn", undefined)
       }
-      if (next === "shadowsocks") {
+      if (next === "shadowsocks" || next === "trojan") {
         for (const setting of ["udp_ports", "udp_address"]) {
           changed = setIn(changed, `proxy.${setting}`, undefined)
         }
+      }
+      if (next === "shadowsocks") {
         changed.shadowsocks ??= { key: randomKey(16) }
+      }
+      if (next === "trojan") {
+        changed = setIn(changed, "proxy.auth", undefined)
+        changed.tls ??= { certificates: certificates.slice(0, 1) }
       }
       return changed
     })
@@ -102,6 +112,7 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
         { value: "socks5", label: t("listeners.socks5") },
         { value: "http_proxy", label: t("listeners.httpProxy") },
         { value: "shadowsocks", label: t("listeners.shadowsocks") },
+        { value: "trojan", label: t("listeners.trojan") },
       ]}
       onChange={(next) => choose(next as Protocol)}
     />
@@ -153,23 +164,57 @@ function ShadowsocksSettings() {
   )
 }
 
+/** The listener that answers whoever is no client of the proxy, one of those that speak HTTP. */
+function FallbackSetting() {
+  const { t } = useTranslation()
+  const listeners = useEntities("listeners")
+  const names = Object.keys(listeners).filter(
+    (name) => listeners[name]?.protocol === "http"
+  )
+  return (
+    <SelectSetting
+      path="fallback"
+      label={t("listeners.fallback")}
+      hint={t("listeners.fallbackHint")}
+      options={names.sort().map((name) => ({ value: name, label: name }))}
+      fallback={t("listeners.noFallback")}
+    />
+  )
+}
+
+/** The text that says how datagrams come in with `protocol`. */
+function udpHint(protocol: Protocol) {
+  switch (protocol) {
+    case "shadowsocks":
+      return "listeners.udpHereHint"
+    case "trojan":
+      return "listeners.udpInsideHint"
+    default:
+      return "listeners.udpHint"
+  }
+}
+
 /** The settings of a proxy with `protocol`: who may use it, how far it goes, and what it does
  * with datagrams. */
 function ProxySettings({ protocol }: { protocol: Protocol }) {
   const { t } = useTranslation()
   const { draft } = useDraft()
   const consumers = useNames("consumers")
-  const encrypts = protocol === "shadowsocks"
+  const socks = protocol === "mixed" || protocol === "socks5"
   return (
     <Group title={t("listeners.proxy")} hint={t("listeners.proxyHint")}>
-      <SwitchSetting
-        path="proxy.auth"
-        label={t("listeners.proxyAuth")}
-        hint={t(
-          encrypts ? "listeners.proxyKeysHint" : "listeners.proxyAuthHint"
-        )}
-        fallback={true}
-      />
+      {protocol !== "trojan" && (
+        <SwitchSetting
+          path="proxy.auth"
+          label={t("listeners.proxyAuth")}
+          hint={t(
+            protocol === "shadowsocks"
+              ? "listeners.proxyKeysHint"
+              : "listeners.proxyAuthHint"
+          )}
+          fallback={true}
+        />
+      )}
       <NamesSetting
         path="proxy.consumers"
         label={t("listeners.proxyConsumers")}
@@ -197,11 +242,11 @@ function ProxySettings({ protocol }: { protocol: Protocol }) {
         <SwitchSetting
           path="proxy.udp"
           label={t("listeners.udp")}
-          hint={t(encrypts ? "listeners.udpHereHint" : "listeners.udpHint")}
-          fallback={draft.tls === undefined}
+          hint={t(udpHint(protocol))}
+          fallback={!socks || draft.tls === undefined}
         />
       )}
-      {(protocol === "mixed" || protocol === "socks5") && (
+      {socks && (
         <>
           <TextSetting
             path="proxy.udp_ports"
@@ -250,9 +295,11 @@ export function ListenerForm() {
           hint={t(
             protocol === "http"
               ? "listeners.tlsHint"
-              : has("proxy")
-                ? "listeners.tlsProxyHint"
-                : "listeners.tlsEndHint"
+              : protocol === "trojan"
+                ? "listeners.tlsTrojanHint"
+                : has("proxy")
+                  ? "listeners.tlsProxyHint"
+                  : "listeners.tlsEndHint"
           )}
           initial={{ certificates: [] }}
         >
@@ -318,6 +365,7 @@ export function ListenerForm() {
         </Section>
       )}
       {has("shadowsocks") && <ShadowsocksSettings />}
+      {has("fallback") && <FallbackSetting />}
       {has("proxy") && <ProxySettings protocol={protocol} />}
       {has("trusted_proxies") && (
         <Group title={t("listeners.proxies")} hint={t("listeners.proxiesHint")}>

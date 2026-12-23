@@ -13,13 +13,14 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
+use tokio_rustls::server::TlsStream;
 use wormway_accounts::{Account, Accounts, Counter};
 use wormway_core::config::{Listener, Name, PortRange, Protocol, Transport};
 use wormway_dns::Resolver;
 use wormway_outbound::{Addresses, ConnectError, Destination, Kind, Outbound};
 use wormway_protocols::shadowsocks::Replays;
 use wormway_runtime::{
-    AccessLog, BoxError, BoxFuture, Connection, Connections, DatagramClient, Service,
+    AccessLog, BoxError, BoxFuture, Connection, Connections, DatagramClient, Handover, Service,
     ServiceFactory, Shutdown, StartedFlow, Stream, keep_alive,
 };
 use wormway_tls::Certificates;
@@ -32,7 +33,7 @@ use crate::refusal::Refusal;
 use crate::rules::{Asked, Rules};
 use crate::telemetry::ListenerMetrics;
 use crate::tunnel::Tunnel;
-use crate::{http, shadowsocks, socks5};
+use crate::{disguise, http, shadowsocks, socks5};
 
 /// How long a client may take to complete the TLS handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,7 +44,7 @@ const SOCKS5: u8 = 5;
 /// The application protocols that TLS clients can choose from.
 const ALPN: [&[u8]; 2] = [HTTP2, b"http/1.1"];
 /// HTTP/2 as an application protocol.
-const HTTP2: &[u8] = b"h2";
+pub(crate) const HTTP2: &[u8] = b"h2";
 
 /// What the listeners of the proxies share.
 pub(crate) struct Shared {
@@ -59,6 +60,10 @@ pub(crate) struct Shared {
     pub(crate) shadowsocks: Arc<ArcSwap<shadowsocks::Servers>>,
     /// The requests that those have seen of late.
     pub(crate) replays: Replays,
+    /// The consumers by what the clients show of listeners that look like a web server.
+    pub(crate) users: Arc<ArcSwap<disguise::Users>>,
+    /// Has a real web server answer the others there.
+    pub(crate) handover: Handover,
     /// Keeps clients on the internet.
     pub(crate) guard: Guard,
     /// The open connections, for the Admin API.
@@ -96,6 +101,7 @@ impl ServiceFactory for ProxyListeners {
             udp_ports: settings.udp_ports,
             udp_address: settings.udp_address,
             udp_turn: AtomicU16::new(0),
+            fallback: listener.fallback.clone(),
             strangers: self.0.accounts.strangers(name),
             metrics: ListenerMetrics::new(name.clone()),
         }))
@@ -122,7 +128,7 @@ pub(crate) struct ProxyService {
     pub(crate) connect_timeout: Duration,
     /// How long a connection may be silent.
     pub(crate) idle_timeout: Duration,
-    /// Whether its clients may send datagrams with SOCKS5.
+    /// Whether its clients may send datagrams.
     pub(crate) udp: bool,
     /// The ports that they send them to, unless any will do.
     udp_ports: Option<PortRange>,
@@ -131,6 +137,8 @@ pub(crate) struct ProxyService {
     udp_address: Option<IpAddr>,
     /// Which of the ports comes next.
     udp_turn: AtomicU16,
+    /// The listener that serves whoever does not know a password, if it looks like a web server.
+    pub(crate) fallback: Option<Name>,
     /// Counts what goes through for clients that do not sign in.
     pub(crate) strangers: Counter,
     /// Its metrics.
@@ -205,17 +213,16 @@ impl ProxyService {
         if self.protocol == Protocol::Shadowsocks {
             return shadowsocks::serve(self, conn.stream, client).await;
         }
-        let (stream, spoken) = match self.start(conn.stream, &mut client).await {
-            Ok(started) => started?,
-            Err(refusal) => {
-                self.metrics.record(None, refusal.status);
-                tracing::debug!(
-                    listener = %self.listener, client = %client.address,
-                    "closing a connection: {}", refusal.into_error()
-                );
-                return None;
-            }
-        };
+        if self.protocol == Protocol::Trojan {
+            // It has some, or there would be no such listener.
+            let acceptor = self.tls.as_ref()?;
+            let accepted = self.end_tls(acceptor, conn.stream, &mut client).await;
+            let stream = accepted.map_err(|refusal| self.close(&client, refusal));
+            return disguise::serve(self, stream.ok()?, client).await;
+        }
+        let started = self.start(conn.stream, &mut client).await;
+        let started = started.map_err(|refusal| self.close(&client, refusal));
+        let (stream, spoken) = started.ok()??;
         match spoken {
             Spoken::Socks5 => socks5::serve(self, stream, client).await,
             Spoken::Http1 => {
@@ -227,6 +234,38 @@ impl ProxyService {
                 None
             }
         }
+    }
+
+    /// Notes that the connection of `client` is closed because of `refusal`, before it is clear
+    /// what it wants.
+    fn close(&self, client: &Client, refusal: Refusal) {
+        self.metrics.record(None, refusal.status);
+        tracing::debug!(
+            listener = %self.listener, client = %client.address,
+            "closing a connection: {}", refusal.into_error()
+        );
+    }
+
+    /// Has `acceptor` end the TLS of a client that has connected with `stream`, and notes in
+    /// `client` which version it speaks.
+    async fn end_tls(
+        &self,
+        acceptor: &TlsAcceptor,
+        stream: TcpStream,
+        client: &mut Client,
+    ) -> Result<TlsStream<TcpStream>, Refusal> {
+        let accepted = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+        let accepted = accepted.map_err(|_| Refusal::late())?;
+        let stream = accepted.map_err(|error| {
+            tracing::debug!(listener = %self.listener, client = %client.address, "TLS: {error}");
+            Refusal::malformed("TLS handshake failed")
+        })?;
+        client.tls = match stream.get_ref().1.protocol_version() {
+            Some(ProtocolVersion::TLSv1_2) => Some("TLSv1.2"),
+            Some(ProtocolVersion::TLSv1_3) => Some("TLSv1.3"),
+            _ => None,
+        };
+        Ok(stream)
     }
 
     /// Ends the TLS of a client, if the listener has some, and finds out what the client speaks.
@@ -250,19 +289,8 @@ impl ProxyService {
             };
             return Ok(spoken.map(|spoken| (stream.into(), spoken)));
         };
-        let accepted = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
-        let accepted = accepted.map_err(|_| Refusal::late())?;
-        let mut stream = accepted.map_err(|error| {
-            tracing::debug!(listener = %self.listener, client = %client.address, "TLS: {error}");
-            Refusal::malformed("TLS handshake failed")
-        })?;
-        let (_, tls) = stream.get_ref();
-        client.tls = match tls.protocol_version() {
-            Some(ProtocolVersion::TLSv1_2) => Some("TLSv1.2"),
-            Some(ProtocolVersion::TLSv1_3) => Some("TLSv1.3"),
-            _ => None,
-        };
-        let spoken = match (self.protocol, tls.alpn_protocol()) {
+        let mut stream = self.end_tls(acceptor, stream, client).await?;
+        let spoken = match (self.protocol, stream.get_ref().1.alpn_protocol()) {
             (Protocol::Socks5, _) => Some(Spoken::Socks5),
             (_, Some(HTTP2)) => Some(Spoken::Http2),
             (Protocol::HttpProxy, _) | (_, Some(_)) => Some(Spoken::Http1),
@@ -303,6 +331,23 @@ impl ProxyService {
             return Err(Refusal::forbidden("the consumer may not use this proxy"));
         }
         Ok(())
+    }
+
+    /// Connects the consumer with `account` to `destination`, or somebody whose name is not asked
+    /// for, and notes in `passage` how that went.
+    pub(crate) async fn lead(
+        &self,
+        account: Option<&Arc<Account>>,
+        destination: &Destination,
+        passage: &mut Passage,
+    ) -> Result<Stream, Refusal> {
+        passage.heads_for(destination);
+        if let Some(account) = account {
+            passage.consumer = Some(account.name().clone());
+            self.admit(account)?;
+        }
+        passage.count(account)?;
+        self.reach(destination, passage).await
     }
 
     /// Returns what it knows of clients that speak Shadowsocks.

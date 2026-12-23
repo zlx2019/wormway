@@ -11,13 +11,15 @@
 //! much traffic there was in the last minute. Services that pass connections on as they are do so
 //! with [`relay()`], and add them to the [`Connections`] that are open; all of them write what
 //! they did to the [`AccessLog`]. On UDP listeners, what belongs together is a [`Flow`] of
-//! datagrams.
+//! datagrams. A connection that turns out to be for another listener goes there through a
+//! [`Handover`].
 
 mod access_log;
 mod connections;
 mod consumers;
 mod datagram;
 mod engine;
+mod handover;
 mod health;
 mod host;
 mod proxy_protocol;
@@ -41,6 +43,7 @@ pub use datagram::{
     send_datagram, send_datagram_to,
 };
 pub use engine::{Engine, Staged};
+pub use handover::{Decrypted, Handover, OverTcp, TlsFacts};
 pub use health::{HealthReport, TargetReport, TargetState, UpstreamReport};
 pub use proxy_protocol::{datagram_header, proxy_header};
 pub use relay::{Counted, Direction, End, Meter, Pass, relay};

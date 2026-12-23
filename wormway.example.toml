@@ -114,7 +114,7 @@ max_connections = 16384                  # default with "udp", where it counts f
                                          # protocols have it too, without a limit by default
 
 # Proxies: "socks5", "http_proxy" (CONNECT and plain requests), "mixed", which takes both, and
-# "shadowsocks", see below.
+# "shadowsocks" and "trojan", see below.
 # Clients sign in as one of the consumers below, by its name and its password; consumers names
 # those that may, by default all of them. auth = false lets everyone in who can connect, so it
 # takes loopback addresses or access.allow. private_networks = true lets clients reach addresses
@@ -143,6 +143,18 @@ shadowsocks = { method = "2022-blake3-aes-128-gcm", key = "EPLPmjCJLT5pzPhDIbk7X
                                          # "aes-256-gcm" and "chacha20-ietf-poly1305" without key;
                                          # key can be { env = "..." } or { file = "..." } as well
 proxy = { udp = true }                   # as above, but for udp_ports and udp_address
+
+# Protocol "trojan" is for clients that show the password of their consumer inside of TLS, which
+# a hash of the password is not enough for either. Everyone else gets to the listener in fallback,
+# one with protocol "http", whose routes, access rules and limits hold for them: to whoever does
+# not know a password, this is a web server like any other. Without fallback, their connections are
+# closed. Datagrams go over the connections of the clients as well.
+[listeners.trojan]
+listen = ["0.0.0.0:9444", "[::]:9444"]
+protocol = "trojan"
+tls = { certificates = ["site"] }
+fallback = "web"
+proxy = { udp = true }                   # as above, but for auth, udp_ports and udp_address
 
 # Where the connections of the proxies go: outbound is "direct", "block" or one of [outbounds].
 # Of the rules that match, the one with the highest priority decides, then the first by name;

@@ -2,6 +2,7 @@
 //! listeners with TLS their own TLS settings.
 
 use std::any::Any;
+use std::net::SocketAddr;
 use std::os::unix::io::AsRawFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
@@ -19,14 +20,16 @@ use pingora::protocols::{GetSocketDigest, SocketDigest, Stream};
 use pingora::proxy::{HttpProxy, http_proxy};
 use pingora::server::configuration::ServerConf;
 use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
 use tracing::debug;
 use wormway_accounts::Accounts;
 use wormway_core::config::{Listener, Name};
 use wormway_runtime::{
-    AccessLog, BoxError, BoxFuture, Connection, Service, ServiceFactory, Shutdown,
+    AccessLog, BoxError, BoxFuture, Connection, Decrypted, Service, ServiceFactory, Shutdown,
 };
 use wormway_tls::{Certificates, ClientIdentity};
 
+use crate::handed::Handed;
 use crate::proxy::Proxy;
 use crate::snapshot::GatewaySnapshot;
 
@@ -203,6 +206,14 @@ impl Service for HttpService {
         })
     }
 
+    /// Serves a connection whose TLS a proxy has ended like those with TLS of its own.
+    fn serve_decrypted(self: Arc<Self>, conn: Decrypted, shutdown: Shutdown) -> BoxFuture<'static> {
+        Box::pin(async move {
+            let stream: Stream = Box::new(Handed::from(conn));
+            let _ = self.proxy.process_new(stream, &shutdown).await;
+        })
+    }
+
     /// Wakes the connections that wait for their next request, so that they close now. The
     /// proxy stays closed afterwards, which is why every listener has its own.
     fn drain(&self) -> BoxFuture<'_> {
@@ -248,16 +259,22 @@ async fn read_preface(mut stream: L4Stream, limit: Duration) -> Option<L4Stream>
 
 /// Turns an accepted connection into a Pingora stream that knows the address of its client.
 fn l4_stream(conn: Connection) -> L4Stream {
+    let digest = digest(&conn.stream, conn.peer);
     let mut stream = L4Stream::from(conn.stream);
     // The write buffer of Pingora's own listeners, so that a small response leaves with its
     // header at once, instead of a write each. Reads stay unbuffered: Pingora reads into
     // buffers of its own.
     stream.set_buffer(L4BufferSettings::default().read(0));
-    // The same digest as Pingora's own listeners set up, so that `client_addr()` works.
-    let digest = SocketDigest::from_raw_fd(stream.as_raw_fd());
-    let _ = digest.peer_addr.set(Some(conn.peer.into()));
     stream.set_socket_digest(digest);
     stream
+}
+
+/// Returns the same digest as Pingora's own listeners set up, so that `client_addr()` works: here
+/// it is `peer`, who may have come through a proxy.
+pub(crate) fn digest(stream: &TcpStream, peer: SocketAddr) -> SocketDigest {
+    let digest = SocketDigest::from_raw_fd(stream.as_raw_fd());
+    let _ = digest.peer_addr.set(Some(peer.into()));
+    digest
 }
 
 #[cfg(test)]
@@ -269,7 +286,7 @@ mod tests {
     #[tokio::test]
     async fn waits_for_the_preface_within_a_limit() {
         use tokio::io::AsyncWriteExt;
-        use tokio::net::{TcpListener, TcpStream};
+        use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -295,7 +312,7 @@ mod tests {
     #[tokio::test]
     async fn buffers_small_writes_until_flushed() {
         use tokio::io::AsyncWriteExt;
-        use tokio::net::{TcpListener, TcpStream};
+        use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap())

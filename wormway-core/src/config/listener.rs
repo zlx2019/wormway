@@ -58,6 +58,12 @@ pub struct Listener {
     /// How clients encrypt, for protocol `shadowsocks`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadowsocks: Option<ShadowsocksSettings>,
+    /// The listener with protocol `http` that serves whoever is no client of the proxy, for protocol
+    /// `trojan`: to everyone who does not know a password, the addresses are those of a web server.
+    /// It serves these connections as its own, with its access rules and limits, whether it has
+    /// TLS or not. Default: they are closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Name>,
 }
 
 impl Listener {
@@ -80,7 +86,7 @@ impl Listener {
         let implied = match self.protocol {
             // They are not encrypted.
             Protocol::Socks5 | Protocol::Mixed => self.tls.is_none(),
-            Protocol::Shadowsocks => true,
+            Protocol::Shadowsocks | Protocol::Trojan => true,
             _ => return false,
         };
         self.proxy.udp.unwrap_or(implied)
@@ -123,6 +129,10 @@ pub enum Protocol {
     /// A Shadowsocks server: connections and datagrams, encrypted with keys that both sides
     /// know. Clients name their destinations as with the other proxies. Needs `shadowsocks`.
     Shadowsocks,
+    /// A Trojan server: clients show their password over TLS and name their destination, for
+    /// connections and datagrams. Needs `tls`. Whoever shows none gets to the listener in
+    /// `fallback`.
+    Trojan,
 }
 
 impl Protocol {
@@ -130,7 +140,12 @@ impl Protocol {
     /// into what they carry.
     pub fn passes_on(self) -> bool {
         match self {
-            Self::Http | Self::Socks5 | Self::HttpProxy | Self::Mixed | Self::Shadowsocks => false,
+            Self::Http
+            | Self::Socks5
+            | Self::HttpProxy
+            | Self::Mixed
+            | Self::Shadowsocks
+            | Self::Trojan => false,
             Self::Tcp | Self::Tls | Self::Udp => true,
         }
     }
@@ -139,7 +154,7 @@ impl Protocol {
     pub fn is_proxy(self) -> bool {
         match self {
             Self::Http | Self::Tcp | Self::Tls | Self::Udp => false,
-            Self::Socks5 | Self::HttpProxy | Self::Mixed | Self::Shadowsocks => true,
+            Self::Socks5 | Self::HttpProxy | Self::Mixed | Self::Shadowsocks | Self::Trojan => true,
         }
     }
 }
@@ -156,6 +171,7 @@ impl fmt::Display for Protocol {
             Self::HttpProxy => "http_proxy",
             Self::Mixed => "mixed",
             Self::Shadowsocks => "shadowsocks",
+            Self::Trojan => "trojan",
         })
     }
 }
