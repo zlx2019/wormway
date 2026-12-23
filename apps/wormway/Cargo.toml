@@ -22,6 +22,7 @@ mimalloc = ["dep:mimalloc"]
 anyhow.workspace = true
 clap.workspace = true
 mimalloc = { workspace = true, optional = true }
+nix = { workspace = true, features = ["resource"] }
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true

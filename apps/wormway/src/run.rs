@@ -25,7 +25,7 @@ use wormway_tls::Certificates;
 
 use crate::acme::AcmeStore;
 use crate::signals::{Signal, Signals};
-use crate::{ADMIN_TOKEN_ENV, load, logging};
+use crate::{ADMIN_TOKEN_ENV, limits, load, logging};
 
 /// Name of the database file in the data directory.
 const DATABASE_FILE: &str = "wormway.db";
@@ -63,6 +63,7 @@ pub fn run(path: &Path) -> anyhow::Result<ExitCode> {
         "Wormway {} starting",
         env!("CARGO_PKG_VERSION")
     );
+    limits::raise_open_files();
     let data_dir = load::data_dir(path, &config);
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("cannot create the data directory {}", data_dir.display()))?;

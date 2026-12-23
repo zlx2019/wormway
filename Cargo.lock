@@ -4566,6 +4566,7 @@ dependencies = [
  "anyhow",
  "clap",
  "mimalloc",
+ "nix",
  "rcgen",
  "reqwest",
  "rustls",

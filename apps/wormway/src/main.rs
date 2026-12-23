@@ -3,6 +3,7 @@
 mod acme;
 mod admin;
 mod config;
+mod limits;
 mod load;
 mod logging;
 mod run;
