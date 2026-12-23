@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Secret, ShadowsocksMethod, TargetAddress, UpstreamTls};
+use super::{Hysteria2Client, Secret, ShadowsocksMethod, TargetAddress, UpstreamTls};
 
 /// A way out for connections, which rules and upstreams name: through another proxy, or from
 /// certain addresses of this machine.
@@ -13,9 +13,9 @@ use super::{Secret, ShadowsocksMethod, TargetAddress, UpstreamTls};
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Outbound {
-    /// How connections get out: `"socks5"`, `"http_proxy"`, `"shadowsocks"`, `"trojan"` or `"vless"`
-    /// for another proxy that speaks it, or `"direct"` for straight to their destination, from the
-    /// addresses in `bind`.
+    /// How connections get out: `"socks5"`, `"http_proxy"`, `"shadowsocks"`, `"trojan"`, `"vless"` or
+    /// `"hysteria2"` for another proxy that speaks it, or `"direct"` for straight to their
+    /// destination, from the addresses in `bind`.
     pub protocol: OutboundProtocol,
     /// The other proxy, such as `"proxy.example.com:1080"`. It looks up the names of destinations
     /// itself, and decides who gets where. If it is a listener of this same Wormway, the rules
@@ -31,14 +31,19 @@ pub struct Outbound {
     /// is the password itself. The other protocols need it without a name: for `"vless"`, it is
     /// the UUID of the client, or a text that stands for one, and with the methods of
     /// `"shadowsocks"` that start with `2022`, it is the key of the server, a colon, and that of
-    /// the client if each has its own.
+    /// the client if each has its own. Some servers of `"hysteria2"` want a name, a colon and the
+    /// password there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<Secret>,
     /// How to encrypt, for `"shadowsocks"`. Default: `"2022-blake3-aes-128-gcm"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<ShadowsocksMethod>,
+    /// How fast the way to the server is, and what hides it, for `"hysteria2"`.
+    #[serde(default, skip_serializing_if = "Hysteria2Client::is_default")]
+    pub hysteria2: Hysteria2Client,
     /// Speak TLS with the proxy. `tls = {}` checks its certificate against the system's
-    /// certificate authorities, which `"trojan"` and `"vless"` do without this setting too.
+    /// certificate authorities, which `"trojan"`, `"vless"` and `"hysteria2"` do without this setting
+    /// too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<UpstreamTls>,
     /// Send datagrams through the proxy as well; an outbound without them drops them. HTTP proxies
@@ -68,9 +73,10 @@ impl Outbound {
             OutboundProtocol::Direct => true,
             OutboundProtocol::Socks5 => self.udp.unwrap_or(self.tls.is_none()),
             OutboundProtocol::HttpProxy => false,
-            OutboundProtocol::Shadowsocks | OutboundProtocol::Trojan | OutboundProtocol::Vless => {
-                self.udp.unwrap_or(true)
-            }
+            OutboundProtocol::Shadowsocks
+            | OutboundProtocol::Trojan
+            | OutboundProtocol::Vless
+            | OutboundProtocol::Hysteria2 => self.udp.unwrap_or(true),
         }
     }
 
@@ -83,7 +89,7 @@ impl Outbound {
     pub fn tls(&self) -> Option<UpstreamTls> {
         let implied = matches!(
             self.protocol,
-            OutboundProtocol::Trojan | OutboundProtocol::Vless
+            OutboundProtocol::Trojan | OutboundProtocol::Vless | OutboundProtocol::Hysteria2
         );
         let implied = implied.then(UpstreamTls::default);
         self.tls.clone().or(implied)
@@ -107,12 +113,17 @@ pub enum OutboundProtocol {
     Trojan,
     /// Through a VLESS server, over TLS.
     Vless,
+    /// Through a Hysteria 2 server, over QUIC: one connection carries everything.
+    Hysteria2,
 }
 
 impl OutboundProtocol {
     /// Whether the other proxy knows its clients by a password without a name.
     pub fn needs_password(self) -> bool {
-        matches!(self, Self::Shadowsocks | Self::Trojan | Self::Vless)
+        matches!(
+            self,
+            Self::Shadowsocks | Self::Trojan | Self::Vless | Self::Hysteria2
+        )
     }
 }
 
@@ -126,6 +137,7 @@ impl fmt::Display for OutboundProtocol {
             Self::Shadowsocks => "shadowsocks",
             Self::Trojan => "trojan",
             Self::Vless => "vless",
+            Self::Hysteria2 => "hysteria2",
         })
     }
 }
@@ -165,11 +177,20 @@ mod tests {
             ("protocol = \"shadowsocks\"\n", true),
             ("protocol = \"trojan\"\ntls = {}\n", true),
             ("protocol = \"vless\"\nudp = false\n", false),
+            (
+                "protocol = \"hysteria2\"\nhysteria2 = { send = \"5MiB\" }\n",
+                true,
+            ),
         ] {
             let outbound: Outbound = toml::from_str(text).unwrap();
             assert_eq!(outbound.udp(), datagrams, "{text}");
         }
-        for (protocol, tls) in [("socks5", false), ("shadowsocks", false), ("trojan", true)] {
+        for (protocol, tls) in [
+            ("socks5", false),
+            ("shadowsocks", false),
+            ("trojan", true),
+            ("hysteria2", true),
+        ] {
             let outbound = format!("protocol = \"{protocol}\"\n");
             let outbound: Outbound = toml::from_str(&outbound).unwrap();
             assert_eq!(outbound.tls().is_some(), tls, "{protocol}");

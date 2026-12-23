@@ -9,9 +9,6 @@ use wormway_core::config::{Config, Issue, Name, Protocol};
 use wormway_quic::Salamander;
 use wormway_runtime::{BoxFuture, Engine, Staged};
 
-/// The fewest bytes of a password that all clients take.
-const SHORTEST: usize = 4;
-
 /// What hides the listeners, by their names. Those that nothing hides are not there.
 pub(crate) type Salamanders = HashMap<Name, Salamander>;
 
@@ -41,11 +38,14 @@ impl Engine for Hidden {
                 let (mut salamanders, mut issues) = (Salamanders::new(), Vec::new());
                 for (name, password) in hidden {
                     let problem = match password.read(&base) {
-                        Ok(password) if password.len() >= SHORTEST => {
+                        Ok(password) if password.len() >= Salamander::SHORTEST => {
                             salamanders.insert(name, Salamander::new(password.as_bytes()));
                             continue;
                         }
-                        Ok(_) => format!("too short: clients take {SHORTEST} bytes or more"),
+                        Ok(_) => {
+                            let shortest = Salamander::SHORTEST;
+                            format!("too short: clients take {shortest} bytes or more")
+                        }
                         Err(problem) => problem,
                     };
                     let at = format!("listeners.{name}.hysteria2.salamander");

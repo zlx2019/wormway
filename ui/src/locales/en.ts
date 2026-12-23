@@ -797,6 +797,7 @@ export const en = {
     shadowsocks: "Another proxy, with Shadowsocks",
     trojan: "Another proxy, with Trojan",
     vless: "Another proxy, with VLESS",
+    hysteria2: "Another proxy, with Hysteria 2",
     direct: "Straight, from certain addresses",
     proxyHint:
       "The other proxy looks names up itself, and decides who gets where: the private networks setting of listeners does not hold for it.",
@@ -818,6 +819,8 @@ export const en = {
       trojan: "What the other proxy knows you by. $t(outbounds.passwordHint)",
       vless:
         "What the other proxy knows you by, or a text that stands for one. $t(outbounds.passwordHint)",
+      hysteria2:
+        "What the other proxy knows you by. Some want a name, a colon and the password here. $t(outbounds.passwordHint)",
     },
     method: "Method",
     methodHint: "The one that the other proxy is set up for.",
@@ -831,7 +834,19 @@ export const en = {
         "They go inside of a connection. Without it, datagrams that a rule sends here are dropped.",
       vless:
         "They go inside of a connection. Without it, datagrams that a rule sends here are dropped.",
+      hysteria2:
+        "They go over the same connection as everything else, without waiting for one another. Without it, datagrams that a rule sends here are dropped.",
     },
+    hysteria2Hint:
+      "One connection over QUIC carries everything, which stays fast where much gets lost on the way.",
+    send: "Upload speed",
+    sendHint:
+      "How much can leave from here per second, such as 5MiB. It leaves at that speed however much gets lost, unless the other proxy wants less. Found out when empty.",
+    receive: "Download speed",
+    receiveHint:
+      "How much can come in here per second, which the other proxy is told. With more than there is room for, the rest gets lost and has to come again. Found out when empty.",
+    salamanderHint:
+      "The one that the other proxy is set up for, if it has one: everything looks like random bytes then. With a wrong one, it does not answer.",
     pipelining: "Send everything at once",
     pipeliningHint:
       "Saves two round trips for each connection, which counts when the proxy is far away. A few simple proxies cannot take it.",
@@ -841,6 +856,8 @@ export const en = {
     tlsHint: "Speak TLS with the other proxy.",
     tlsNeededHint:
       "Everything goes over TLS here. Without settings, the certificate has to come from an authority that the system knows, for the host name in the address.",
+    tlsQuicHint:
+      "QUIC encrypts everything. Without settings, the certificate has to come from an authority that the system knows, for the host name in the address.",
   },
   jwt: {
     title: "JWT settings",

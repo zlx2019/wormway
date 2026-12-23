@@ -940,6 +940,40 @@
       },
       "type": "object"
     },
+    "Hysteria2Client": {
+      "additionalProperties": false,
+      "description": "Settings of an outbound with protocol `hysteria2`: how fast the way to the server is, and what\nhides it.",
+      "properties": {
+        "receive": {
+          "description": "How many bytes per second can come in from the server, which is told and sends them at that\nspeed. If that is more than there is room for, the rest is lost and has to come again.\nDefault: the server finds it out.",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "salamander": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The password of Salamander, if the server has one: everything looks like random bytes then."
+        },
+        "send": {
+          "description": "How many bytes per second can leave for the server, such as `\"5MiB\"`. They leave at that\nspeed however much of it gets lost on the way, unless the server wants less. Default: as many\nas the way turns out to have room for.",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Hysteria2Settings": {
       "additionalProperties": false,
       "description": "Settings of a listener with protocol `hysteria2`: how fast it sends, and whether anyone can see\nwhat it is.",
@@ -1394,6 +1428,14 @@
           },
           "type": "array"
         },
+        "hysteria2": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Hysteria2Client"
+            }
+          ],
+          "description": "How fast the way to the server is, and what hides it, for `\"hysteria2\"`."
+        },
         "method": {
           "anyOf": [
             {
@@ -1414,7 +1456,7 @@
               "type": "null"
             }
           ],
-          "description": "The password for that: `{ env = \"NAME\" }` or `{ file = \"path\" }` refer to it, and `\"text\"`\nis the password itself. The other protocols need it without a name: for `\"vless\"`, it is\nthe UUID of the client, or a text that stands for one, and with the methods of\n`\"shadowsocks\"` that start with `2022`, it is the key of the server, a colon, and that of\nthe client if each has its own."
+          "description": "The password for that: `{ env = \"NAME\" }` or `{ file = \"path\" }` refer to it, and `\"text\"`\nis the password itself. The other protocols need it without a name: for `\"vless\"`, it is\nthe UUID of the client, or a text that stands for one, and with the methods of\n`\"shadowsocks\"` that start with `2022`, it is the key of the server, a colon, and that of\nthe client if each has its own. Some servers of `\"hysteria2\"` want a name, a colon and the\npassword there."
         },
         "pipelining": {
           "description": "Send the credentials and the request along with the first message, for `\"socks5\"`, rather\nthan wait for each answer: that saves two round trips on the way to a proxy that is far\naway. A few simple proxies cannot take it. Default: `false`.",
@@ -1429,7 +1471,7 @@
               "$ref": "#/definitions/OutboundProtocol"
             }
           ],
-          "description": "How connections get out: `\"socks5\"`, `\"http_proxy\"`, `\"shadowsocks\"`, `\"trojan\"` or `\"vless\"`\nfor another proxy that speaks it, or `\"direct\"` for straight to their destination, from the\naddresses in `bind`."
+          "description": "How connections get out: `\"socks5\"`, `\"http_proxy\"`, `\"shadowsocks\"`, `\"trojan\"`, `\"vless\"` or\n`\"hysteria2\"` for another proxy that speaks it, or `\"direct\"` for straight to their\ndestination, from the addresses in `bind`."
         },
         "tls": {
           "anyOf": [
@@ -1440,7 +1482,7 @@
               "type": "null"
             }
           ],
-          "description": "Speak TLS with the proxy. `tls = {}` checks its certificate against the system's\ncertificate authorities, which `\"trojan\"` and `\"vless\"` do without this setting too."
+          "description": "Speak TLS with the proxy. `tls = {}` checks its certificate against the system's\ncertificate authorities, which `\"trojan\"`, `\"vless\"` and `\"hysteria2\"` do without this setting\ntoo."
         },
         "udp": {
           "description": "Send datagrams through the proxy as well; an outbound without them drops them. HTTP proxies\ntake none, and those of `\"socks5\"` are not encrypted, so with `tls` the default is `false`\nthere, otherwise `true`.",
@@ -1493,6 +1535,11 @@
         {
           "const": "vless",
           "description": "Through a VLESS server, over TLS.",
+          "type": "string"
+        },
+        {
+          "const": "hysteria2",
+          "description": "Through a Hysteria 2 server, over QUIC: one connection carries everything.",
           "type": "string"
         }
       ]

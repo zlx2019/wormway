@@ -197,8 +197,8 @@ match = { domains = ["corp.example.com"], ips = ["10.8.0.0/16"] }
 outbound = "office"
 
 # Ways out for connections, for rules and upstreams to name: through another proxy, "socks5",
-# "http_proxy" (which takes CONNECT), "shadowsocks", "trojan" or "vless", or "direct" from
-# addresses of this machine. Another proxy looks names up itself and decides who gets where, so
+# "http_proxy" (which takes CONNECT), "shadowsocks", "trojan", "vless" or "hysteria2", or "direct"
+# from addresses of this machine. Another proxy looks names up itself and decides who gets where, so
 # private_networks of the listener does not hold for it. Datagrams go there as well, but not
 # through HTTP proxies, and are dropped by outbounds without them. What leads back to a listener
 # of this same file is stopped before it goes out the same way again.
@@ -215,7 +215,8 @@ pipelining = false                       # default; true: credentials and reques
 
 # These know their clients by the password alone. With "shadowsocks", it is the key of the server,
 # a colon and that of the client for the methods that start with 2022, if each client has its own;
-# with "vless", it is a UUID, or a text that stands for one. "trojan" and "vless" always speak TLS.
+# with "vless", it is a UUID, or a text that stands for one; some servers of "hysteria2" want a
+# name, a colon and the password. "trojan", "vless" and "hysteria2" always speak TLS.
 [outbounds.far]
 protocol = "shadowsocks"
 address = "far.example.com:8388"
@@ -228,6 +229,16 @@ protocol = "trojan"
 address = "192.0.2.20:443"
 password = { file = "secrets/hidden.password" }
 tls = { sni = "hidden.example.com" }
+
+# One connection over QUIC carries everything, which stays fast where much gets lost on the way.
+# send and receive are how much this machine can send and receive per second, and both sides keep to
+# that speed whatever gets lost. Without them, each side finds out how fast it can send, as it should
+# on lines that others use as well.
+[outbounds.fast]
+protocol = "hysteria2"
+address = "fast.example.com:8443"
+password = { env = "FAST_PASSWORD" }
+hysteria2 = { send = "5MiB", receive = "25MiB" }   # salamander = "password" if the server has one
 
 [outbounds.second-address]
 protocol = "direct"

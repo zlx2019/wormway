@@ -19,6 +19,8 @@ pub struct Salamander {
 impl Salamander {
     /// How many bytes longer it makes a datagram.
     pub const OVERHEAD: usize = SALT;
+    /// The fewest bytes of a password that everyone else takes.
+    pub const SHORTEST: usize = 4;
 
     /// Hides datagrams behind `password`, which the other side needs as well.
     pub fn new(password: &[u8]) -> Self {

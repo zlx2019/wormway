@@ -5,15 +5,23 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use quinn::crypto::rustls::QuicClientConfig;
 use tokio_rustls::TlsConnector;
-use wormway_core::config::{self, Config, Issue, Name, OutboundProtocol, Rule, TargetAddress};
+use tokio_rustls::rustls::ClientConfig;
+use tokio_rustls::rustls::pki_types::ServerName;
+use wormway_core::config::{
+    self, ByteSize, Config, Issue, Name, OutboundProtocol, Rule, Secret, TargetAddress,
+};
 use wormway_dns::Resolver;
+use wormway_protocols::hysteria2::SignIn;
 use wormway_protocols::shadowsocks::Password;
 use wormway_protocols::{Destination, Host, trojan, vless};
+use wormway_quic::Salamander;
 use wormway_runtime::{BoxFuture, Engine, Services, Staged};
 use wormway_tls::{Certificates, ClientSettings, client_config};
 
 use crate::dial::Sources;
+use crate::hysteria2::{self, Hysteria2};
 use crate::server::{Credentials, Server, Speaks};
 use crate::socks5::MAX_CREDENTIAL;
 use crate::trail::Trails;
@@ -24,6 +32,8 @@ const HTTP1: &[u8] = b"http/1.1";
 /// The one that browsers would rather have, which proxies that look like a web server are offered
 /// too.
 const HTTP2: &[u8] = b"h2";
+/// The one of Hysteria 2, which looks like a web server over QUIC.
+const HTTP3: &[u8] = b"h3";
 
 /// The outbounds. Clones share them.
 #[derive(Clone)]
@@ -58,9 +68,15 @@ struct Loaded {
     settings: config::Outbound,
     /// The password.
     password: Option<String>,
+    /// The password of Salamander.
+    salamander: Option<String>,
     /// What is in the files of the TLS settings.
     tls: Option<ClientSettings>,
 }
+
+/// The TLS with another proxy: how to make the handshake, and the name that its certificate has to
+/// have.
+type Tls = (Arc<ClientConfig>, ServerName<'static>);
 
 impl Outbounds {
     /// Creates the outbounds of configurations that have none: `direct` and `block`, which others
@@ -130,37 +146,13 @@ impl Outbounds {
 
     /// Returns where the outbound called `name` leads, as `loaded` says.
     fn way(&self, name: &Name, loaded: &Loaded) -> Result<Way, Issue> {
-        let Loaded {
-            settings,
-            password,
-            tls,
-        } = loaded;
-        let at = |field: &str| format!("outbounds.{name}.{field}");
+        let settings = &loaded.settings;
+        let issue =
+            |field: &str, problem: String| Issue::new(format!("outbounds.{name}.{field}"), problem);
         let sources = Sources::new(&settings.bind);
-        let password = password.as_deref();
-        let credentials = settings.username.clone().zip(password);
-        let credentials = credentials.map(|(username, password)| Credentials {
-            username,
-            password: password.to_owned(),
-        });
-        // Validation asks for one.
-        let needed = || password.ok_or_else(|| Issue::new(at("password"), "needed"));
-        let speaks = match settings.protocol {
-            OutboundProtocol::Direct => return Ok(Way::Direct(Arc::new(sources))),
-            OutboundProtocol::Socks5 => Speaks::Socks5 {
-                credentials,
-                pipelining: settings.pipelining(),
-            },
-            OutboundProtocol::HttpProxy => Speaks::Http(credentials),
-            OutboundProtocol::Shadowsocks => {
-                let password = Password::read(settings.method(), needed()?);
-                let password =
-                    password.map_err(|error| Issue::new(at("password"), error.to_string()))?;
-                Speaks::Shadowsocks(Box::new(password))
-            }
-            OutboundProtocol::Trojan => Speaks::Trojan(Box::new(trojan::hash(needed()?))),
-            OutboundProtocol::Vless => Speaks::Vless(vless::uuid_of(needed()?)),
-        };
+        if settings.protocol == OutboundProtocol::Direct {
+            return Ok(Way::Direct(Arc::new(sources)));
+        }
         let (host, port) = match &settings.address {
             Some(TargetAddress::Ip(address)) => (Some(address.ip().into()), address.port()),
             Some(TargetAddress::Name { host, port }) => (Host::parse(host), *port),
@@ -168,60 +160,69 @@ impl Outbounds {
             Some(TargetAddress::Unix(_)) | None => (None, 0),
         };
         let server = host.and_then(|host| Destination::new(host, port));
-        let server = server.ok_or_else(|| Issue::new(at("address"), "no such host or port"))?;
-        let tls = tls.as_ref().map(|client| {
+        let server = server.ok_or_else(|| issue("address", "no such host or port".to_owned()))?;
+        let tls = loaded.tls.as_ref().map(|client| {
             let sni = settings.tls.as_ref().and_then(|tls| tls.sni.as_deref());
-            let name = Server::tls_name(&server.host, sni)?;
-            Ok((TlsConnector::from(client_config(client)?), name))
+            Ok((client_config(client)?, Server::tls_name(&server.host, sni)?))
         });
-        Ok(Way::Proxy(Box::new(Server {
+        let tls = tls.transpose().map_err(|problem| issue("tls", problem))?;
+        let speaks = speaks(loaded, tls.as_ref());
+        Ok(Way::Proxy(Arc::new(Server {
             at: server,
             resolver: self.shared.resolver.clone(),
             sources,
-            tls: tls
-                .transpose()
-                .map_err(|problem: String| Issue::new(at("tls"), problem))?,
-            speaks,
+            tls: tls.map(|(config, name)| (TlsConnector::from(config), name)),
+            speaks: speaks.map_err(|(field, problem)| issue(field, problem))?,
             datagrams: settings.udp(),
             trails: self.shared.trails.clone(),
         })))
     }
 
-    /// Reads what `settings`, those of the outbound called `name`, refer to.
+    /// Reads what `settings`, those of the outbound called `name`, refer to. All problems are
+    /// returned.
     fn load(&self, name: &Name, settings: &config::Outbound) -> Result<Loaded, Vec<Issue>> {
         let certificates = &self.shared.certificates;
         let at = |field: &str| format!("outbounds.{name}.{field}");
-        let password = settings.password.as_ref().map(|password| {
-            let password = password.read(certificates.base())?;
-            if settings.protocol == OutboundProtocol::Socks5 && password.len() > MAX_CREDENTIAL {
-                return Err("SOCKS5 takes at most 255 bytes".to_owned());
-            }
-            Ok(password)
+        let mut issues = Vec::new();
+        // Reads a secret, unless there is a `problem` with one of that length.
+        let mut read = |field, secret: &Option<Secret>, problem: &dyn Fn(usize) -> Option<_>| {
+            let text = secret.as_ref()?.read(certificates.base());
+            let text = text.and_then(|text| problem(text.len()).map_or(Ok(text), Err));
+            let text = text.map_err(|problem| issues.push(Issue::new(at(field), problem)));
+            text.ok()
+        };
+        let is_socks5 = settings.protocol == OutboundProtocol::Socks5;
+        let password = read("password", &settings.password, &|length| {
+            let is_long = is_socks5 && length > MAX_CREDENTIAL;
+            is_long.then(|| format!("SOCKS5 takes at most {MAX_CREDENTIAL} bytes"))
         });
-        let password = password.transpose();
-        let password = password.map_err(|problem| vec![Issue::new(at("password"), problem)]);
-        let tls = settings.tls().map(|tls| {
-            let mut client = certificates.read_client_settings(&tls, &at("tls"))?;
+        let salamander = &settings.hysteria2.salamander;
+        let salamander = read("hysteria2.salamander", salamander, &|length| {
+            let least = Salamander::SHORTEST;
+            (length < least).then(|| format!("too short: servers take {least} bytes or more"))
+        });
+        let tls = settings.tls().and_then(|tls| {
+            let client = certificates.read_client_settings(&tls, &at("tls"));
+            let mut client = client.map_err(|problems| issues.extend(problems)).ok()?;
             client.alpn = match settings.protocol {
                 OutboundProtocol::HttpProxy => vec![HTTP1.to_vec()],
                 OutboundProtocol::Trojan | OutboundProtocol::Vless => {
                     vec![HTTP2.to_vec(), HTTP1.to_vec()]
                 }
+                OutboundProtocol::Hysteria2 => vec![HTTP3.to_vec()],
                 _ => Vec::new(),
             };
-            Ok(client)
+            Some(client)
         });
-        match (password, tls.transpose()) {
-            (Ok(password), Ok(tls)) => Ok(Loaded {
-                settings: settings.clone(),
-                password,
-                tls,
-            }),
-            (password, tls) => {
-                let problems = [password.err(), tls.err()];
-                Err(problems.into_iter().flatten().flatten().collect())
-            }
+        if !issues.is_empty() {
+            return Err(issues);
         }
+        Ok(Loaded {
+            settings: settings.clone(),
+            password,
+            salamander,
+            tls,
+        })
     }
 
     /// Builds the outbounds with `settings`, for others to find. All problems are returned.
@@ -255,6 +256,69 @@ impl Outbounds {
             Err(issues)
         }
     }
+}
+
+/// Returns what the proxy speaks that `loaded` is about, and what it wants to see, with the `tls`
+/// for it. An error comes with the setting that it is about.
+fn speaks(loaded: &Loaded, tls: Option<&Tls>) -> Result<Speaks, (&'static str, String)> {
+    let settings = &loaded.settings;
+    let password = loaded.password.as_deref();
+    // Validation asks for one.
+    let needed = || password.ok_or(("password", "needed".to_owned()));
+    let credentials = || {
+        let credentials = settings.username.clone().zip(password);
+        credentials.map(|(username, password)| Credentials {
+            username,
+            password: password.to_owned(),
+        })
+    };
+    Ok(match settings.protocol {
+        OutboundProtocol::Direct => return Err(("protocol", "not that of a proxy".to_owned())),
+        OutboundProtocol::Socks5 => Speaks::Socks5 {
+            credentials: credentials(),
+            pipelining: settings.pipelining(),
+        },
+        OutboundProtocol::HttpProxy => Speaks::Http(credentials()),
+        OutboundProtocol::Shadowsocks => {
+            let password = Password::read(settings.method(), needed()?);
+            let password = password.map_err(|error| ("password", error.to_string()))?;
+            Speaks::Shadowsocks(Box::new(password))
+        }
+        OutboundProtocol::Trojan => Speaks::Trojan(Box::new(trojan::hash(needed()?))),
+        OutboundProtocol::Vless => Speaks::Vless(vless::uuid_of(needed()?)),
+        OutboundProtocol::Hysteria2 => {
+            let tls = tls.ok_or(("tls", "needed".to_owned()))?;
+            Speaks::Hysteria2(hysteria2(loaded, needed()?, tls)?)
+        }
+    })
+}
+
+/// Returns the server for Hysteria 2 that `loaded` is about, with the `password` and the `tls` for
+/// it. An error comes with the setting that it is about.
+fn hysteria2(
+    loaded: &Loaded,
+    password: &str,
+    (config, name): &Tls,
+) -> Result<Hysteria2, (&'static str, String)> {
+    let settings = &loaded.settings.hysteria2;
+    let bytes = |size: Option<ByteSize>| size.map_or(0, ByteSize::bytes);
+    let crypto = QuicClientConfig::try_from(config.clone());
+    let sign_in = SignIn {
+        credentials: password.to_owned(),
+        receives: bytes(settings.receive),
+    };
+    if sign_in.write().is_none() {
+        let problem = "has characters that no header can have";
+        return Err(("password", problem.to_owned()));
+    }
+    let salamander = loaded.salamander.as_ref();
+    Ok(Hysteria2::new(hysteria2::Settings {
+        crypto: Arc::new(crypto.map_err(|error| ("tls", error.to_string()))?),
+        name: name.to_str().into_owned(),
+        salamander: salamander.map(|password| Salamander::new(password.as_bytes())),
+        sign_in,
+        send: bytes(settings.send),
+    }))
 }
 
 impl Engine for Outbounds {
@@ -440,6 +504,28 @@ mod tests {
         assert!(issues[0].message.contains("Base64"), "{}", issues[0]);
         let settings = shadowsocks("aes-256-gcm");
         assert!(outbounds.prepare(&settings).await.is_ok());
+        assert!(outbounds.find("far").unwrap().takes_datagrams());
+
+        std::fs::write(dir.path().join("password"), "two\nlines").unwrap();
+        let hysteria2 = |salamander| {
+            parse(&format!(
+                "[outbounds.far]\nprotocol = \"hysteria2\"\naddress = \"192.0.2.1:443\"\n\
+                 password = {{ file = \"password\" }}\ntls = {{ ca = \"authority.pem\" }}\n\
+                 hysteria2 = {{ salamander = \"{salamander}\" }}\n"
+            ))
+        };
+        for (salamander, path, problem) in [
+            ("abc", "hysteria2.salamander", "too short"),
+            ("abcd", "password", "has characters"),
+        ] {
+            let prepared = outbounds.prepare(&hysteria2(salamander)).await;
+            let issues = prepared.err().unwrap();
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].path, format!("outbounds.far.{path}"));
+            assert!(issues[0].message.contains(problem), "{}", issues[0]);
+        }
+        std::fs::write(dir.path().join("password"), "one line").unwrap();
+        assert!(outbounds.prepare(&hysteria2("abcd")).await.is_ok());
         assert!(outbounds.find("far").unwrap().takes_datagrams());
     }
 }

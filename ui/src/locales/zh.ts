@@ -747,6 +747,7 @@ export const zh: Messages = {
     shadowsocks: "别的代理，Shadowsocks",
     trojan: "别的代理，Trojan",
     vless: "别的代理，VLESS",
+    hysteria2: "别的代理，Hysteria 2",
     direct: "直连，从指定的地址",
     proxyHint:
       "域名由对方代理解析，能去哪里也由它决定：监听器的内网限制对它不起作用。",
@@ -766,6 +767,8 @@ export const zh: Messages = {
       trojan: "对方代理凭它认出你。$t(outbounds.passwordHint)",
       vless:
         "对方代理凭它认出你，也可以是代表 UUID 的一段文字。$t(outbounds.passwordHint)",
+      hysteria2:
+        "对方代理凭它认出你。有的服务器要求填“用户名:密码”。$t(outbounds.passwordHint)",
     },
     method: "加密方法",
     methodHint: "与对方代理的设置一致。",
@@ -777,7 +780,18 @@ export const zh: Messages = {
         "数据报走同一端口的 UDP，同样加密。关闭后，规则发到这里的数据报会被丢弃。",
       trojan: "数据报走在连接里。关闭后，规则发到这里的数据报会被丢弃。",
       vless: "数据报走在连接里。关闭后，规则发到这里的数据报会被丢弃。",
+      hysteria2:
+        "数据报与其他流量共用一条连接，互不等待。关闭后，规则发到这里的数据报会被丢弃。",
     },
+    hysteria2Hint: "所有流量共用一条 QUIC 连接，丢包多的线路上依然很快。",
+    send: "上行速度",
+    sendHint:
+      "本机每秒能发出多少，如 5MiB。无论丢包多少都按这个速度发送，除非对方要求更慢。留空则自动探测。",
+    receive: "下行速度",
+    receiveHint:
+      "本机每秒能接收多少，会告诉对方。填得比实际大，多出的部分会丢失并重传。留空则自动探测。",
+    salamanderHint:
+      "对方设置了混淆密码时填同一个，所有数据看起来就像随机字节。填错时对方不会应答。",
     pipelining: "合并发送握手",
     pipeliningHint:
       "每个连接省两个往返，对方代理较远时明显更快。个别简单的代理不支持。",
@@ -787,6 +801,8 @@ export const zh: Messages = {
     tlsHint: "与对方代理之间使用 TLS。",
     tlsNeededHint:
       "这个协议的流量都走 TLS。不做设置时，对方的证书必须由系统信任的机构签发，并且与地址里的主机名相符。",
+    tlsQuicHint:
+      "QUIC 会加密所有数据。不做设置时，对方的证书必须由系统信任的机构签发，并且与地址里的主机名相符。",
   },
   jwt: {
     title: "JWT 设置",

@@ -1,5 +1,5 @@
 //! Datagrams that go through another proxy: to a port that it has opened for them, to its address
-//! if each of them is encrypted by itself, or over a connection.
+//! if each of them is encrypted by itself, or over a connection, which others may share.
 
 use std::cell::RefCell;
 use std::io;
@@ -17,6 +17,7 @@ use wormway_runtime::{Stream, connect_datagrams, send_datagram};
 
 use crate::datagrams::{Received, open};
 use crate::dial::Sources;
+use crate::hysteria2;
 
 thread_local! {
     /// What the sessions of this thread seal datagrams into.
@@ -29,8 +30,10 @@ pub(crate) enum Relayed {
     Port(Association),
     /// To its address, each one sealed, with Shadowsocks.
     Sealed(Box<Session>),
-    /// Over a connection, with the others.
+    /// Over a connection of their own, with the others.
     Connection(Carried),
+    /// In those of a connection for everything, with Hysteria 2.
+    Shared(Box<hysteria2::Session>),
 }
 
 impl Relayed {
@@ -98,6 +101,7 @@ impl Relayed {
             Self::Port(association) => association.relay,
             Self::Sealed(session) => session.server,
             Self::Connection(carried) => carried.proxy,
+            Self::Shared(session) => session.peer(),
         }
     }
 
@@ -111,6 +115,7 @@ impl Relayed {
                 carried.carrier.push(written, payload);
                 Ok(())
             }
+            Self::Shared(session) => session.send(written, payload),
         }
     }
 
@@ -125,8 +130,10 @@ impl Relayed {
 
     /// Gives back the room of the last burst.
     pub(crate) fn rest(&mut self) {
-        if let Self::Connection(carried) = self {
-            carried.carrier.rest();
+        match self {
+            Self::Connection(carried) => carried.carrier.rest(),
+            Self::Shared(session) => session.rest(),
+            Self::Port(_) | Self::Sealed(_) => {}
         }
     }
 
@@ -141,6 +148,7 @@ impl Relayed {
             Self::Port(association) => association.poll_receive(cx, scratch),
             Self::Sealed(session) => session.poll_receive(cx, scratch).map(Some),
             Self::Connection(carried) => carried.poll_receive(cx, scratch),
+            Self::Shared(session) => session.poll_receive(cx, scratch),
         }
     }
 }

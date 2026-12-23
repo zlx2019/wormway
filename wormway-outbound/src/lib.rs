@@ -12,6 +12,7 @@ mod dial;
 mod engine;
 mod error;
 mod http;
+mod hysteria2;
 mod prompt;
 mod relayed;
 mod server;
@@ -51,7 +52,7 @@ enum Way {
     /// Straight to destinations, from these addresses.
     Direct(Arc<Sources>),
     /// To another proxy.
-    Proxy(Box<Server>),
+    Proxy(Arc<Server>),
     /// Nowhere.
     Block,
 }

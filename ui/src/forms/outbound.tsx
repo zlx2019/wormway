@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next"
 
 import {
   Choice,
+  Group,
   LinesSetting,
   SecretSetting,
   SelectSetting,
@@ -27,25 +28,35 @@ const CREDENTIALS = ["username", "password"]
 
 /** The protocols of outbounds, and the settings that each one does not have. */
 const PROTOCOLS = {
-  socks5: ["method"],
-  http_proxy: ["method", "udp", "pipelining"],
-  shadowsocks: ["username", "tls", "pipelining"],
-  trojan: ["username", "method", "pipelining"],
-  vless: ["username", "method", "pipelining"],
-  direct: ["address", ...CREDENTIALS, "method", "tls", "udp", "pipelining"],
+  socks5: ["method", "hysteria2"],
+  http_proxy: ["method", "hysteria2", "udp", "pipelining"],
+  shadowsocks: ["username", "hysteria2", "tls", "pipelining"],
+  trojan: ["username", "method", "hysteria2", "pipelining"],
+  vless: ["username", "method", "hysteria2", "pipelining"],
+  hysteria2: ["username", "method", "pipelining"],
+  direct: [
+    "address",
+    ...CREDENTIALS,
+    "method",
+    "hysteria2",
+    "tls",
+    "udp",
+    "pipelining",
+  ],
 } as const
 
 /** A protocol of an outbound. */
 type Protocol = keyof typeof PROTOCOLS
 
 /** Those of proxies that know their clients by nothing but a password. */
-type Sealed = "shadowsocks" | "trojan" | "vless"
+const SEALED = ["shadowsocks", "trojan", "vless", "hysteria2"] as const
+
+/** One of those. */
+type Sealed = (typeof SEALED)[number]
 
 /** Whether proxies that speak `protocol` know their clients by nothing but a password. */
 function isSealed(protocol: Protocol): protocol is Sealed {
-  return (
-    protocol === "shadowsocks" || protocol === "trojan" || protocol === "vless"
-  )
+  return SEALED.some((sealed) => sealed === protocol)
 }
 
 /** The form of a way out for connections. */
@@ -84,6 +95,7 @@ export function OutboundForm() {
           { value: "shadowsocks", label: t("outbounds.shadowsocks") },
           { value: "trojan", label: t("outbounds.trojan") },
           { value: "vless", label: t("outbounds.vless") },
+          { value: "hysteria2", label: t("outbounds.hysteria2") },
           { value: "direct", label: t("outbounds.direct") },
         ]}
         onChange={(next) => choose(next as Protocol)}
@@ -107,6 +119,7 @@ export function OutboundForm() {
           )}
         </>
       )}
+      {protocol === "hysteria2" && <Hysteria2Settings />}
       {protocol !== "direct" && protocol !== "http_proxy" && (
         <SwitchSetting
           path="udp"
@@ -133,6 +146,9 @@ export function OutboundForm() {
       )}
       {(protocol === "trojan" || protocol === "vless") && (
         <TlsSection hint={t("outbounds.tlsNeededHint")} needed={true} />
+      )}
+      {protocol === "hysteria2" && (
+        <TlsSection hint={t("outbounds.tlsQuicHint")} needed={true} />
       )}
     </FieldGroup>
   )
@@ -165,6 +181,34 @@ function PasswordSettings({ protocol }: { protocol: Sealed }) {
         file="secrets/office.password"
       />
     </>
+  )
+}
+
+/** How fast the way to a server for Hysteria 2 is, and what hides it. */
+function Hysteria2Settings() {
+  const { t } = useTranslation()
+  return (
+    <Group title="Hysteria 2" hint={t("outbounds.hysteria2Hint")}>
+      <TextSetting
+        path="hysteria2.send"
+        label={t("outbounds.send")}
+        hint={t("outbounds.sendHint")}
+        placeholder="5MiB"
+      />
+      <TextSetting
+        path="hysteria2.receive"
+        label={t("outbounds.receive")}
+        hint={t("outbounds.receiveHint")}
+        placeholder="25MiB"
+      />
+      <SecretSetting
+        path="hysteria2.salamander"
+        label={t("listeners.salamander")}
+        hint={t("outbounds.salamanderHint")}
+        variable="SALAMANDER_PASSWORD"
+        file="secrets/salamander.txt"
+      />
+    </Group>
   )
 }
 

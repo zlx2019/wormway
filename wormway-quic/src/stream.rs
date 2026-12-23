@@ -1,5 +1,6 @@
 //! Streams that go both ways, as one thing to read from and to write to.
 
+use std::any::Any;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -26,6 +27,8 @@ pub struct Stream {
     is_finished: bool,
     /// Tells that it has broken off.
     broken: Arc<Notify>,
+    /// What has to stay for as long as the stream does.
+    _kept: Option<Box<dyn Any + Send + Sync>>,
 }
 
 impl Stream {
@@ -36,7 +39,14 @@ impl Stream {
             receive,
             is_finished: false,
             broken: Arc::default(),
+            _kept: None,
         }
+    }
+
+    /// Has the stream keep `something` for as long as it is there.
+    pub fn keeping(mut self, something: impl Any + Send + Sync) -> Self {
+        self._kept = Some(Box::new(something));
+        self
     }
 
     /// Waits until everything that was sent has arrived, after the stream is shut down, or until it

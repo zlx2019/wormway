@@ -62,7 +62,7 @@ pub use fingerprint::{Fingerprint, InvalidFingerprint};
 pub use http::{
     HeaderName, HeaderValue, InvalidHeaderName, InvalidHeaderValue, InvalidMethod, Method,
 };
-pub use hysteria2::Hysteria2Settings;
+pub use hysteria2::{Hysteria2Client, Hysteria2Settings};
 pub use limit::{BandwidthLimit, ConcurrencyLimit, LimitKey, RateLimit};
 pub use listener::{ClientAuth, HttpSettings, Listener, ListenerTls, Protocol, UnknownSni};
 pub use log_line::{AccessLogFormat, InvalidLogFormat, LogField, LogLine};

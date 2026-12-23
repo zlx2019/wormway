@@ -494,6 +494,24 @@ impl Hop {
                     "protocol = \"vless\"\npassword = \"through\"\ntls = {{ pins = [\"{pin}\"] }}\n"
                 ),
             },
+            Self {
+                protocol: "Hysteria2",
+                far: "protocol = \"hysteria2\"\ntls = { certificates = [\"site\"] }\n".to_owned(),
+                office: format!(
+                    "protocol = \"hysteria2\"\npassword = \"office:through\"\n\
+                     tls = {{ pins = [\"{pin}\"] }}\n"
+                ),
+            },
+            Self {
+                protocol: "Hysteria2",
+                far: "protocol = \"hysteria2\"\ntls = { certificates = [\"site\"] }\n\
+                      hysteria2 = { salamander = \"noise\", max_receive = \"80MiB\" }\n"
+                    .to_owned(),
+                office: "protocol = \"hysteria2\"\npassword = \"through\"\n\
+                         tls = { sni = \"site.test\", ca = \"site.pem\" }\n\
+                         hysteria2 = { salamander = \"noise\", send = \"100MiB\", receive = \"100MiB\" }\n"
+                    .to_owned(),
+            },
         ]
     }
 
@@ -618,8 +636,8 @@ async fn tells_encrypted_proxies_that_fail() {
     let dir = tempfile::tempdir().expect("directory");
     let file = LogFile::open(dir.path());
     let echo = echo().await;
-    let mut hops = Hop::all(dir.path());
-    let mut hop = hops.pop().expect("VLESS");
+    let mut hops = Hop::all(dir.path()).into_iter();
+    let mut hop = hops.find(|hop| hop.protocol == "VLESS").expect("one");
     let pinned = hop.office.clone();
     let pin = pinned.split('"').find(|text| text.starts_with("sha256:"));
     let pin = pin.expect("a fingerprint").to_owned();
@@ -734,4 +752,60 @@ async fn stops_going_round_in_circles() {
     assert_eq!(lines.len(), 5, "{lines:?}");
     let datagrams = lines.iter().filter(|line| line["method"] == "UDP");
     assert_eq!(datagrams.filter(|line| told(line)).count(), 1, "{lines:?}");
+}
+
+/// The same holds for outbounds that share a connection for everything.
+#[tokio::test]
+async fn stops_circles_of_shared_connections() {
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let (certificates, _) = certificate(dir.path());
+    let listener = |name: &str| {
+        format!(
+            "[listeners.{name}]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"hysteria2\"\n\
+             tls = {{ certificates = [\"site\"] }}\nproxy = {{ private_networks = true }}\n"
+        )
+    };
+    let text = format!(
+        "{certificates}[listeners.near]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"mixed\"\n\
+         proxy = {{ auth = false }}\n{}{}[consumers.office]\npassword = \"through\"\n",
+        listener("one"),
+        listener("two")
+    );
+    let server = start(&text, dir.path(), Some(file.log.clone())).await;
+    let (one, two) = (addr(&server, "one").await, addr(&server, "two").await);
+    let outbound = |name: &str, address: SocketAddr| {
+        format!(
+            "[outbounds.{name}]\nprotocol = \"hysteria2\"\naddress = \"{address}\"\n\
+             password = \"through\"\ntls = {{ sni = \"site.test\", ca = \"site.pem\" }}\n"
+        )
+    };
+    let echo = echo().await;
+    let more = format!(
+        "{}{}[rules.a]\nmatch = {{ ports = [{}] }}\noutbound = \"direct\"\npriority = 1\n\
+         [rules.b]\nmatch = {{ listeners = [\"near\", \"two\"] }}\noutbound = \"to-one\"\n\
+         [rules.c]\nmatch = {{ listeners = [\"one\"] }}\noutbound = \"to-two\"\n",
+        outbound("to-one", one),
+        outbound("to-two", two),
+        echo.port()
+    );
+    apply(&server, &format!("{text}{more}")).await;
+
+    let near = addr(&server, "near").await;
+    for round in 1..3 {
+        let mut stream = connect(near).await;
+        assert_eq!(exchange(&mut stream, &[5, 1, 0], 2).await, [5, 0]);
+        let request = [&[5, 1, 0], &named("site.test", 80)[..]].concat();
+        // The first one does not know yet.
+        assert_eq!(exchange(&mut stream, &request, 10).await[1], 0);
+        assert!(rest(&mut stream).await.is_empty());
+        drop(stream);
+        let lines = file.lines(3 * round).await;
+        assert_eq!(lines.len(), 3 * round, "one round and a step: {lines:?}");
+        let told = lines.iter().filter(|line| {
+            let error = line["error"].as_str();
+            error.is_some_and(|error| error.contains("leads back here"))
+        });
+        assert_eq!(told.count(), round, "{lines:?}");
+    }
 }

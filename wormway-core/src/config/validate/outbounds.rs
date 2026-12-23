@@ -26,6 +26,7 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
         ("username", outbound.username.is_some()),
         ("password", outbound.password.is_some()),
         ("method", outbound.method.is_some()),
+        ("hysteria2", !outbound.hysteria2.is_default()),
         ("tls", outbound.tls.is_some()),
         ("udp", outbound.udp.is_some()),
         ("pipelining", outbound.pipelining.is_some()),
@@ -49,17 +50,25 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
     if let Some(tls) = &outbound.tls {
         check_client_tls(&at("tls"), tls, issues);
     }
+    let speeds = &outbound.hysteria2;
+    for (field, speed) in [("send", speeds.send), ("receive", speeds.receive)] {
+        if speed.is_some_and(|speed| speed.bytes() == 0) {
+            let at = at(&format!("hysteria2.{field}"));
+            issues.push(Issue::new(at, "must be more than 0"));
+        }
+    }
 }
 
 /// Returns why outbounds with `protocol` do not have the setting `field`, if they do not.
 fn unused(protocol: OutboundProtocol, field: &str) -> Option<&'static str> {
-    use OutboundProtocol::{Direct, HttpProxy, Shadowsocks, Socks5};
+    use OutboundProtocol::{Direct, HttpProxy, Hysteria2, Shadowsocks, Socks5};
     Some(match (field, protocol) {
         (_, Direct) => "only for other proxies, not with protocol \"direct\"",
         ("username", protocol) if protocol.needs_password() => {
             "only for protocols \"socks5\" and \"http_proxy\": the password is enough here"
         }
         ("method", protocol) if protocol != Shadowsocks => "only for protocol \"shadowsocks\"",
+        ("hysteria2", protocol) if protocol != Hysteria2 => "only for protocol \"hysteria2\"",
         ("tls", Shadowsocks) => "not with protocol \"shadowsocks\", which encrypts by itself",
         ("udp", HttpProxy) => "not with protocol \"http_proxy\": HTTP proxies take no datagrams",
         ("pipelining", protocol) if protocol != Socks5 => {
@@ -159,6 +168,11 @@ mod tests {
             address = "192.0.2.1:443"
             password = "0b31381d-6324-4d53-ad4f-8cda48b30811"
             tls = { sni = "site.test", pins = ["sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] }
+            [outbounds.hysteria]
+            protocol = "hysteria2"
+            address = "hysteria.example.com:443"
+            password = "alice:correct horse"
+            hysteria2 = { salamander = { env = "NOISE" }, send = "5MiB", receive = "20MiB" }
             [rules.a]
             match = { transports = ["udp"] }
             outbound = "office"
@@ -217,6 +231,17 @@ mod tests {
             password = "correct horse"
             tls = {}
             pipelining = true
+            [outbounds.f]
+            protocol = "hysteria2"
+            address = "10.8.0.1:443"
+            password = "correct horse"
+            pipelining = true
+            hysteria2 = { send = "0B", receive = "0B" }
+            [outbounds.g]
+            protocol = "trojan"
+            address = "10.8.0.1:443"
+            password = "correct horse"
+            hysteria2 = { salamander = "noise" }
             [rules.r]
             match = { transports = ["udp"] }
             outbound = "c"
@@ -256,6 +281,10 @@ mod tests {
             "outbounds.d.tls.pins",
             "outbounds.e.tls",
             "outbounds.e.pipelining",
+            "outbounds.f.pipelining",
+            "outbounds.f.hysteria2.send",
+            "outbounds.f.hysteria2.receive",
+            "outbounds.g.hysteria2",
             "rules.r.outbound",
             "rules.s.outbound",
         ];

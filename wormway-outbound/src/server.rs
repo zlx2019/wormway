@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -18,6 +19,7 @@ use crate::addresses::Addresses;
 use crate::datagrams::Exit;
 use crate::dial::{self, Sources};
 use crate::error::ConnectError;
+use crate::hysteria2::Hysteria2;
 use crate::prompt::Prompt;
 use crate::relayed::Relayed;
 use crate::trail::{Trail, Trails};
@@ -31,7 +33,7 @@ pub(crate) struct Server {
     pub(crate) resolver: Resolver,
     /// The addresses to connect to it from.
     pub(crate) sources: Sources,
-    /// Makes the TLS handshake with it, for the name that its certificate has to have.
+    /// Makes the TLS handshake with it over TCP, for the name that its certificate has to have.
     pub(crate) tls: Option<(TlsConnector, ServerName<'static>)>,
     /// What it speaks.
     pub(crate) speaks: Speaks,
@@ -58,6 +60,8 @@ pub(crate) enum Speaks {
     Trojan(Box<PasswordHash>),
     /// VLESS.
     Vless(Uuid),
+    /// Hysteria 2, over QUIC.
+    Hysteria2(Hysteria2),
 }
 
 /// The name and the password to sign in to another proxy with.
@@ -72,10 +76,13 @@ impl Server {
     /// Connects to `destination` through the proxy. In `trail` are the outbounds that this goes
     /// through, that of the proxy included.
     pub(crate) async fn connect(
-        &self,
+        self: &Arc<Self>,
         destination: &Destination,
         trail: &Trail,
     ) -> Result<Connected, ConnectError> {
+        if let Speaks::Hysteria2(hysteria2) = &self.speaks {
+            return hysteria2.connect(self, destination, trail).await;
+        }
         let mut connected = self.reach(trail).await?;
         let port = destination.port;
         connected.stream = match &self.speaks {
@@ -106,13 +113,18 @@ impl Server {
                 let request = vless::Request::Connect(destination.clone());
                 prompt(vless::ask(connected.stream, uuid, &request), port)
             }
+            // It has been asked already.
+            Speaks::Hysteria2(_) => return Ok(connected),
         };
         Ok(connected)
     }
 
     /// Opens the way for the datagrams of one client through the proxy, with `trail` as for
     /// [`Server::connect`].
-    pub(crate) async fn open_datagrams(&self, trail: &Trail) -> Result<Exit, ConnectError> {
+    pub(crate) async fn open_datagrams(
+        self: &Arc<Self>,
+        trail: &Trail,
+    ) -> Result<Exit, ConnectError> {
         if !self.datagrams {
             return Err(ConnectError::outbound("takes no datagrams"));
         }
@@ -158,12 +170,16 @@ impl Server {
                 let relayed = Relayed::over(Stream::boxed(asking), framing, proxy.peer);
                 (relayed, proxy.noted)
             }
+            Speaks::Hysteria2(hysteria2) => {
+                let session = hysteria2.open_datagrams(self, trail).await?;
+                (Relayed::Shared(Box::new(session)), None)
+            }
         };
         Ok(Exit::through(relayed, noted))
     }
 
     /// Returns the addresses of the proxy, at least one, in the order to try them.
-    async fn addresses(&self) -> Result<Vec<IpAddr>, ConnectError> {
+    pub(crate) async fn addresses(&self) -> Result<Vec<IpAddr>, ConnectError> {
         let mut addresses = Addresses::new(&self.resolver, &self.at.host);
         let addresses = addresses.get().await.clone();
         addresses.map_err(|error| self.cannot_reach(&error.into()))
@@ -191,7 +207,7 @@ impl Server {
     }
 
     /// Returns what the logs have for a proxy that cannot be reached because of `error`.
-    fn cannot_reach(&self, error: &ConnectError) -> ConnectError {
+    pub(crate) fn cannot_reach(&self, error: &ConnectError) -> ConnectError {
         ConnectError::outbound(format!("cannot reach the proxy {}: {error}", self.at))
     }
 

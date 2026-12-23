@@ -1,4 +1,4 @@
-//! What listeners that speak Hysteria 2 may have besides the settings of every proxy.
+//! What listeners and outbounds that speak Hysteria 2 may have besides the settings of the others.
 
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,34 @@ impl Hysteria2Settings {
         self.ignore_client_bandwidth.unwrap_or(false)
     }
 
+    /// Whether every setting is left out.
+    pub(super) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Settings of an outbound with protocol `hysteria2`: how fast the way to the server is, and what
+/// hides it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Hysteria2Client {
+    /// The password of Salamander, if the server has one: everything looks like random bytes then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salamander: Option<Secret>,
+    /// How many bytes per second can leave for the server, such as `"5MiB"`. They leave at that
+    /// speed however much of it gets lost on the way, unless the server wants less. Default: as many
+    /// as the way turns out to have room for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<ByteSize>,
+    /// How many bytes per second can come in from the server, which is told and sends them at that
+    /// speed. If that is more than there is room for, the rest is lost and has to come again.
+    /// Default: the server finds it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receive: Option<ByteSize>,
+}
+
+impl Hysteria2Client {
     /// Whether every setting is left out.
     pub(super) fn is_default(&self) -> bool {
         *self == Self::default()
