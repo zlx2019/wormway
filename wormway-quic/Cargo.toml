@@ -1,0 +1,27 @@
+[package]
+name = "wormway-quic"
+description = "What Wormway adds to the QUIC of quinn: sockets that hide it, congestion control, and streams."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+blake2.workspace = true
+fastrand.workspace = true
+quinn.workspace = true
+quinn-proto.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util", "time"] }
+
+[lints]
+workspace = true

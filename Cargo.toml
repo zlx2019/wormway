@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-control", "wormway-dns", "wormway-gateway", "wormway-outbound", "wormway-protocols", "wormway-proxy", "wormway-tls", "wormway-acme", "wormway-testing", "apps/*", "benches/load"]
+members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-control", "wormway-dns", "wormway-gateway", "wormway-outbound", "wormway-protocols", "wormway-proxy", "wormway-quic", "wormway-tls", "wormway-acme", "wormway-testing", "apps/*", "benches/load"]
 
 [workspace.package]
 version = "0.0.0"
@@ -36,6 +36,8 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 base64 = "0.22.1"
 # The password hashes of consumers, as htpasswd -B writes them.
 bcrypt = "0.19.3"
+# What Salamander hides datagrams behind. The version that others bring in already.
+blake2 = { version = "0.10.6", default-features = false }
 # The keys of Shadowsocks 2022. It hashes a few bytes at a time, for which plain Rust is as fast.
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 bytes = "1.12.1"
@@ -44,6 +46,8 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 # Benchmarks only: without parallel analysis and plots, which Wormway does not use.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# Random bytes that need not be secret: others bring it in already.
+fastrand = "2.5.0"
 getrandom = "0.4.3"
 h2 = "0.4.20"
 # Looks up the names of the destinations of the proxies, over TLS and HTTPS as well.
@@ -76,6 +80,10 @@ nix = { version = "0.31.4", default-features = false, features = ["net", "socket
 pingora = { git = "https://github.com/zlx2019/pingora.git", branch = "main", default-features = false, features = ["lb", "proxy", "rustls"] }
 # The state of each key of the rate limits: bounded, and keys seen once are evicted first.
 quick_cache = "0.7.0"
+# QUIC, for Hysteria 2. Only what tokio and aws-lc-rs need of it.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+# A type that congestion control needs, which quinn does not pass on.
+quinn-proto = { version = "0.11.19", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
