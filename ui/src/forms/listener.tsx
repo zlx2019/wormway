@@ -42,6 +42,7 @@ const PROTOCOLS = {
   http_proxy: ["http", "shadowsocks", "fallback"],
   shadowsocks: ["http", "fallback", "tls"],
   trojan: ["http", "shadowsocks"],
+  vless: ["http", "shadowsocks"],
 } as const
 
 /** A protocol of a listener. */
@@ -54,8 +55,14 @@ export function isProxy(protocol: Json | undefined): boolean {
     protocol === "socks5" ||
     protocol === "http_proxy" ||
     protocol === "shadowsocks" ||
-    protocol === "trojan"
+    isDisguised(protocol)
   )
+}
+
+/** Whether listeners with `protocol` look like a web server to those who do not know a
+ * password. */
+function isDisguised(protocol: Json | undefined): boolean {
+  return protocol === "trojan" || protocol === "vless"
 }
 
 /** The methods of Shadowsocks, with the bytes that the key of the listener has; the older ones
@@ -83,7 +90,7 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
       if (next !== "tcp" && isObject(changed.tls)) {
         changed = setIn(changed, "tls.alpn", undefined)
       }
-      if (next === "shadowsocks" || next === "trojan") {
+      if (next === "shadowsocks" || isDisguised(next)) {
         for (const setting of ["udp_ports", "udp_address"]) {
           changed = setIn(changed, `proxy.${setting}`, undefined)
         }
@@ -91,7 +98,7 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
       if (next === "shadowsocks") {
         changed.shadowsocks ??= { key: randomKey(16) }
       }
-      if (next === "trojan") {
+      if (isDisguised(next)) {
         changed = setIn(changed, "proxy.auth", undefined)
         changed.tls ??= { certificates: certificates.slice(0, 1) }
       }
@@ -113,6 +120,7 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
         { value: "http_proxy", label: t("listeners.httpProxy") },
         { value: "shadowsocks", label: t("listeners.shadowsocks") },
         { value: "trojan", label: t("listeners.trojan") },
+        { value: "vless", label: t("listeners.vless") },
       ]}
       onChange={(next) => choose(next as Protocol)}
     />
@@ -188,6 +196,7 @@ function udpHint(protocol: Protocol) {
     case "shadowsocks":
       return "listeners.udpHereHint"
     case "trojan":
+    case "vless":
       return "listeners.udpInsideHint"
     default:
       return "listeners.udpHint"
@@ -203,7 +212,7 @@ function ProxySettings({ protocol }: { protocol: Protocol }) {
   const socks = protocol === "mixed" || protocol === "socks5"
   return (
     <Group title={t("listeners.proxy")} hint={t("listeners.proxyHint")}>
-      {protocol !== "trojan" && (
+      {!isDisguised(protocol) && (
         <SwitchSetting
           path="proxy.auth"
           label={t("listeners.proxyAuth")}
@@ -295,8 +304,8 @@ export function ListenerForm() {
           hint={t(
             protocol === "http"
               ? "listeners.tlsHint"
-              : protocol === "trojan"
-                ? "listeners.tlsTrojanHint"
+              : isDisguised(protocol)
+                ? "listeners.tlsDisguisedHint"
                 : has("proxy")
                   ? "listeners.tlsProxyHint"
                   : "listeners.tlsEndHint"

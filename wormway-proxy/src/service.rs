@@ -115,7 +115,7 @@ pub(crate) struct ProxyService {
     /// Its name.
     pub(crate) listener: Name,
     /// What its clients speak.
-    protocol: Protocol,
+    pub(crate) protocol: Protocol,
     /// Ends their TLS.
     tls: Option<TlsAcceptor>,
     /// Whether they have to sign in.
@@ -213,7 +213,7 @@ impl ProxyService {
         if self.protocol == Protocol::Shadowsocks {
             return shadowsocks::serve(self, conn.stream, client).await;
         }
-        if self.protocol == Protocol::Trojan {
+        if self.protocol.is_disguised() {
             // It has some, or there would be no such listener.
             let acceptor = self.tls.as_ref()?;
             let accepted = self.end_tls(acceptor, conn.stream, &mut client).await;

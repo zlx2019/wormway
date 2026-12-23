@@ -114,7 +114,7 @@ max_connections = 16384                  # default with "udp", where it counts f
                                          # protocols have it too, without a limit by default
 
 # Proxies: "socks5", "http_proxy" (CONNECT and plain requests), "mixed", which takes both, and
-# "shadowsocks" and "trojan", see below.
+# "shadowsocks", "trojan" and "vless", see below.
 # Clients sign in as one of the consumers below, by its name and its password; consumers names
 # those that may, by default all of them. auth = false lets everyone in who can connect, so it
 # takes loopback addresses or access.allow. private_networks = true lets clients reach addresses
@@ -155,6 +155,14 @@ protocol = "trojan"
 tls = { certificates = ["site"] }
 fallback = "web"
 proxy = { udp = true }                   # as above, but for auth, udp_ports and udp_address
+
+# Protocol "vless" is the same for clients that show a UUID: that of the consumer if it has one, or
+# the one that stands for its password. Clients take the password in place of that UUID as well.
+[listeners.vless]
+listen = ["0.0.0.0:9445", "[::]:9445"]
+protocol = "vless"
+tls = { certificates = ["site"] }
+fallback = "web"
 
 # Where the connections of the proxies go: outbound is "direct", "block" or one of [outbounds].
 # Of the rules that match, the one with the highest priority decides, then the first by name;
@@ -394,7 +402,8 @@ acme = { domains = ["*.example.com"], challenge = "dns-01", dns = { provider = "
 # htpasswd -nbB alice <password> prints it after the colon, for Basic authentication and the
 # proxies, with the name of the consumer; each API key, for routes, as
 # printf %s "$KEY" | shasum -a 256 prints it. In place of the hash, password = "text", or
-# { env = "NAME" } or { file = "path" }, is the password itself.
+# { env = "NAME" } or { file = "path" }, is the password itself, and uuid = "..." sets what "vless"
+# knows the consumer by.
 [consumers.alice]
 password_hash = "$2y$05$OIJr/ChnzQmxxSUrhXIs3OLzBkutUd/3ZoROBDs230b86rPkUV.GG"
 api_keys = ["sha256:c14cb8906b06c260910200e295695e574323eacc20b9820ea5f6e54390ea27a5"]

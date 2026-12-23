@@ -99,16 +99,16 @@ struct Index {
     by_name: BTreeMap<Name, Arc<Account>>,
     /// By the SHA-256 of each API key.
     by_key: HashMap<[u8; 32], Arc<Account>>,
-    /// Those whose password is known.
+    /// Those of whom something is known that nobody else has.
     known: Arc<Vec<Known>>,
 }
 
-/// A consumer whose password is known itself, rather than its hash.
+/// A consumer of whom something is known that only it and its clients have.
 pub struct Known {
     /// Its account.
     pub account: Arc<Account>,
-    /// Its password.
-    pub password: Arc<str>,
+    /// Its password, if that is known itself, rather than its hash.
+    pub password: Option<Arc<str>>,
     /// Its UUID, if the configuration has one.
     pub uuid: Option<Uuid>,
 }
@@ -154,10 +154,10 @@ impl Accounts {
         self.shared.index.load().by_name.values().cloned().collect()
     }
 
-    /// Returns the consumers whose password is known, in the order of their names, for protocols
-    /// that know a client by something that comes from the password. The list is the same one
-    /// until the configuration changes. Whoever is on it may still have been turned off or have
-    /// expired: [`Account::open`] tells.
+    /// Returns the consumers with a password that is known itself, or a UUID, in the order of their
+    /// names, for protocols that know a client by nothing else. The list is the same one until the
+    /// configuration changes. Whoever is on it may still have been turned off or have expired:
+    /// [`Account::open`] tells.
     pub fn known(&self) -> Arc<Vec<Known>> {
         self.shared.index.load().known.clone()
     }
@@ -417,11 +417,13 @@ impl Staged for Next {
             let password = self.passwords.get(name).cloned();
             let period = self.periods.get(name).copied();
             account.update(consumer, password.clone(), period, now);
-            known.extend(password.map(|password| Known {
-                account: account.clone(),
-                password,
-                uuid: consumer.uuid,
-            }));
+            if password.is_some() || consumer.uuid.is_some() {
+                known.push(Known {
+                    account: account.clone(),
+                    password,
+                    uuid: consumer.uuid,
+                });
+            }
             for key in &consumer.api_keys {
                 next.by_key.insert(*key.bytes(), account.clone());
             }
@@ -551,20 +553,27 @@ mod tests {
         let text = format!(
             "[consumers.alice]\npassword = \"a-secret\"\nuuid = \"{uuid}\"\n\
              [consumers.bob]\npassword = {{ file = \"bob\" }}\n\
-             [consumers.carol]\npassword_hash = \"{}\"\n",
-            hash("secret")
+             [consumers.carol]\npassword_hash = \"{}\"\n\
+             [consumers.dave]\nuuid = \"{}\"\n",
+            hash("secret"),
+            uuid.replace('0', "1")
         );
         apply(&accounts, &text).await;
         let known = accounts.known();
         let told = known.iter().map(|known| {
             let uuid = known.uuid.map(|uuid| uuid.to_string());
-            (known.account.name().as_str(), &*known.password, uuid)
+            (
+                known.account.name().as_str(),
+                known.password.as_deref(),
+                uuid,
+            )
         });
         assert_eq!(
             told.collect::<Vec<_>>(),
             [
-                ("alice", "a-secret", Some(uuid.to_owned())),
-                ("bob", "b-secret", None)
+                ("alice", Some("a-secret"), Some(uuid.to_owned())),
+                ("bob", Some("b-secret"), None),
+                ("dave", None, Some(uuid.replace('0', "1")))
             ]
         );
         assert!(Arc::ptr_eq(&known, &accounts.known()));
@@ -589,7 +598,7 @@ mod tests {
         );
         assert!(told[1].starts_with("consumers.carol.password: cannot read "));
         // Nothing has changed.
-        assert_eq!(accounts.known().len(), 2);
+        assert_eq!(accounts.known().len(), 3);
     }
 
     /// Consumers that are turned off or have expired are not let in, whatever they show, and

@@ -52,14 +52,16 @@ pub struct Listener {
     /// HTTP settings, for protocol `http`.
     #[serde(default, skip_serializing_if = "HttpSettings::is_default")]
     pub http: HttpSettings,
-    /// Settings of the proxy, for protocols `socks5`, `http_proxy`, `mixed` and `shadowsocks`.
+    /// Settings of the proxy, for protocols `socks5`, `http_proxy`, `mixed`, `shadowsocks`,
+    /// `trojan` and `vless`.
     #[serde(default, skip_serializing_if = "ProxySettings::is_default")]
     pub proxy: ProxySettings,
     /// How clients encrypt, for protocol `shadowsocks`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadowsocks: Option<ShadowsocksSettings>,
-    /// The listener with protocol `http` that serves whoever is no client of the proxy, for protocol
-    /// `trojan`: to everyone who does not know a password, the addresses are those of a web server.
+    /// The listener with protocol `http` that serves whoever is no client of the proxy, for protocols
+    /// `trojan` and `vless`: to everyone who does not know a password, the addresses are those of a
+    /// web server.
     /// It serves these connections as its own, with its access rules and limits, whether it has
     /// TLS or not. Default: they are closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,7 +88,7 @@ impl Listener {
         let implied = match self.protocol {
             // They are not encrypted.
             Protocol::Socks5 | Protocol::Mixed => self.tls.is_none(),
-            Protocol::Shadowsocks | Protocol::Trojan => true,
+            Protocol::Shadowsocks | Protocol::Trojan | Protocol::Vless => true,
             _ => return false,
         };
         self.proxy.udp.unwrap_or(implied)
@@ -133,6 +135,10 @@ pub enum Protocol {
     /// connections and datagrams. Needs `tls`. Whoever shows none gets to the listener in
     /// `fallback`.
     Trojan,
+    /// A VLESS server: as `trojan`, but clients show the UUID of a consumer. The shapes of traffic
+    /// known as flows, such as `xtls-rprx-vision`, are not there, nor is sharing one connection
+    /// for several (mux), other than for datagrams.
+    Vless,
 }
 
 impl Protocol {
@@ -145,7 +151,8 @@ impl Protocol {
             | Self::HttpProxy
             | Self::Mixed
             | Self::Shadowsocks
-            | Self::Trojan => false,
+            | Self::Trojan
+            | Self::Vless => false,
             Self::Tcp | Self::Tls | Self::Udp => true,
         }
     }
@@ -154,8 +161,19 @@ impl Protocol {
     pub fn is_proxy(self) -> bool {
         match self {
             Self::Http | Self::Tcp | Self::Tls | Self::Udp => false,
-            Self::Socks5 | Self::HttpProxy | Self::Mixed | Self::Shadowsocks | Self::Trojan => true,
+            Self::Socks5
+            | Self::HttpProxy
+            | Self::Mixed
+            | Self::Shadowsocks
+            | Self::Trojan
+            | Self::Vless => true,
         }
+    }
+
+    /// Whether clients show who they are inside of TLS, so that everyone else can be taken for a
+    /// visitor of a web server.
+    pub fn is_disguised(self) -> bool {
+        matches!(self, Self::Trojan | Self::Vless)
     }
 }
 
@@ -172,6 +190,7 @@ impl fmt::Display for Protocol {
             Self::Mixed => "mixed",
             Self::Shadowsocks => "shadowsocks",
             Self::Trojan => "trojan",
+            Self::Vless => "vless",
         })
     }
 }

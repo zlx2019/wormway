@@ -1124,7 +1124,7 @@
           "description": "Which addresses may connect; the connections of the others are closed. It goes by the\naddress that connects, or the one that the PROXY protocol tells. Behind proxies that tell\nthe client in a header, use `access` of the routes instead."
         },
         "fallback": {
-          "description": "The listener with protocol `http` that serves whoever is no client of the proxy, for protocol\n`trojan`: to everyone who does not know a password, the addresses are those of a web server.\nIt serves these connections as its own, with its access rules and limits, whether it has\nTLS or not. Default: they are closed.",
+          "description": "The listener with protocol `http` that serves whoever is no client of the proxy, for protocols\n`trojan` and `vless`: to everyone who does not know a password, the addresses are those of a\nweb server.\nIt serves these connections as its own, with its access rules and limits, whether it has\nTLS or not. Default: they are closed.",
           "pattern": "^[a-z0-9_-]{1,64}$",
           "type": [
             "string",
@@ -1169,7 +1169,7 @@
               "$ref": "#/definitions/ProxySettings"
             }
           ],
-          "description": "Settings of the proxy, for protocols `socks5`, `http_proxy`, `mixed` and `shadowsocks`."
+          "description": "Settings of the proxy, for protocols `socks5`, `http_proxy`, `mixed`, `shadowsocks`,\n`trojan` and `vless`."
         },
         "proxy_protocol": {
           "description": "The trusted proxies start every connection with a header of the PROXY protocol, version 1\nor 2, that tells the address of the client. A connection from one of them without the\nheader is closed; those from other addresses go without. Needs `trusted_proxies`.\nDefault: `false`.",
@@ -1527,6 +1527,11 @@
           "const": "trojan",
           "description": "A Trojan server: clients show their password over TLS and name their destination, for\nconnections and datagrams. Needs `tls`. Whoever shows none gets to the listener in\n`fallback`.",
           "type": "string"
+        },
+        {
+          "const": "vless",
+          "description": "A VLESS server: as `trojan`, but clients show the UUID of a consumer. The shapes of traffic\nknown as flows, such as `xtls-rprx-vision`, are not there, nor is sharing one connection\nfor several (mux), other than for datagrams.",
+          "type": "string"
         }
       ]
     },
@@ -1547,10 +1552,10 @@
     },
     "ProxySettings": {
       "additionalProperties": false,
-      "description": "Settings of a listener that is a proxy, with protocol `socks5`, `http_proxy`, `mixed`,\n`shadowsocks` or `trojan`: who may use it, and how far it goes.",
+      "description": "Settings of a listener that is a proxy, with protocol `socks5`, `http_proxy`, `mixed`,\n`shadowsocks`, `trojan` or `vless`: who may use it, and how far it goes.",
       "properties": {
         "auth": {
-          "description": "Ask clients for the name and the password of a consumer. Without it, whoever can connect\nmay use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are\nfound and abused within hours. With protocol `shadowsocks`, the key of the listener is what\nclients need instead; `trojan` cannot do without. Default: `true`.",
+          "description": "Ask clients for the name and the password of a consumer. Without it, whoever can connect\nmay use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are\nfound and abused within hours. With protocol `shadowsocks`, the key of the listener is what\nclients need instead; `trojan` and `vless` cannot do without. Default: `true`.",
           "type": [
             "boolean",
             "null"
@@ -1565,7 +1570,7 @@
           ]
         },
         "consumers": {
-          "description": "The consumers that may use the proxy. Default: every one with a password, which protocols\n`shadowsocks` and `trojan` need as `password`, since its hash does not tell them enough.",
+          "description": "The consumers that may use the proxy. Default: every one with a password, which protocols\n`shadowsocks`, `trojan` and `vless` need as `password`, since its hash does not tell them\nenough. For `vless`, a `uuid` does as well.",
           "items": {
             "pattern": "^[a-z0-9_-]{1,64}$",
             "type": "string"
@@ -1588,7 +1593,7 @@
           ]
         },
         "udp": {
-          "description": "Pass datagrams on as well. Clients that speak SOCKS5 get a UDP port of their own when they\nask for it; what they send there is not encrypted, so with `tls` the default is `false`.\nWith protocol `shadowsocks`, datagrams come in at the addresses of the listener, and with\n`trojan` over the connections of the clients. Default: `true` otherwise.",
+          "description": "Pass datagrams on as well. Clients that speak SOCKS5 get a UDP port of their own when they\nask for it; what they send there is not encrypted, so with `tls` the default is `false`.\nWith protocol `shadowsocks`, datagrams come in at the addresses of the listener, and with\n`trojan` and `vless` over the connections of the clients. Default: `true` otherwise.",
           "type": [
             "boolean",
             "null"

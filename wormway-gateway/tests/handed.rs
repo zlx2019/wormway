@@ -74,6 +74,13 @@ impl Place {
         }
     }
 
+    /// Returns the configuration with a listener `other` in place of `web`, and no fallback.
+    fn without_web(&self) -> String {
+        let text = self.text.replace("fallback = \"web\"\n", "");
+        let text = text.replace("[listeners.web]", "[listeners.other]");
+        text.replace("[\"web\"]", "[\"other\"]")
+    }
+
     /// Connects to the proxy as a browser does that offers `alpn`.
     async fn connect(&self, alpn: &[&[u8]]) -> TlsStream<TcpStream> {
         connect_tls(self.proxy, self.roots.clone(), alpn).await
@@ -201,16 +208,25 @@ async fn answers_strangers() {
         (&"trojan".into(), &407.into())
     );
 
-    // It could still be the start of a password.
-    let mut stream = place.connect(&[b"http/1.1"]).await;
-    stream.write_all(b"d").await.expect("send");
-    stream.flush().await.expect("flush");
+    // It could still be the start of a password, or anything else.
+    let mut slow = place.connect(&[b"http/1.1"]).await;
+    slow.write_all(b"d").await.expect("send");
+    slow.flush().await.expect("flush");
+    let mut silent = place.connect(&[b"http/1.1"]).await;
     let mut byte = [0];
     let silence = Duration::from_secs(11);
-    let read = tokio::time::timeout(silence, stream.read(&mut byte)).await;
+    let read = tokio::time::timeout(silence, slow.read(&mut byte)).await;
     assert!(read.is_err(), "{read:?}");
-    let (head, _) = send(&mut stream, b"\r\n\r\n").await;
+    let (head, _) = send(&mut slow, b"\r\n\r\n").await;
     assert!(head.starts_with("http/1.1 400"), "{head}");
+    // The web server closes the connections that wait for a request when it goes.
+    place
+        .server
+        .apply(parse(&place.without_web()))
+        .await
+        .expect("apply");
+    let read = tokio::time::timeout(LIMIT, silent.read(&mut byte)).await;
+    assert!(matches!(read.expect("in time"), Ok(0) | Err(_)));
 }
 
 /// Connections are the business of the web server once it has them: they stay while the proxy
@@ -229,10 +245,11 @@ async fn follows_changes() {
     );
     place.server.apply(parse(&changed)).await.expect("apply");
     assert_eq!(send(&mut stream, request).await.1, "127.0.0.1 https ");
-    let without = changed.replace("fallback = \"web\"\n", "");
-    let without = without.replace("[listeners.web]", "[listeners.other]");
-    let without = without.replace("[\"web\"]", "[\"other\"]");
-    place.server.apply(parse(&without)).await.expect("apply");
+    place
+        .server
+        .apply(parse(&place.without_web()))
+        .await
+        .expect("apply");
     let mut rest = Vec::new();
     let read = tokio::time::timeout(LIMIT, stream.read_to_end(&mut rest)).await;
     assert!(read.is_ok() && rest.is_empty());

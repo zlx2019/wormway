@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use wormway_accounts::{Account, Accounts};
-use wormway_core::config::{Config, Issue, Protocol};
+use wormway_core::config::{Config, Issue, Protocol, Uuid};
 use wormway_protocols::trojan::{self, PasswordHash};
+use wormway_protocols::vless;
 use wormway_runtime::{BoxFuture, Engine, Staged};
 
 /// The consumers by what their clients show. All listeners with a protocol have the same ones: who
@@ -15,12 +16,19 @@ use wormway_runtime::{BoxFuture, Engine, Staged};
 pub(crate) struct Users {
     /// By the hashes of their passwords, if a listener speaks Trojan.
     trojan: HashMap<PasswordHash, Arc<Account>>,
+    /// By their UUIDs, or those that stand for their passwords, if a listener speaks VLESS.
+    vless: HashMap<Uuid, Arc<Account>>,
 }
 
 impl Users {
     /// Returns the account of the consumer whose password has this `hash`.
     pub(super) fn by_trojan(&self, hash: &PasswordHash) -> Option<&Arc<Account>> {
         self.trojan.get(hash)
+    }
+
+    /// Returns the account of the consumer that has this `uuid`.
+    pub(super) fn by_uuid(&self, uuid: &Uuid) -> Option<&Arc<Account>> {
+        self.vless.get(uuid)
     }
 }
 
@@ -46,6 +54,7 @@ impl Engine for Registry {
             target: self.target.clone(),
             accounts: self.accounts.clone(),
             trojan: speaks(Protocol::Trojan),
+            vless: speaks(Protocol::Vless),
         });
         Box::pin(async { Ok(next) })
     }
@@ -59,18 +68,33 @@ struct Next {
     accounts: Accounts,
     /// Whether a listener speaks Trojan.
     trojan: bool,
+    /// Whether one speaks VLESS.
+    vless: bool,
 }
 
 impl Staged for Next {
     /// Publishes the consumers, for the clients from now on.
     fn commit(self: Box<Self>) {
+        let known = self.accounts.known();
         let mut users = Users::default();
-        if self.trojan {
-            let known = self.accounts.known();
-            let of_trojan = known.iter();
-            let of_trojan =
-                of_trojan.map(|known| (trojan::hash(&known.password), known.account.clone()));
-            users.trojan = of_trojan.collect();
+        for known in known.iter() {
+            let (account, password) = (&known.account, known.password.as_deref());
+            if self.trojan
+                && let Some(password) = password
+            {
+                users.trojan.insert(trojan::hash(password), account.clone());
+            }
+            if self.vless
+                && let Some(uuid) = known.uuid.or_else(|| password.map(vless::uuid_of))
+                && let Some(other) = users.vless.insert(uuid, account.clone())
+            {
+                // Only somebody can do that who gives one of them the UUID of another as a password.
+                tracing::error!(
+                    "consumers {} and {} have the same UUID: only the latter can use vless",
+                    other.name(),
+                    account.name()
+                );
+            }
         }
         self.target.store(Arc::new(users));
     }

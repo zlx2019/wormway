@@ -12,6 +12,8 @@ use bytes::{BufMut, BytesMut};
 
 use crate::address;
 use crate::destination::Destination;
+use crate::framing::{Framing, Over};
+use crate::led::Led;
 
 /// What stands for a password: the digits of its SHA-224.
 pub type PasswordHash = [u8; 56];
@@ -115,6 +117,13 @@ impl Request {
     }
 }
 
+/// Asks for `request` over `stream`, as a client with the password that `hash` stands for. That
+/// leaves with the first bytes that are written, or when everything has to. There is no answer: what
+/// comes back is from the destination.
+pub fn ask<S>(stream: S, hash: &PasswordHash, request: &Request) -> Led<S> {
+    Led::new(request.write(hash).into(), stream)
+}
+
 /// What bytes start with, and the rest of them.
 type Split<'a> = (&'a [u8], &'a [u8]);
 
@@ -128,44 +137,43 @@ fn split_address(bytes: &[u8]) -> Result<Option<Split<'_>>, Malformed> {
     }
 }
 
-/// A datagram on a connection.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Datagram {
-    /// Where its destination is, in the form of SOCKS5, or where it comes from.
-    pub address: Range<usize>,
-    /// Where the bytes are that go there.
-    pub payload: Range<usize>,
+/// How the datagrams on a connection are told apart: each is behind its destination and its length.
+#[derive(Debug, Default)]
+pub struct Frames {
+    /// How long the destination of the last one is.
+    address: usize,
 }
 
-impl Datagram {
-    /// Finds the datagram that `bytes` start with, whose payload is the last of it, or returns
-    /// `None` if there are too few so far.
-    pub fn read(bytes: &[u8]) -> Result<Option<Self>, Malformed> {
-        let Some((written, rest)) = split_address(bytes)? else {
+impl Framing for Frames {
+    /// Reads the destination and the length.
+    fn find(&mut self, bytes: &[u8]) -> Result<Option<Range<usize>>, Over> {
+        let Some((written, rest)) = split_address(bytes).map_err(|Malformed| Over)? else {
             return Ok(None);
         };
-        let Some(([high, low, end @ ..], _)) = rest.split_first_chunk::<4>() else {
+        let Some(([high, low, end @ ..], rest)) = rest.split_first_chunk::<4>() else {
             return Ok(None);
         };
         if *end != END {
-            return Err(Malformed);
+            return Err(Over);
         }
-        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        self.address = written.len();
         let start = written.len() + 4;
-        Ok((bytes.len() >= start + length).then_some(Self {
-            address: 0..written.len(),
-            payload: start..start + length,
-        }))
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        Ok((rest.len() >= length).then_some(start..start + length))
     }
 
-    /// Writes `payload`, which goes to the place that is `written` in the form of SOCKS5, or comes
-    /// from there, at the end of `out`. Nothing is written if it is too long, which no datagram is.
-    pub fn write(written: &[u8], payload: &[u8], out: &mut BytesMut) {
+    /// Returns what the datagram starts with.
+    fn address<'a>(&'a self, bytes: &'a [u8]) -> &'a [u8] {
+        &bytes[..self.address]
+    }
+
+    /// Puts the destination and the length in front.
+    fn write(&mut self, address: &[u8], payload: &[u8], out: &mut BytesMut) {
         let Ok(length) = u16::try_from(payload.len()) else {
             return;
         };
-        out.reserve(written.len() + 4 + payload.len());
-        out.put_slice(written);
+        out.reserve(address.len() + 4 + payload.len());
+        out.put_slice(address);
         out.put_u16(length);
         out.put_slice(&END);
         out.put_slice(payload);
@@ -238,26 +246,26 @@ mod tests {
     #[test]
     fn reads_and_writes_datagrams() {
         let to = address::write(&destination());
-        let mut bytes = BytesMut::new();
+        let (mut frames, mut bytes) = (Frames::default(), BytesMut::new());
         for payload in [&b"one"[..], b"", &[7; 1400]] {
-            Datagram::write(&to, payload, &mut bytes);
+            frames.write(&to, payload, &mut bytes);
         }
         let mut rest = &bytes[..];
         for payload in [&b"one"[..], b"", &[7; 1400]] {
             for length in 0..to.len() + 4 + payload.len() {
-                assert_eq!(Datagram::read(&rest[..length]), Ok(None), "{length}");
+                assert_eq!(frames.find(&rest[..length]), Ok(None), "{length}");
             }
-            let datagram = Datagram::read(rest).unwrap().unwrap();
-            assert_eq!(rest[datagram.address], to);
-            assert_eq!(rest[datagram.payload.clone()], *payload);
-            rest = &rest[datagram.payload.end..];
+            let found = frames.find(rest).unwrap().unwrap();
+            assert_eq!(frames.address(rest), to);
+            assert_eq!(rest[found.clone()], *payload);
+            rest = &rest[found.end..];
         }
-        assert_eq!(Datagram::read(rest), Ok(None));
+        assert_eq!(frames.find(rest), Ok(None));
         for broken in [&b"\x05"[..], b"\x01\x7f\0\0\x01\0\x50\0\x01ab"] {
-            assert_eq!(Datagram::read(broken), Err(Malformed), "{broken:?}");
+            assert_eq!(frames.find(broken), Err(Over), "{broken:?}");
         }
         let before = bytes.len();
-        Datagram::write(&to, &vec![0; 0x10000], &mut bytes);
+        frames.write(&to, &vec![0; 0x10000], &mut bytes);
         assert_eq!(bytes.len(), before);
     }
 
@@ -293,18 +301,19 @@ mod tests {
         assert_eq!(connect.0, Request::Connect(destination()));
         assert_eq!(connect.1, b"hello");
         assert_eq!(associate.0, Request::Associate);
-        let datagram = Datagram::read(&associate.1).unwrap().unwrap();
-        let to = address::read(&associate.1[datagram.address]).unwrap();
+        let mut frames = Frames::default();
+        let found = frames.find(&associate.1).unwrap().unwrap();
+        let to = address::read(frames.address(&associate.1)).unwrap();
         assert_eq!(to.to_string(), "192.0.2.9:443");
-        assert_eq!(&associate.1[datagram.payload], b"question");
+        assert_eq!(&associate.1[found], b"question");
     }
 
     /// Whatever comes in, what is read is where it says, and never more than there is.
     #[test]
     fn puts_up_with_anything() {
         let to = address::write(&destination());
-        let mut datagrams = BytesMut::new();
-        Datagram::write(&to, b"payload", &mut datagrams);
+        let (mut frames, mut datagrams) = (Frames::default(), BytesMut::new());
+        frames.write(&to, b"payload", &mut datagrams);
         let messages = [
             Request::Connect(destination()).write(HASH),
             Request::Associate.write(HASH),
@@ -318,9 +327,9 @@ mod tests {
                 assert!(length <= rest.len());
                 read += 1;
             }
-            if let Ok(Some(datagram)) = Datagram::read(&bytes) {
-                assert!(datagram.address.end < datagram.payload.start);
-                assert!(datagram.payload.end <= bytes.len());
+            if let Ok(Some(found)) = frames.find(&bytes) {
+                assert!(frames.address(&bytes).len() < found.start);
+                assert!(found.end <= bytes.len());
                 read += 1;
             }
         }

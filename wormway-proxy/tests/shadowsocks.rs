@@ -579,9 +579,14 @@ async fn keeps_to_the_settings() {
 async fn keeps_sessions_while_listeners_change() {
     let dir = tempfile::tempdir().expect("directory");
     let mirror = mirror("127.0.0.1:0").await;
-    let port = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let at = port.local_addr().expect("address");
-    drop(port);
+    // One that is free over TCP as well.
+    let at = loop {
+        let port = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let at = port.local_addr().expect("address");
+        if std::net::TcpListener::bind(at).is_ok() {
+            break at;
+        }
+    };
     let with = |proxy: &str| config(METHOD, proxy, "").replace("127.0.0.1:0", &at.to_string());
     let server = start(&with(""), dir.path(), None).await;
     let mut alice = Sender::new(at, password(METHOD, "alice")).await;

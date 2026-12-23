@@ -512,12 +512,15 @@ export const en = {
         "A Shadowsocks server, over TCP and UDP at the same addresses. Clients name their destinations, and the proxy rules say how to get there.",
       trojan:
         "A Trojan server, over TLS. Clients show the password of their consumer; to everyone else it looks like the web server chosen below.",
+      vless:
+        "A VLESS server, over TLS. Clients show the UUID of their consumer; to everyone else it looks like the web server chosen below.",
     },
     mixed: "Proxy: SOCKS5 and HTTP",
     socks5: "Proxy: SOCKS5",
     httpProxy: "Proxy: HTTP",
     shadowsocks: "Proxy: Shadowsocks",
     trojan: "Proxy: Trojan",
+    vless: "Proxy: VLESS",
     fallback: "Web server for everyone else",
     fallbackHint:
       "The HTTP listener that answers whoever does not show a password, as if they had connected there: with its routes, access rules and limits.",
@@ -565,8 +568,8 @@ export const en = {
       "Serves HTTPS with the certificates chosen; HTTP/2 is agreed on in the handshake.",
     tlsProxyHint:
       "Clients speak TLS with the proxy itself, with the certificates chosen; HTTP clients may use HTTP/2 then.",
-    tlsTrojanHint:
-      "Trojan needs it: it goes inside of a TLS connection like that of any web server, with the certificates chosen.",
+    tlsDisguisedHint:
+      "The protocol needs it: it goes inside of a TLS connection like that of any web server, with the certificates chosen.",
     tlsEndHint:
       "Ends TLS here with the certificates chosen; the upstream gets what the connection carries.",
     alpn: "Application protocols",

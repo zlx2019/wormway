@@ -4,6 +4,7 @@
 //! answers of a real web server, the listener that is the `fallback`.
 
 mod framed;
+mod opening;
 mod rewound;
 mod users;
 
@@ -16,10 +17,12 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::server::TlsStream;
 use wormway_accounts::Account;
-use wormway_protocols::trojan::{self, Malformed, Request};
+use wormway_core::config::Protocol;
+use wormway_protocols::{Framing, vless};
 use wormway_runtime::{Decrypted, Stream, TlsFacts};
 
 use self::framed::Framed;
+use self::opening::{Asked, Opening};
 use self::rewound::Rewound;
 use crate::association::Association;
 use crate::datagrams::Datagrams;
@@ -30,8 +33,6 @@ use crate::tunnel::Tunnel;
 
 pub(crate) use self::users::{Registry, Users};
 
-/// What the logs call it.
-const PROTOCOL: &str = "Trojan";
 /// How long a client may take until it has said where it wants to go. Those that take longer are
 /// for the web server.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,26 +41,12 @@ const FAREWELL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Room for the first bytes of a client, which mostly have some for the destination behind them.
 const ROOM: usize = 4096;
 
-/// What a client starts with.
-enum Opening {
-    /// What the consumer with this account asks for.
-    Request(Arc<Account>, Request),
-    /// The consumer with this account asks for something that makes no sense.
-    Malformed(Arc<Account>),
-    /// It shows a password that nobody has.
-    WrongPassword,
-    /// Something else, or too little to tell.
-    Other,
-    /// It has left without a word.
-    Left,
-}
-
 /// What a client gets.
 enum Granted {
     /// The connection to its destination.
     Connection(Stream),
-    /// A way for its datagrams.
-    Datagrams(Box<Datagrams>),
+    /// A way for its datagrams, and how those lie on its connection.
+    Datagrams(Box<Datagrams>, Box<dyn Framing>),
 }
 
 /// Serves a client until it has what it asked for, which is returned with its own connection, or
@@ -69,22 +56,23 @@ pub(crate) async fn serve(
     mut stream: TlsStream<TcpStream>,
     client: Client,
 ) -> Option<Opened> {
+    let protocol = service.protocol;
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut read = BytesMut::with_capacity(ROOM);
     let users = service.shared.users.load_full();
-    let opening = timeout_at(deadline, open(&mut stream, &mut read, &users)).await;
-    let mut passage = Passage::new(service.clone(), client, PROTOCOL);
+    let opening = open(&mut stream, &mut read, protocol, &users);
+    let opening = timeout_at(deadline, opening).await;
+    let mut passage = Passage::new(service.clone(), client, name_of(protocol));
     let granted = match opening.unwrap_or(Opening::Other) {
-        Opening::Request(account, request) => {
+        Opening::Request(account, asked) => {
             passage.consumer = Some(account.name().clone());
-            grant(&service, &account, request, &mut passage).await
+            match asked {
+                Ok(asked) => grant(&service, &account, asked, &mut passage).await,
+                Err(refusal) => Err(refusal),
+            }
         }
-        Opening::Malformed(account) => {
-            passage.consumer = Some(account.name().clone());
-            Err(Refusal::unspoken(400, Malformed.to_string()))
-        }
-        Opening::WrongPassword => {
-            passage.refuse(Refusal::unspoken(407, "unknown password".to_owned()));
+        Opening::Unknown(what) => {
+            passage.refuse(Refusal::unspoken(407, format!("unknown {what}")));
             drop(passage);
             hand_over(&service, stream, read, client);
             return None;
@@ -100,58 +88,60 @@ pub(crate) async fn serve(
             return None;
         }
     };
-    match granted {
-        Ok(Granted::Connection(upstream)) => Some(Opened::Tunnel(Tunnel {
-            client: Stream::boxed(stream),
-            first: read.freeze(),
-            upstream,
-            passage,
-        })),
-        Ok(Granted::Datagrams(datagrams)) => {
-            // Each destination that the client sends to has a line of its own.
-            passage.withdraw();
-            Some(Opened::Association(Association {
-                caller: Box::new(Framed::new(stream, read)),
-                datagrams: *datagrams,
-                idle: service.idle_timeout,
-                shutdown: None,
-            }))
-        }
+    let granted = match granted {
+        Ok(granted) => granted,
         Err(refusal) => {
             passage.refuse(refusal);
             // The rest is not for the access log, which has its line now.
             drop(passage);
             let _ = timeout(FAREWELL_TIMEOUT, stream.shutdown()).await;
-            None
+            return None;
         }
+    };
+    let stream = match protocol {
+        Protocol::Vless => Stream::boxed(vless::answering(stream)),
+        _ => Stream::boxed(stream),
+    };
+    Some(match granted {
+        Granted::Connection(upstream) => Opened::Tunnel(Tunnel {
+            client: stream,
+            first: read.freeze(),
+            upstream,
+            passage,
+        }),
+        Granted::Datagrams(datagrams, framing) => {
+            // Each destination that the client sends to has a line of its own.
+            passage.withdraw();
+            Opened::Association(Association {
+                caller: Box::new(Framed::new(stream, read, framing)),
+                datagrams: *datagrams,
+                idle: service.idle_timeout,
+                shutdown: None,
+            })
+        }
+    })
+}
+
+/// Returns what the logs call `protocol`.
+fn name_of(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Vless => "VLESS",
+        _ => "Trojan",
     }
 }
 
-/// Reads what the client at the other end of `stream` starts with into `read`, until it is clear
-/// what that is. A request that makes sense is taken out of it.
+/// Reads what the client at the other end of `stream` starts with, which speaks `protocol`, into
+/// `read`, until it is clear what that is. A request that makes sense is taken out of it.
 async fn open(
     stream: &mut (impl AsyncRead + Unpin),
     read: &mut BytesMut,
+    protocol: Protocol,
     users: &Users,
 ) -> Opening {
     loop {
-        match trojan::Opening::read(read) {
-            trojan::Opening::Password(hash, rest) => {
-                let Some(account) = users.by_trojan(hash) else {
-                    return Opening::WrongPassword;
-                };
-                match Request::read(rest) {
-                    Ok(Some((request, length))) => {
-                        let taken = read.len() - rest.len() + length;
-                        read.advance(taken);
-                        return Opening::Request(account.clone(), request);
-                    }
-                    Ok(None) => {}
-                    Err(Malformed) => return Opening::Malformed(account.clone()),
-                }
-            }
-            trojan::Opening::Other => return Opening::Other,
-            trojan::Opening::More => {}
+        if let Some((opening, taken)) = opening::read(protocol, read, users) {
+            read.advance(taken);
+            return opening;
         }
         match stream.read_buf(read).await {
             Ok(1..) => {}
@@ -162,28 +152,29 @@ async fn open(
     }
 }
 
-/// Returns what the consumer with `account` gets that asks for `request`, and notes in `passage`
-/// how that went.
+/// Returns what the consumer with `account` gets of what it has `asked` for, and notes in
+/// `passage` how that went.
 async fn grant(
     service: &Arc<ProxyService>,
     account: &Arc<Account>,
-    request: Request,
+    asked: Asked,
     passage: &mut Passage,
 ) -> Result<Granted, Refusal> {
-    match request {
-        Request::Connect(destination) => {
+    match asked {
+        Asked::Connection(destination) => {
             let connecting = service.lead(Some(account), &destination, passage);
             connecting.await.map(Granted::Connection)
         }
-        Request::Associate => {
+        Asked::Datagrams(framing) => {
             passage.wish = Wish::Datagrams;
             service.admit(account)?;
             if !service.udp {
                 return Err(Refusal::command());
             }
             let tally = passage.count(Some(account))?;
-            let datagrams = Datagrams::new(service.clone(), passage.client, PROTOCOL, tally)?;
-            Ok(Granted::Datagrams(Box::new(datagrams)))
+            let protocol = name_of(service.protocol);
+            let datagrams = Datagrams::new(service.clone(), passage.client, protocol, tally)?;
+            Ok(Granted::Datagrams(Box::new(datagrams), framing))
         }
     }
 }

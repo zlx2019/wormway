@@ -1,8 +1,8 @@
-//! The proxies of Wormway: clients name where they want to go, with SOCKS5, HTTP, Shadowsocks or
-//! Trojan, and the rules of the configuration say how they get there.
+//! The proxies of Wormway: clients name where they want to go, with SOCKS5, HTTP, Shadowsocks,
+//! Trojan or VLESS, and the rules of the configuration say how they get there.
 //!
-//! [`Proxy`] serves the listeners with protocol `socks5`, `http_proxy`, `mixed`, `shadowsocks` and
-//! `trojan`. A client signs in as a consumer unless the listener has no `auth`, and asks for a
+//! [`Proxy`] serves the listeners with protocol `socks5`, `http_proxy`, `mixed`, `shadowsocks`,
+//! `trojan` and `vless`. A client signs in as a consumer unless the listener has no `auth`, and asks for a
 //! connection to a destination, sends datagrams, or a plain HTTP request for a server. The first of
 //! the rules that match decides which outbound that goes through: straight to the destination, to
 //! another proxy, or nowhere. What goes straight out does not get to destinations that are not on
@@ -110,6 +110,7 @@ impl Proxy {
             Protocol::Mixed,
             Protocol::Shadowsocks,
             Protocol::Trojan,
+            Protocol::Vless,
         ] {
             services.register(protocol, listeners.clone());
         }

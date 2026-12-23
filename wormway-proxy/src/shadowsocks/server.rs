@@ -38,11 +38,15 @@ impl Server {
                 users: Vec::new(),
             });
         }
-        let users = known.iter();
-        let keys = users.map(|known| Key::of_user(method, &known.password));
+        let known = known.iter();
+        let with_key = known.filter_map(|known| {
+            let password = known.password.as_ref()?;
+            Some((Key::of_user(method, password), known.account.clone()))
+        });
+        let (keys, users): (Vec<_>, _) = with_key.unzip();
         Ok(Self {
             keys: Keys::of_users(method, key, keys)?,
-            users: known.iter().map(|known| known.account.clone()).collect(),
+            users,
         })
     }
 

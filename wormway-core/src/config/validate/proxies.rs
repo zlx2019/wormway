@@ -42,19 +42,25 @@ pub(super) fn check_listener(
     if encrypts {
         check_shadowsocks(name, listener, issues);
     }
-    let trojan = listener.protocol == Protocol::Trojan;
-    if trojan && listener.tls.is_none() {
-        let problem = "missing: protocol \"trojan\" does not encrypt by itself";
+    let disguised = listener.protocol.is_disguised();
+    if disguised && listener.tls.is_none() {
+        let problem = format!(
+            "missing: protocol \"{}\" does not encrypt by itself",
+            listener.protocol
+        );
         issues.push(Issue::new(at("tls"), problem));
     }
     if proxy.auth() {
         for (i, consumer) in proxy.consumers.iter().enumerate() {
             let problem = match config.consumers.get(consumer) {
                 None => format!("unknown consumer \"{consumer}\""),
+                Some(known) if listener.protocol == Protocol::Vless && known.uuid.is_some() => {
+                    continue;
+                }
                 Some(known) if !known.has_password() => {
                     format!("consumer \"{consumer}\" has no password, which the proxy asks for")
                 }
-                Some(known) if (encrypts || trojan) && known.password.is_none() => {
+                Some(known) if (encrypts || disguised) && known.password.is_none() => {
                     format!(
                         "consumer \"{consumer}\" has only the hash of its password, and protocol \"{}\" needs the password itself",
                         listener.protocol
@@ -70,8 +76,11 @@ pub(super) fn check_listener(
         let problem = "needs auth: without it, clients do not say who they are";
         issues.push(Issue::new(at("proxy.consumers"), problem));
     }
-    if trojan {
-        let problem = "not false with protocol \"trojan\", where the password is all that tells clients from others";
+    if disguised {
+        let problem = format!(
+            "not false with protocol \"{}\", where what they show is all that tells clients from others",
+            listener.protocol
+        );
         issues.push(Issue::new(at("proxy.auth"), problem));
         return;
     }
@@ -88,7 +97,9 @@ fn check_fallback(config: &Config, name: &Name, listener: &Listener, issues: &mu
         return;
     };
     let problem = match config.listeners.get(fallback) {
-        _ if listener.protocol != Protocol::Trojan => "only for protocol \"trojan\"".to_owned(),
+        _ if !listener.protocol.is_disguised() => {
+            "only for protocols \"trojan\" and \"vless\"".to_owned()
+        }
         None => format!("unknown listener \"{fallback}\""),
         Some(known) if known.protocol != Protocol::Http => {
             format!(
@@ -112,7 +123,7 @@ fn check_datagrams(name: &Name, listener: &Listener, issues: &mut Vec<Issue>) {
         let problem = match listener.protocol {
             Protocol::HttpProxy => "not with protocol \"http_proxy\": HTTP has no datagrams",
             _ if field == "udp" => continue,
-            Protocol::Shadowsocks | Protocol::Trojan => {
+            Protocol::Shadowsocks | Protocol::Trojan | Protocol::Vless => {
                 "only for SOCKS5: with this protocol, datagrams come in at the addresses of the listener"
             }
             _ if !listener.proxies_datagrams() => "needs udp, which is off",
@@ -191,13 +202,16 @@ mod tests {
         issues.into_iter().map(|issue| issue.path).collect()
     }
 
-    /// A consumer with the hash of a password, one without any, and one with the password itself.
+    /// A consumer with the hash of a password, one without any, one with the password itself, and one
+    /// with a UUID only.
     const CONSUMERS: &str = r#"
         [consumers.alice]
         password_hash = "$2y$05$atrG/e30xORMbAv1bZIkc.h3rExQKJ.8OeGA.FH5MZmlRoe1gClGC"
         [consumers.keys-only]
         [consumers.carol]
         password = "correct horse"
+        [consumers.dave]
+        uuid = "0b31381d-6324-4d53-ad4f-8cda48b30811"
     "#;
 
     /// Proxies let consumers with a password in, may use TLS, and stand open only where few can
@@ -255,6 +269,12 @@ mod tests {
             tls = {{ certificates = ["site"] }}
             fallback = "web"
             proxy = {{ consumers = ["carol"], udp = false }}
+            [listeners.vless]
+            listen = ["0.0.0.0:444"]
+            protocol = "vless"
+            tls = {{ certificates = ["site"] }}
+            fallback = "web"
+            proxy = {{ consumers = ["carol", "dave"] }}
             [listeners.web]
             listen = ["127.0.0.1:80"]
             protocol = "http"
@@ -328,6 +348,10 @@ mod tests {
             tls = {{ certificates = ["site"] }}
             fallback = "none"
             proxy = {{ consumers = ["alice"] }}
+            [listeners.l-vless]
+            listen = ["127.0.0.1:1094"]
+            protocol = "vless"
+            proxy = {{ consumers = ["alice", "dave", "keys-only"], udp_address = "::1" }}
             [listeners.m-mixed]
             listen = ["127.0.0.1:1093"]
             protocol = "mixed"
@@ -368,6 +392,10 @@ mod tests {
             "listeners.l-more.fallback",
             "listeners.l-more.proxy.consumers[0]",
             "listeners.l-more.tls.certificates[0]",
+            "listeners.l-vless.proxy.udp_address",
+            "listeners.l-vless.tls",
+            "listeners.l-vless.proxy.consumers[0]",
+            "listeners.l-vless.proxy.consumers[2]",
             "listeners.m-mixed.fallback",
             "routes.r.listeners[0]",
             "rules.r.outbound",
