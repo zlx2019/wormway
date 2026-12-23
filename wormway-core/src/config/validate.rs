@@ -8,7 +8,8 @@ use super::upstream::is_host_name;
 use super::{
     AcmeChallenge, ApiKeyHash, Balance, Config, ConfigSource, Duration, Files, HashKey, HeaderName,
     HeaderRules, HealthCheckKind, Issue, Name, PathPattern, Placeholder, RateLimitKey, Redirect,
-    Rewrite, Route, Target, Template, TextRegex, Upstream, UpstreamProtocol, ValueCondition,
+    Rewrite, Route, Target, TargetAddress, Template, TextRegex, Upstream, UpstreamProtocol,
+    ValueCondition,
 };
 use crate::routing::{is_hidden, normalize_path};
 
@@ -352,7 +353,7 @@ fn check_limits(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
     }
     if let Some(size) = route.max_body_size {
         let at = format!("routes.{name}.max_body_size");
-        if route.upstream.is_none() {
+        if !route.forwards() {
             issues.push(Issue::new(&at, "only for routes with an upstream"));
         }
         if size.bytes() == 0 {
@@ -365,6 +366,7 @@ fn check_limits(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
 fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Issue>) {
     let actions = [
         route.upstream.is_some(),
+        !route.split.is_empty(),
         route.redirect.is_some(),
         route.respond.is_some(),
         route.files.is_some(),
@@ -372,12 +374,12 @@ fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Is
     match actions.into_iter().filter(|set| *set).count() {
         0 => issues.push(Issue::new(
             format!("routes.{name}"),
-            "set one of upstream, redirect, respond and files",
+            "set one of upstream, split, redirect, respond and files",
         )),
         1 => {}
         _ => issues.push(Issue::new(
             format!("routes.{name}"),
-            "set only one of upstream, redirect, respond and files",
+            "set only one of upstream, split, redirect, respond and files",
         )),
     }
     if let Some(upstream) = &route.upstream
@@ -387,6 +389,27 @@ fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Is
             format!("routes.{name}.upstream"),
             format!("unknown upstream \"{upstream}\""),
         ));
+    }
+    for (i, part) in route.split.iter().enumerate() {
+        if !config.upstreams.contains_key(&part.upstream) {
+            issues.push(Issue::new(
+                format!("routes.{name}.split[{i}].upstream"),
+                format!("unknown upstream \"{}\"", part.upstream),
+            ));
+        }
+    }
+    if !route.split.is_empty() && route.split.iter().all(|part| part.weight == 0) {
+        issues.push(Issue::new(
+            format!("routes.{name}.split"),
+            "must have an upstream with a weight above 0",
+        ));
+    }
+    if let Some(key) = &route.split_key {
+        let at = format!("routes.{name}.split_key");
+        if route.split.is_empty() {
+            issues.push(Issue::new(&at, "only for routes with split"));
+        }
+        check_hash_key(&at, key, issues);
     }
     if let Some(redirect) = &route.redirect {
         let at = format!("routes.{name}.redirect.to");
@@ -508,7 +531,7 @@ fn check_modifiers(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
     let only_upstream = "only for routes with an upstream";
     if let Some(rewrite) = &route.rewrite {
         let at = format!("routes.{name}.rewrite");
-        if route.upstream.is_none() && route.files.is_none() {
+        if !route.forwards() && route.files.is_none() {
             issues.push(Issue::new(&at, "only for routes with an upstream or files"));
         }
         check_new_path(&at, rewrite, route, issues);
@@ -528,7 +551,7 @@ fn check_modifiers(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
         }
     }
     let request_headers = format!("routes.{name}.request_headers");
-    if route.upstream.is_none() && !route.request_headers.is_empty() {
+    if !route.forwards() && !route.request_headers.is_empty() {
         issues.push(Issue::new(&request_headers, only_upstream));
     }
     check_header_rules(&request_headers, &route.request_headers, route, issues);
@@ -538,12 +561,12 @@ fn check_modifiers(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
         route,
         issues,
     );
-    if route.upstream.is_none() && route.intercept_errors.is_some() {
+    if !route.forwards() && route.intercept_errors.is_some() {
         let at = format!("routes.{name}.intercept_errors");
         issues.push(Issue::new(at, only_upstream));
     }
     let timeouts = format!("routes.{name}.timeouts");
-    if route.upstream.is_none() && !route.timeouts.is_default() {
+    if !route.forwards() && !route.timeouts.is_default() {
         issues.push(Issue::new(&timeouts, only_upstream));
     }
     check_timeouts(
@@ -682,6 +705,34 @@ fn check_upstreams(config: &Config, issues: &mut Vec<Issue>) {
                 issues.push(Issue::new(
                     format!("upstreams.{name}.targets[{i}].weight"),
                     format!("must be between 1 and {}", Target::MAX_WEIGHT),
+                ));
+            }
+            if target.concurrency_limit == Some(0) {
+                issues.push(Issue::new(
+                    format!("upstreams.{name}.targets[{i}].concurrency_limit"),
+                    "must be at least 1",
+                ));
+            }
+        }
+        if !upstream.targets.is_empty() && upstream.targets.iter().all(|target| target.backup) {
+            issues.push(Issue::new(
+                format!("upstreams.{name}.targets"),
+                "must have a target that is not a backup",
+            ));
+        }
+        for (i, status) in upstream.retry_on_status.iter().enumerate() {
+            if !(400..=599).contains(status) {
+                issues.push(Issue::new(
+                    format!("upstreams.{name}.retry_on_status[{i}]"),
+                    "must be between 400 and 599",
+                ));
+            }
+        }
+        for (i, address) in upstream.bind.iter().enumerate() {
+            if address.is_unspecified() || address.is_multicast() {
+                issues.push(Issue::new(
+                    format!("upstreams.{name}.bind[{i}]"),
+                    "must be an address of this machine",
                 ));
             }
         }
@@ -825,6 +876,13 @@ fn check_upstream_tls(name: &Name, upstream: &Upstream, issues: &mut Vec<Issue>)
             "must be a host name or an IP address",
         ));
     }
+    let unnamed = |target: &Target| matches!(target.address, TargetAddress::Unix(_));
+    if tls.sni.is_none() && upstream.targets.iter().any(unnamed) {
+        issues.push(Issue::new(
+            format!("{at}.sni"),
+            "needed by targets on Unix sockets, which have no name to check",
+        ));
+    }
     if tls.ca.is_some() && !tls.verify() {
         issues.push(Issue::new(
             format!("{at}.ca"),
@@ -845,6 +903,11 @@ fn check_balancing(name: &Name, upstream: &Upstream, issues: &mut Vec<Issue>) {
     if upstream.balance() != Balance::ConsistentHash {
         issues.push(Issue::new(&at, "only for balance = \"consistent_hash\""));
     }
+    check_hash_key(&at, key, issues);
+}
+
+/// A cookie key, the setting at `at`, names a cookie.
+fn check_hash_key(at: &str, key: &HashKey, issues: &mut Vec<Issue>) {
     if let HashKey::Cookie(cookie) = key
         && !is_token(cookie)
     {
@@ -1013,6 +1076,42 @@ mod tests {
         assert_eq!(issues[4].message, "must be between 1 and 256");
     }
 
+    /// Backups stand in for other targets, limits let some requests through, retried statuses
+    /// are errors, source addresses belong to a machine, and Unix sockets need a name for TLS.
+    #[test]
+    fn checks_target_settings() {
+        let config = parse(
+            r#"
+            version = 1
+            [upstreams.fine]
+            targets = ["unix:/run/a.sock", { address = "10.0.0.1:80", backup = true, concurrency_limit = 1 }]
+            retry_on_status = [404, 502]
+            bind = ["10.0.0.9"]
+            [upstreams.odd]
+            targets = [{ address = "10.0.0.1:80", concurrency_limit = 0 }]
+            retry_on_status = [200, 600]
+            bind = ["0.0.0.0", "224.0.0.1"]
+            [upstreams.reserve]
+            targets = [{ address = "10.0.0.1:80", backup = true }]
+            [upstreams.tls]
+            targets = ["unix:/run/a.sock"]
+            tls = {}
+            "#,
+        );
+        assert_eq!(
+            paths(&errors(&config)),
+            [
+                "upstreams.odd.targets[0].concurrency_limit",
+                "upstreams.odd.retry_on_status[0]",
+                "upstreams.odd.retry_on_status[1]",
+                "upstreams.odd.bind[0]",
+                "upstreams.odd.bind[1]",
+                "upstreams.reserve.targets",
+                "upstreams.tls.tls.sni",
+            ]
+        );
+    }
+
     /// Prefixes and exact paths must be in the form that request paths take after
     /// normalization; regular expressions are not checked.
     #[test]
@@ -1070,12 +1169,18 @@ mod tests {
             [routes.both]
             upstream = "app"
             respond = { status = 200 }
+            [routes.canary]
+            split = [{ upstream = "app", weight = 0 }, { upstream = "next", weight = 0 }]
+            split_key = { cookie = "a b" }
             [routes.early]
             respond = { status = 101 }
             [routes.empty]
             respond = { status = 204, body = "x" }
             [routes.fine]
             redirect = { to = "https://{host}:8443{uri}", status = 308 }
+            [routes.keyed]
+            upstream = "app"
+            split_key = "uri"
             [routes.lost]
             upstream = "missing"
             [routes.moved]
@@ -1092,8 +1197,12 @@ mod tests {
             paths(&issues),
             [
                 "routes.both",
+                "routes.canary.split[1].upstream",
+                "routes.canary.split",
+                "routes.canary.split_key.cookie",
                 "routes.early.respond.status",
                 "routes.empty.respond.body",
+                "routes.keyed.split_key",
                 "routes.lost.upstream",
                 "routes.moved.redirect.to",
                 "routes.moved.redirect.status",
@@ -1103,18 +1212,18 @@ mod tests {
         );
         assert_eq!(
             issues[0].message,
-            "set only one of upstream, redirect, respond and files"
+            "set only one of upstream, split, redirect, respond and files"
         );
         assert!(
-            issues[4]
+            issues[8]
                 .message
                 .starts_with("has an unknown placeholder {hots}, expected "),
             "{}",
-            issues[4]
+            issues[8]
         );
         assert_eq!(
-            issues[6].message,
-            "set one of upstream, redirect, respond and files"
+            issues[10].message,
+            "set one of upstream, split, redirect, respond and files"
         );
     }
 

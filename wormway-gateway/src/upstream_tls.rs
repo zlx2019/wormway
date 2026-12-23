@@ -96,6 +96,7 @@ impl PeerTls {
         if let Some(TargetHost(host)) = target.ext.get::<TargetHost>() {
             return host.to_string();
         }
+        // Validation asks for `sni` when a target is a Unix socket, which has no name.
         target
             .addr
             .as_inet()
@@ -109,7 +110,11 @@ impl PeerTls {
         peer.options.verify_hostname = self.verify;
         peer.options.ca = self.ca.clone();
         peer.client_cert_key = self.client.clone();
-        peer.group_key = self.group_key;
+    }
+
+    /// Returns the key that keeps connections made with this trust apart from others.
+    pub(crate) fn group_key(&self) -> u64 {
+        self.group_key
     }
 }
 

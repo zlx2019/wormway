@@ -80,12 +80,14 @@ struct UpstreamStatus {
 /// One target in the report.
 #[derive(Serialize)]
 struct TargetStatus {
-    /// Address of the target.
-    address: SocketAddr,
+    /// Address of the target: an IP address with a port, or `unix:` and a path.
+    address: String,
     /// Host name the address was resolved from; `null` for IP addresses.
     host: Option<String>,
     /// Share of the requests relative to the other targets.
     weight: u32,
+    /// Whether the target only gets requests that no other target can take.
+    backup: bool,
     /// `healthy`, `unhealthy` or `ejected`.
     state: &'static str,
     /// When the state began, as an RFC 3339 timestamp in UTC; `null` when no check has looked
@@ -121,6 +123,7 @@ impl From<TargetReport> for TargetStatus {
             address: report.address,
             host: report.host,
             weight: report.weight,
+            backup: report.backup,
             state,
             since: report.since.map(rfc3339),
             until,

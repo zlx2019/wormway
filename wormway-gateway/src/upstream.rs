@@ -3,16 +3,19 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::net::SocketAddr as UnixAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use pingora::ErrorType;
+use pingora::connectors::l4::BindTo;
 use pingora::lb::discovery::ServiceDiscovery;
 use pingora::lb::selection::{BackendIter, BackendSelection, Consistent, Random, RoundRobin};
-use pingora::lb::{Backend, Backends, LoadBalancer};
+use pingora::lb::{Backend, Backends, Extensions, LoadBalancer};
 use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
 use pingora::protocols::tls::ALPN;
 use pingora::upstreams::peer::HttpPeer;
@@ -29,6 +32,9 @@ use crate::upstream_tls::PeerTls;
 
 /// How many targets a selection may look at before it gives up.
 const SELECT_ATTEMPTS: usize = 16;
+/// How many times a request may lose the last place at a target to another one before it is
+/// told that there is none.
+const PLACE_ATTEMPTS: usize = 8;
 /// Longest wait for the addresses of a host name.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the host names of an upstream are resolved again.
@@ -51,6 +57,8 @@ pub(crate) struct CompiledUpstream {
     /// Whether idempotent requests whose new connection was closed or reset before the response
     /// header try another target too.
     retry_on_reset: bool,
+    /// The statuses with which idempotent requests try another target too.
+    retry_on_status: Box<[u16]>,
     /// How requests reach the targets.
     connect: Arc<Connect>,
     /// The traffic of the routes to the upstream, kept while the upstream keeps its name.
@@ -75,6 +83,7 @@ impl CompiledUpstream {
             timeouts: upstream.timeouts,
             retries: upstream.retries(),
             retry_on_reset: upstream.retry_on_reset(),
+            retry_on_status: upstream.retry_on_status.as_slice().into(),
             connect,
             stats,
         }
@@ -109,6 +118,11 @@ impl CompiledUpstream {
         self.retry_on_reset
     }
 
+    /// Returns whether idempotent requests that a target answers with `status` try another one.
+    pub(crate) fn retries_status(&self, status: u16) -> bool {
+        self.retry_on_status.contains(&status)
+    }
+
     /// Returns the peer that sends a request of a route with time limits `route` to `target`.
     pub(crate) fn peer(
         &self,
@@ -125,18 +139,40 @@ impl CompiledUpstream {
     }
 }
 
-/// How requests and health checks reach the targets of an upstream: the protocol and TLS.
+/// How requests and health checks reach the targets of an upstream: the protocol, TLS and the
+/// addresses to connect from.
 pub(crate) struct Connect {
     /// The protocol spoken with the targets.
     protocol: UpstreamProtocol,
     /// TLS to the targets, if any.
     tls: Option<PeerTls>,
+    /// The addresses to connect from; empty to leave it to the system.
+    bind: Box<[IpAddr]>,
+    /// Whose turn it is among `bind`.
+    turn: AtomicUsize,
+    /// Keeps connections that differ in trust or in where they come from apart in the pool of
+    /// Pingora, which does not tell them apart itself.
+    group_key: u64,
 }
 
 impl Connect {
-    /// Reaches the targets with `protocol`, over `tls` if set.
-    pub(crate) fn new(protocol: UpstreamProtocol, tls: Option<PeerTls>) -> Self {
-        Self { protocol, tls }
+    /// Reaches the targets with `protocol`, over `tls` if set, from the addresses `bind`, if any.
+    pub(crate) fn new(protocol: UpstreamProtocol, tls: Option<PeerTls>, bind: &[IpAddr]) -> Self {
+        let group_key = if tls.is_none() && bind.is_empty() {
+            0
+        } else {
+            let mut hasher = DefaultHasher::new();
+            tls.as_ref().map(PeerTls::group_key).hash(&mut hasher);
+            bind.hash(&mut hasher);
+            hasher.finish()
+        };
+        Self {
+            protocol,
+            tls,
+            bind: bind.into(),
+            turn: AtomicUsize::new(0),
+            group_key,
+        }
     }
 
     /// Returns a peer that reaches `target`, without time limits. Fails only for a target
@@ -147,9 +183,26 @@ impl Connect {
             .as_ref()
             .map(|tls| tls.sni(target))
             .unwrap_or_default();
-        let mut peer = HttpPeer::new(target.clone(), false, sni)?;
+        let mut peer = match &target.addr {
+            PeerAddr::Inet(address) => HttpPeer::new(*address, false, sni)?,
+            PeerAddr::Unix(address) => {
+                let path = address.as_pathname().and_then(|path| path.to_str());
+                let path = path.ok_or_else(|| {
+                    pingora::Error::explain(ErrorType::SocketError, "a Unix socket without a path")
+                })?;
+                HttpPeer::new_uds(path, false, sni)?
+            }
+        };
         if let Some(tls) = &self.tls {
             tls.configure(&mut peer);
+        }
+        peer.group_key = self.group_key;
+        if let PeerAddr::Inet(address) = &target.addr {
+            peer.options.bind_to = self.source(address).map(|source| {
+                let mut bind = BindTo::default();
+                bind.addr = Some(SocketAddr::new(source, 0));
+                bind
+            });
         }
         // HTTP/2 only: over TLS through ALPN, without TLS from the first byte.
         if matches!(self.protocol, UpstreamProtocol::H2 | UpstreamProtocol::H2c) {
@@ -157,6 +210,20 @@ impl Connect {
             peer.options.max_h2_streams = H2_STREAMS;
         }
         Ok(peer)
+    }
+
+    /// Returns the next address to connect to `target` from, among those of its family.
+    fn source(&self, target: &SocketAddr) -> Option<IpAddr> {
+        if self.bind.is_empty() {
+            return None;
+        }
+        let fits = |address: &&IpAddr| address.is_ipv4() == target.is_ipv4();
+        let count = self.bind.iter().filter(fits).count();
+        let turn = self
+            .turn
+            .fetch_add(1, Ordering::Relaxed)
+            .checked_rem(count)?;
+        self.bind.iter().filter(fits).nth(turn).copied()
     }
 
     /// Whether the targets are reached over TLS.
@@ -183,15 +250,36 @@ pub(crate) struct UpstreamRuntime {
     targets: Vec<Target>,
     /// Balancing the runtime was built from.
     balance: Balance,
+    /// The targets that get requests as long as one of them can.
+    primary: Tier,
+    /// The targets that step in when none of the others can, if there are any.
+    backup: Option<Tier>,
+    /// The requests in progress at each target.
+    loads: Arc<Loads>,
+    /// Whether the requests in progress are counted: some targets have a limit, or the
+    /// upstream balances by them.
+    counted: bool,
+    /// The targets as registered with the health of the upstream; `None` without health
+    /// checks.
+    watch: Option<Watch>,
+}
+
+/// Targets that share requests.
+struct Tier {
     /// The targets with host names resolved, which the load balancer reads on every update.
     resolved: Arc<ArcSwap<BTreeSet<Backend>>>,
     /// Picks the target of each request.
     balancer: Balancer,
-    /// The targets as registered with the health of the upstream; `None` without health
-    /// checks.
-    watch: Option<Watch>,
     /// Where the next search through every target starts, for requests without a key.
     turn: AtomicUsize,
+}
+
+/// A target picked for a request.
+pub(crate) struct Picked {
+    /// The target.
+    pub(crate) target: Backend,
+    /// The request counted at the target, for upstreams that count.
+    pub(crate) inflight: Option<Inflight>,
 }
 
 impl UpstreamRuntime {
@@ -205,26 +293,32 @@ impl UpstreamRuntime {
         health: Option<Arc<UpstreamHealth>>,
         connect: &Arc<Connect>,
     ) -> Result<Arc<Self>, Vec<(usize, String)>> {
-        let targets = resolve(&settings.targets).await?;
+        let resolved = resolve(&settings.targets).await?;
         let watch = health.map(|health| health.watch());
         if let Some(watch) = &watch {
-            let unprobed = watch.update(&targets);
+            let unprobed = watch.update(&resolved.all());
             watch.health().probe(unprobed, connect.clone()).await;
         }
-        let resolved = Arc::new(ArcSwap::from_pointee(targets));
-        let backends = Backends::new(Box::new(Resolved(resolved.clone())));
+        let loads = Arc::new(Loads::default());
+        loads.assign(&resolved);
+        let balance = settings.balance();
+        let limited = |target: &Target| target.concurrency_limit.is_some();
+        let has_backup = settings.targets.iter().any(|target| target.backup);
         let runtime = Arc::new(Self {
             name: name.clone(),
             targets: settings.targets.clone(),
-            balance: settings.balance(),
-            resolved,
-            balancer: Balancer::new(settings.balance(), backends),
+            balance,
+            primary: Tier::new(balance, resolved.primary, &loads),
+            backup: has_backup.then(|| Tier::new(balance, resolved.backup, &loads)),
+            counted: balance == Balance::LeastConn || settings.targets.iter().any(limited),
+            loads,
             watch,
-            turn: AtomicUsize::new(0),
         });
-        // Reads the resolved targets; it does not wait for anything.
-        if let Err(error) = runtime.balancer.update().await {
-            return Err(vec![(0, error.to_string())]);
+        for tier in runtime.tiers() {
+            // Reads the resolved targets; it does not wait for anything.
+            if let Err(error) = tier.balancer.update().await {
+                return Err(vec![(0, error.to_string())]);
+            }
         }
         let names = settings
             .targets
@@ -234,6 +328,11 @@ impl UpstreamRuntime {
             tokio::spawn(keep_resolving(Arc::downgrade(&runtime)));
         }
         Ok(runtime)
+    }
+
+    /// Returns the tiers, the one in reserve last.
+    fn tiers(&self) -> impl Iterator<Item = &Tier> {
+        std::iter::once(&self.primary).chain(&self.backup)
     }
 
     /// Whether the runtime balances over the targets of `settings` in its way, and checks their
@@ -251,10 +350,11 @@ impl UpstreamRuntime {
         self.watch.as_ref().map(Watch::health)
     }
 
-    /// Picks a healthy target that `accept` takes, for a request with consistent-hashing key
-    /// `key`. When only targets that the passive checks took out are left, they are picked
+    /// Picks a healthy target below its limit that `accept` takes, for a request with
+    /// consistent-hashing key `key`, and counts the request at it. Backups come after all other
+    /// targets. When only targets that the passive checks took out are left, they are picked
     /// anyway, as in Nginx: an upstream with one target keeps it.
-    pub(crate) fn select(&self, key: &[u8], accept: impl Fn(&Backend) -> bool) -> Option<Backend> {
+    pub(crate) fn select(&self, key: &[u8], accept: impl Fn(&Backend) -> bool) -> Option<Picked> {
         let Some(health) = self.health() else {
             return self.pick(key, &accept);
         };
@@ -266,33 +366,72 @@ impl UpstreamRuntime {
         })
     }
 
+    /// Picks a target below its limit that `accept` takes, a backup only if no other target
+    /// fits, and counts the request at it.
+    fn pick(&self, key: &[u8], accept: &dyn Fn(&Backend) -> bool) -> Option<Picked> {
+        self.tiers().find_map(|tier| {
+            if !self.counted {
+                let target = tier.pick(key, accept)?;
+                return Some(Picked {
+                    target,
+                    inflight: None,
+                });
+            }
+            let loads = self.loads.0.load();
+            let free = |target: &Backend| {
+                loads.get(&target.addr).is_none_or(Load::has_room) && accept(target)
+            };
+            for _ in 0..PLACE_ATTEMPTS {
+                let target = tier.pick(key, &free)?;
+                let Some(load) = loads.get(&target.addr) else {
+                    // Not expected: the loads follow the targets.
+                    return Some(Picked {
+                        target,
+                        inflight: None,
+                    });
+                };
+                // Another request may have taken the last place in the meantime.
+                if let Some(inflight) = Inflight::within(&load.inflight, load.limit) {
+                    return Some(Picked {
+                        target,
+                        inflight: Some(inflight),
+                    });
+                }
+            }
+            None
+        })
+    }
+
     /// Returns the upstream with the health of each of its targets.
     pub(crate) fn report(&self) -> UpstreamReport {
         let health = self.health();
         let now = Instant::now();
-        let targets = self.resolved.load();
-        let targets = targets.iter().filter_map(|target| {
-            let (state, since, reason) = match health {
-                Some(health) => health.report(&target.addr, now),
-                None => (TargetState::Healthy, None, None),
-            };
-            Some(TargetReport {
-                address: *target.addr.as_inet()?,
-                host: target
-                    .ext
-                    .get::<TargetHost>()
-                    .map(|TargetHost(host)| host.to_string()),
-                weight: u32::try_from(target.weight).unwrap_or(u32::MAX),
-                state,
-                since,
-                reason,
-            })
-        });
+        let mut targets = Vec::new();
+        for (tier, backup) in self.tiers().zip([false, true]) {
+            targets.extend(tier.resolved.load().iter().map(|target| {
+                let (state, since, reason) = match health {
+                    Some(health) => health.report(&target.addr, now),
+                    None => (TargetState::Healthy, None, None),
+                };
+                TargetReport {
+                    address: display(&target.addr),
+                    host: target
+                        .ext
+                        .get::<TargetHost>()
+                        .map(|TargetHost(host)| host.to_string()),
+                    weight: u32::try_from(target.weight).unwrap_or(u32::MAX),
+                    backup,
+                    state,
+                    since,
+                    reason,
+                }
+            }));
+        }
         UpstreamReport {
             name: self.name.clone(),
             health_check: health.and_then(|health| health.kind()),
             passive: health.is_some_and(|health| health.passive()),
-            targets: targets.collect(),
+            targets,
         }
     }
 
@@ -308,6 +447,55 @@ impl UpstreamRuntime {
     pub(crate) fn passed(&self, target: &Backend, sent: Instant) {
         if let Some(health) = self.health() {
             health.passed(target, sent, Instant::now());
+        }
+    }
+
+    /// Resolves the host names again and updates the targets; on failure the targets stay.
+    /// New addresses are probed before they get requests.
+    async fn refresh(&self) {
+        let resolved = match resolve(&self.targets).await {
+            Ok(resolved) => resolved,
+            Err(problems) => {
+                for (index, problem) in problems {
+                    tracing::warn!(
+                        upstream = %self.name,
+                        target = %self.targets[index].address,
+                        "{problem}; the last addresses stay in use"
+                    );
+                }
+                return;
+            }
+        };
+        if let Some(watch) = &self.watch {
+            let unprobed = watch.update(&resolved.all());
+            let health = watch.health();
+            health.probe(unprobed, health.reaching()).await;
+        }
+        self.loads.assign(&resolved);
+        self.primary.replace(resolved.primary, &self.name).await;
+        if let Some(backup) = &self.backup {
+            backup.replace(resolved.backup, &self.name).await;
+        }
+    }
+}
+
+impl Tier {
+    /// Balances over `targets` by `balance`, once the load balancer is updated.
+    fn new(balance: Balance, targets: BTreeSet<Backend>, loads: &Arc<Loads>) -> Self {
+        let resolved = Arc::new(ArcSwap::from_pointee(targets));
+        let backends = Backends::new(Box::new(Resolved(resolved.clone())));
+        Self {
+            resolved,
+            balancer: Balancer::new(balance, backends, loads.clone()),
+            turn: AtomicUsize::new(0),
+        }
+    }
+
+    /// Balances over `targets` from now on, for upstream `name`.
+    async fn replace(&self, targets: BTreeSet<Backend>, name: &Name) {
+        self.resolved.store(Arc::new(targets));
+        if let Err(error) = self.balancer.update().await {
+            tracing::warn!(upstream = %name, "cannot update the targets: {error}");
         }
     }
 
@@ -339,41 +527,16 @@ impl UpstreamRuntime {
             .find(|target| accept(target))
             .cloned()
     }
+}
 
-    /// Counts a request in progress at `target` until the guard is dropped, for upstreams that
-    /// balance by requests in progress.
-    pub(crate) fn track(&self, target: &Backend) -> Option<Inflight> {
-        match &self.balancer {
-            Balancer::LeastConn(_, counters) => counters.get(&target.addr).map(Inflight::new),
-            _ => None,
-        }
-    }
-
-    /// Resolves the host names again and updates the targets; on failure the targets stay.
-    /// New addresses are probed before they get requests.
-    async fn refresh(&self) {
-        let backends = match resolve(&self.targets).await {
-            Ok(backends) => backends,
-            Err(problems) => {
-                for (index, problem) in problems {
-                    tracing::warn!(
-                        upstream = %self.name,
-                        target = %self.targets[index].address,
-                        "{problem}; the last addresses stay in use"
-                    );
-                }
-                return;
-            }
-        };
-        if let Some(watch) = &self.watch {
-            let unprobed = watch.update(&backends);
-            let health = watch.health();
-            health.probe(unprobed, health.reaching()).await;
-        }
-        self.resolved.store(Arc::new(backends));
-        if let Err(error) = self.balancer.update().await {
-            tracing::warn!(upstream = %self.name, "cannot update the targets: {error}");
-        }
+/// Writes the address of a target the way the configuration does.
+pub(crate) fn display(address: &PeerAddr) -> String {
+    match address {
+        PeerAddr::Inet(address) => address.to_string(),
+        PeerAddr::Unix(address) => match address.as_pathname() {
+            Some(path) => format!("unix:{}", path.display()),
+            None => "unix:".to_owned(),
+        },
     }
 }
 
@@ -395,36 +558,71 @@ async fn keep_resolving(runtime: Weak<UpstreamRuntime>) {
     }
 }
 
-/// Returns the backends of `targets`: each IP address, and each address of each host name with
-/// the weight of the name. The problems come with the index of their target.
-pub(crate) async fn resolve(targets: &[Target]) -> Result<BTreeSet<Backend>, Vec<(usize, String)>> {
-    let mut backends = BTreeSet::new();
+/// The targets of an upstream with their host names resolved.
+#[derive(Default)]
+pub(crate) struct ResolvedTargets {
+    /// Those that get requests as long as one of them can.
+    primary: BTreeSet<Backend>,
+    /// Those in reserve.
+    backup: BTreeSet<Backend>,
+    /// The most requests in progress at the targets that have such a limit.
+    limits: HashMap<PeerAddr, usize>,
+}
+
+impl ResolvedTargets {
+    /// Returns every target.
+    fn all(&self) -> BTreeSet<Backend> {
+        self.primary.union(&self.backup).cloned().collect()
+    }
+}
+
+/// Returns the backends of `targets`: each IP address and Unix socket, and each address of each
+/// host name with the settings of the name. The problems come with the index of their target.
+pub(crate) async fn resolve(targets: &[Target]) -> Result<ResolvedTargets, Vec<(usize, String)>> {
+    let mut resolved = ResolvedTargets::default();
     let mut problems = Vec::new();
     for (index, target) in targets.iter().enumerate() {
         let (addresses, host) = match &target.address {
-            TargetAddress::Ip(address) => (vec![*address], None),
+            TargetAddress::Ip(address) => (vec![PeerAddr::Inet(*address)], None),
             TargetAddress::Name { host, port } => match lookup(host, *port).await {
-                Ok(addresses) => (addresses, Some(TargetHost(host.as_str().into()))),
+                Ok(addresses) => (
+                    addresses.into_iter().map(PeerAddr::Inet).collect(),
+                    Some(TargetHost(host.as_str().into())),
+                ),
                 Err(problem) => {
                     problems.push((index, problem));
                     continue;
                 }
             },
+            TargetAddress::Unix(path) => match UnixAddr::from_pathname(path) {
+                Ok(address) => (vec![PeerAddr::Unix(address)], None),
+                Err(error) => {
+                    problems.push((index, format!("cannot use the path: {error}")));
+                    continue;
+                }
+            },
         };
         for address in addresses {
-            match Backend::new_with_weight(&address.to_string(), target.weight as usize) {
-                Ok(mut backend) => {
-                    if let Some(host) = &host {
-                        backend.ext.insert(host.clone());
-                    }
-                    backends.insert(backend);
-                }
-                Err(error) => problems.push((index, error.to_string())),
+            if let Some(limit) = target.concurrency_limit {
+                resolved.limits.insert(address.clone(), limit as usize);
+            }
+            let mut backend = Backend {
+                addr: address,
+                weight: target.weight as usize,
+                ext: Extensions::new(),
+            };
+            if let Some(host) = &host {
+                backend.ext.insert(host.clone());
+            }
+            if target.backup {
+                resolved.backup.insert(backend);
+            } else {
+                resolved.primary.insert(backend);
             }
         }
     }
     if problems.is_empty() {
-        Ok(backends)
+        Ok(resolved)
     } else {
         Err(problems)
     }
@@ -467,23 +665,22 @@ enum Balancer {
     /// Each request goes to a target picked at random.
     Random(LoadBalancer<Random>),
     /// Each request goes to the target with the fewest requests in progress.
-    LeastConn(LoadBalancer<LeastConn>, Arc<Counters>),
+    LeastConn(LoadBalancer<LeastConn>),
     /// Requests with the same key go to the same target.
     ConsistentHash(LoadBalancer<Consistent>),
 }
 
 impl Balancer {
-    /// Creates the load balancer of `balance` over `backends`.
-    fn new(balance: Balance, backends: Backends) -> Self {
+    /// Creates the load balancer of `balance` over `backends`, whose requests in progress
+    /// `loads` counts.
+    fn new(balance: Balance, backends: Backends, loads: Arc<Loads>) -> Self {
         match balance {
             Balance::RoundRobin => Self::RoundRobin(LoadBalancer::from_backends(backends)),
             Balance::Random => Self::Random(LoadBalancer::from_backends(backends)),
-            Balance::LeastConn => {
-                let counters = Arc::new(Counters::default());
-                let balancer =
-                    LoadBalancer::from_backends_with_config(backends, Some(counters.clone()));
-                Self::LeastConn(balancer, counters)
-            }
+            Balance::LeastConn => Self::LeastConn(LoadBalancer::from_backends_with_config(
+                backends,
+                Some(loads),
+            )),
             Balance::ConsistentHash => Self::ConsistentHash(LoadBalancer::from_backends(backends)),
         }
     }
@@ -493,7 +690,7 @@ impl Balancer {
         match self {
             Self::RoundRobin(balancer) => balancer.update().await,
             Self::Random(balancer) => balancer.update().await,
-            Self::LeastConn(balancer, _) => balancer.update().await,
+            Self::LeastConn(balancer) => balancer.update().await,
             Self::ConsistentHash(balancer) => balancer.update().await,
         }
     }
@@ -504,37 +701,66 @@ impl Balancer {
         match self {
             Self::RoundRobin(balancer) => balancer.select_with(key, SELECT_ATTEMPTS, accept),
             Self::Random(balancer) => balancer.select_with(key, SELECT_ATTEMPTS, accept),
-            Self::LeastConn(balancer, _) => balancer.select_with(key, SELECT_ATTEMPTS, accept),
+            Self::LeastConn(balancer) => balancer.select_with(key, SELECT_ATTEMPTS, accept),
             Self::ConsistentHash(balancer) => balancer.select_with(key, SELECT_ATTEMPTS, accept),
         }
     }
 }
 
-/// Requests in progress at each target of an upstream, kept while the selection is rebuilt.
+/// The requests in progress at each target of an upstream, kept while the targets change.
 #[derive(Default)]
-pub(crate) struct Counters(ArcSwap<HashMap<PeerAddr, Arc<AtomicUsize>>>);
+pub(crate) struct Loads(ArcSwap<HashMap<PeerAddr, Load>>);
 
-impl Counters {
-    /// Returns the counter of each of `targets`: the one it had, or a new one, and forgets the
-    /// targets that are gone.
-    fn assign(&self, targets: &BTreeSet<Backend>) -> Box<[(Backend, Arc<AtomicUsize>)]> {
+/// The requests in progress at a target.
+#[derive(Clone)]
+struct Load {
+    /// How many there are.
+    inflight: Arc<AtomicUsize>,
+    /// How many there may be.
+    limit: usize,
+}
+
+impl Default for Load {
+    /// No requests, and no limit.
+    fn default() -> Self {
+        Self {
+            inflight: Arc::default(),
+            limit: usize::MAX,
+        }
+    }
+}
+
+impl Load {
+    /// Whether the target may take another request.
+    fn has_room(&self) -> bool {
+        self.inflight.load(Ordering::Relaxed) < self.limit
+    }
+}
+
+impl Loads {
+    /// Follows `targets` from now on: those that stay keep their count, and those that are gone
+    /// are forgotten.
+    fn assign(&self, targets: &ResolvedTargets) {
         let current = self.0.load();
-        let mut next = HashMap::with_capacity(targets.len());
-        let assigned = targets
+        let next = targets
+            .primary
             .iter()
+            .chain(&targets.backup)
             .map(|target| {
-                let counter = current.get(&target.addr).cloned().unwrap_or_default();
-                next.insert(target.addr.clone(), counter.clone());
-                (target.clone(), counter)
+                let load = Load {
+                    inflight: current
+                        .get(&target.addr)
+                        .map_or_else(Arc::default, |load| load.inflight.clone()),
+                    limit: targets
+                        .limits
+                        .get(&target.addr)
+                        .copied()
+                        .unwrap_or(usize::MAX),
+                };
+                (target.addr.clone(), load)
             })
             .collect();
         self.0.store(Arc::new(next));
-        assigned
-    }
-
-    /// Returns the counter of the target at `addr`.
-    fn get(&self, addr: &PeerAddr) -> Option<Arc<AtomicUsize>> {
-        self.0.load().get(addr).cloned()
     }
 }
 
@@ -542,12 +768,6 @@ impl Counters {
 pub(crate) struct Inflight(Arc<AtomicUsize>);
 
 impl Inflight {
-    /// Counts one more request on `counter`.
-    fn new(counter: Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(counter)
-    }
-
     /// Counts one more request on `counter` if fewer than `limit` are in progress.
     pub(crate) fn within(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
         let before = counter.fetch_add(1, Ordering::Relaxed);
@@ -596,12 +816,17 @@ impl LeastConn {
 
 impl BackendSelection for LeastConn {
     type Iter = LeastConnIter;
-    type Config = Arc<Counters>;
+    type Config = Arc<Loads>;
 
-    /// Builds the selection over `backends` with the counters they had.
-    fn build_with_config(backends: &BTreeSet<Backend>, counters: &Arc<Counters>) -> Self {
+    /// Builds the selection over `backends` with their counters in `loads`.
+    fn build_with_config(backends: &BTreeSet<Backend>, loads: &Arc<Loads>) -> Self {
+        let loads = loads.0.load();
+        let targets = backends.iter().map(|target| {
+            let counter = loads.get(&target.addr).map(|load| load.inflight.clone());
+            (target.clone(), counter.unwrap_or_default())
+        });
         Self {
-            targets: counters.assign(backends),
+            targets: targets.collect(),
             turn: AtomicUsize::new(0),
         }
     }
@@ -677,11 +902,17 @@ mod tests {
 
     /// The runtime of an upstream with `targets`, balanced by `balance`.
     async fn runtime(targets: &[&str], balance: Balance) -> Arc<UpstreamRuntime> {
+        let targets = targets
+            .iter()
+            .map(|target| Target::new(target.parse().unwrap()))
+            .collect();
+        runtime_of(targets, balance).await
+    }
+
+    /// The runtime of an upstream with `targets`, balanced by `balance`.
+    async fn runtime_of(targets: Vec<Target>, balance: Balance) -> Arc<UpstreamRuntime> {
         let settings = Upstream {
-            targets: targets
-                .iter()
-                .map(|target| Target::new(target.parse().unwrap()))
-                .collect(),
+            targets,
             balance: Some(balance),
             ..Upstream::default()
         };
@@ -692,12 +923,19 @@ mod tests {
 
     /// Reaches targets without TLS.
     fn plain() -> Arc<Connect> {
-        Arc::new(Connect::new(UpstreamProtocol::H1, None))
+        Arc::new(Connect::new(UpstreamProtocol::H1, None, &[]))
     }
 
     /// The address of `target`.
     fn address(target: &Backend) -> String {
-        target.addr.to_string()
+        display(&target.addr)
+    }
+
+    /// The address of the target that `upstream` picks for a request without a key.
+    fn pick(upstream: &UpstreamRuntime) -> Option<String> {
+        upstream
+            .select(&[], |_| true)
+            .map(|picked| address(&picked.target))
     }
 
     /// With every target equally busy, least_conn takes them in turn; a busy target is avoided
@@ -705,48 +943,33 @@ mod tests {
     #[tokio::test]
     async fn picks_the_least_busy_target() {
         let upstream = runtime(&["10.0.0.1:80", "10.0.0.2:80"], Balance::LeastConn).await;
-        let picks: Vec<_> = (0..4)
-            .map(|_| address(&upstream.select(&[], |_| true).unwrap()))
-            .collect();
+        let picks: Vec<_> = (0..4).map(|_| pick(&upstream).unwrap()).collect();
         assert_eq!(picks.iter().filter(|a| *a == "10.0.0.1:80").count(), 2);
 
-        let first = upstream.select(&[], |_| true).unwrap();
-        let busy = upstream.track(&first).unwrap();
+        let busy = upstream.select(&[], |_| true).unwrap();
         for _ in 0..3 {
-            let pick = upstream.select(&[], |_| true).unwrap();
-            assert_ne!(address(&pick), address(&first));
+            assert_ne!(pick(&upstream).unwrap(), address(&busy.target));
         }
         drop(busy);
-        let counters = (0..2)
-            .map(|_| address(&upstream.select(&[], |_| true).unwrap()))
-            .collect::<BTreeSet<_>>();
-        assert_eq!(counters.len(), 2);
+        let picks: BTreeSet<_> = (0..2).map(|_| pick(&upstream).unwrap()).collect();
+        assert_eq!(picks.len(), 2);
     }
 
     /// Weights scale how busy a target may get: weight 2 takes two requests for one.
     #[tokio::test]
     async fn weighs_requests_in_progress() {
-        let settings = Upstream {
-            targets: vec![
-                Target::new("10.0.0.1:80".parse().unwrap()),
-                Target {
-                    address: "10.0.0.2:80".parse().unwrap(),
-                    weight: 2,
-                },
-            ],
-            balance: Some(Balance::LeastConn),
-            ..Upstream::default()
-        };
-        let upstream = UpstreamRuntime::new(&"app".parse().unwrap(), &settings, None, &plain())
-            .await
-            .unwrap();
-        let mut held = Vec::new();
-        let mut picks = Vec::new();
-        for _ in 0..3 {
-            let pick = upstream.select(&[], |_| true).unwrap();
-            held.push(upstream.track(&pick).unwrap());
-            picks.push(address(&pick));
-        }
+        let targets = vec![
+            Target::new("10.0.0.1:80".parse().unwrap()),
+            Target {
+                weight: 2,
+                ..Target::new("10.0.0.2:80".parse().unwrap())
+            },
+        ];
+        let upstream = runtime_of(targets, Balance::LeastConn).await;
+        let held: Vec<_> = (0..3)
+            .map(|_| upstream.select(&[], |_| true).unwrap())
+            .collect();
+        let mut picks: Vec<_> = held.iter().map(|picked| address(&picked.target)).collect();
         picks.sort();
         assert_eq!(picks, ["10.0.0.1:80", "10.0.0.2:80", "10.0.0.2:80"]);
     }
@@ -762,18 +985,15 @@ mod tests {
         ] {
             let upstream = runtime(&["10.0.0.1:80", "10.0.0.2:80"], balance).await;
             for _ in 0..4 {
-                let pick = upstream
+                let picked = upstream
                     .select(b"key", |target| address(target) != "10.0.0.1:80")
                     .unwrap();
-                assert_eq!(address(&pick), "10.0.0.2:80", "{balance:?}");
+                assert_eq!(address(&picked.target), "10.0.0.2:80", "{balance:?}");
             }
             let none = upstream.select(b"key", |_| false);
             assert!(none.is_none(), "{balance:?}");
-            let pick = upstream.select(b"key", |_| true).unwrap();
-            assert_eq!(
-                upstream.track(&pick).is_some(),
-                balance == Balance::LeastConn
-            );
+            let picked = upstream.select(b"key", |_| true).unwrap();
+            assert_eq!(picked.inflight.is_some(), balance == Balance::LeastConn);
         }
     }
 
@@ -792,18 +1012,18 @@ mod tests {
             let upstream = runtime(&addresses, balance).await;
             for key in 0..50 {
                 let key = format!("user-{key}");
-                let pick =
+                let picked =
                     upstream.select(key.as_bytes(), |target| address(target) == "10.0.0.7:80");
                 assert_eq!(
-                    pick.map(|pick| address(&pick)).as_deref(),
+                    picked.map(|picked| address(&picked.target)).as_deref(),
                     Some("10.0.0.7:80")
                 );
             }
             let two = |target: &Backend| {
                 matches!(address(target).as_str(), "10.0.0.7:80" | "10.0.0.9:80")
             };
-            let first = address(&upstream.select(b"key", two).unwrap());
-            let again = address(&upstream.select(b"key", two).unwrap());
+            let first = address(&upstream.select(b"key", two).unwrap().target);
+            let again = address(&upstream.select(b"key", two).unwrap().target);
             if balance == Balance::ConsistentHash {
                 assert_eq!(first, again);
             }
@@ -821,24 +1041,86 @@ mod tests {
         let mut targets = BTreeSet::new();
         for key in 0..50 {
             let key = format!("user-{key}");
-            let first = address(&upstream.select(key.as_bytes(), |_| true).unwrap());
+            let pick = || {
+                let picked = upstream.select(key.as_bytes(), |_| true).unwrap();
+                address(&picked.target)
+            };
+            let first = pick();
             for _ in 0..3 {
-                let again = address(&upstream.select(key.as_bytes(), |_| true).unwrap());
-                assert_eq!(again, first);
+                assert_eq!(pick(), first);
             }
             targets.insert(first);
         }
         assert_eq!(targets.len(), 3);
     }
 
+    /// Backups get requests only when no other target can take them, whatever the balancing.
+    #[tokio::test]
+    async fn keeps_backups_in_reserve() {
+        let targets = || {
+            let backup = Target {
+                backup: true,
+                ..Target::new("unix:/run/spare.sock".parse().unwrap())
+            };
+            vec![
+                Target::new("10.0.0.1:80".parse().unwrap()),
+                backup,
+                Target::new("10.0.0.2:80".parse().unwrap()),
+            ]
+        };
+        for balance in [
+            Balance::RoundRobin,
+            Balance::Random,
+            Balance::LeastConn,
+            Balance::ConsistentHash,
+        ] {
+            let upstream = runtime_of(targets(), balance).await;
+            for _ in 0..10 {
+                assert_ne!(pick(&upstream).unwrap(), "unix:/run/spare.sock");
+            }
+            let spare = upstream.select(&[], |target| target.addr.as_inet().is_none());
+            assert_eq!(address(&spare.unwrap().target), "unix:/run/spare.sock");
+            let report = upstream.report().targets;
+            let backups: Vec<_> = report.iter().map(|target| target.backup).collect();
+            assert_eq!(backups, [false, false, true]);
+            assert_eq!(report[2].address, "unix:/run/spare.sock");
+        }
+    }
+
+    /// A target at its limit gets no more requests until one of them ends; a backup steps in,
+    /// and when it is full too, there is no target.
+    #[tokio::test]
+    async fn limits_the_requests_at_a_target() {
+        let limited = |address: &str, limit, backup| Target {
+            concurrency_limit: Some(limit),
+            backup,
+            ..Target::new(address.parse().unwrap())
+        };
+        let targets = vec![
+            limited("10.0.0.1:80", 2, false),
+            limited("10.0.0.2:80", 1, true),
+        ];
+        let upstream = runtime_of(targets, Balance::RoundRobin).await;
+        let mut held: Vec<_> = (0..3)
+            .map(|_| upstream.select(&[], |_| true).unwrap())
+            .collect();
+        let picks: Vec<_> = held.iter().map(|picked| address(&picked.target)).collect();
+        assert_eq!(picks, ["10.0.0.1:80", "10.0.0.1:80", "10.0.0.2:80"]);
+        assert!(upstream.select(&[], |_| true).is_none());
+        held.remove(0);
+        assert_eq!(pick(&upstream).as_deref(), Some("10.0.0.1:80"));
+        // Dropped at once, so there is room again.
+        assert_eq!(pick(&upstream).as_deref(), Some("10.0.0.1:80"));
+    }
+
     /// Host names are resolved, and a name that does not resolve is reported with its index.
     #[tokio::test]
     async fn resolves_host_names() {
-        let targets: Vec<Target> = ["127.0.0.1:81", "localhost:80"]
+        let targets: Vec<Target> = ["127.0.0.1:81", "localhost:80", "unix:/run/app.sock"]
             .iter()
             .map(|target| Target::new(target.parse().unwrap()))
             .collect();
-        let backends = resolve(&targets).await.unwrap();
+        let backends = resolve(&targets).await.unwrap().primary;
         let named: Vec<_> = backends
             .iter()
             .filter(|backend| backend.addr.as_inet().is_some_and(|a| a.port() == 80))
@@ -848,13 +1130,20 @@ mod tests {
             let host = backend.ext.get::<TargetHost>().map(|host| &*host.0);
             assert_eq!(host, Some("localhost"));
         }
+        assert!(
+            backends
+                .iter()
+                .any(|backend| address(backend) == "unix:/run/app.sock")
+        );
+        let long = format!("unix:/{}", "a".repeat(200));
         let unknown = vec![
             Target::new("127.0.0.1:81".parse().unwrap()),
             Target::new("unknown.invalid:80".parse().unwrap()),
+            Target::new(long.parse().unwrap()),
         ];
-        let problems = resolve(&unknown).await.unwrap_err();
-        assert_eq!(problems.len(), 1);
-        assert_eq!(problems[0].0, 1);
+        let problems = resolve(&unknown).await.err().unwrap();
+        assert_eq!(problems.len(), 2);
+        assert_eq!((problems[0].0, problems[1].0), (1, 2));
         assert!(problems[0].1.contains("unknown.invalid"), "{problems:?}");
     }
 
@@ -862,12 +1151,38 @@ mod tests {
     #[tokio::test]
     async fn refreshes_the_targets() {
         let upstream = runtime(&["10.0.0.1:80"], Balance::RoundRobin).await;
-        let pick = upstream.select(&[], |_| true).unwrap();
-        assert_eq!(address(&pick), "10.0.0.1:80");
+        assert_eq!(pick(&upstream).as_deref(), Some("10.0.0.1:80"));
         let moved = Backend::new("10.0.0.9:80").unwrap();
-        upstream.resolved.store(Arc::new(BTreeSet::from([moved])));
-        upstream.balancer.update().await.unwrap();
-        let pick = upstream.select(&[], |_| true).unwrap();
-        assert_eq!(address(&pick), "10.0.0.9:80");
+        let name = "app".parse().unwrap();
+        upstream.primary.replace([moved].into(), &name).await;
+        assert_eq!(pick(&upstream).as_deref(), Some("10.0.0.9:80"));
+    }
+
+    /// Peers connect from the configured addresses of the family of the target, in turn, and
+    /// are kept apart from peers that connect from others.
+    #[tokio::test]
+    async fn connects_from_the_configured_addresses() {
+        let bind: Vec<IpAddr> = ["192.0.2.1", "::1", "192.0.2.2"]
+            .iter()
+            .map(|address| address.parse().unwrap())
+            .collect();
+        let connect = Connect::new(UpstreamProtocol::H1, None, &bind);
+        let source = |target: &str| {
+            let peer = connect.peer(&Backend::new(target).unwrap()).unwrap();
+            peer.options
+                .bind_to
+                .and_then(|bind| bind.addr)
+                .map(|address| address.ip().to_string())
+        };
+        let sources: BTreeSet<_> = (0..4).map(|_| source("10.0.0.1:80").unwrap()).collect();
+        assert_eq!(
+            sources.into_iter().collect::<Vec<_>>(),
+            ["192.0.2.1", "192.0.2.2"]
+        );
+        assert_eq!(source("[::2]:80").as_deref(), Some("::1"));
+        let target = Backend::new("10.0.0.1:80").unwrap();
+        let other = plain().peer(&target).unwrap();
+        assert!(other.options.bind_to.is_none());
+        assert_ne!(other.group_key, connect.peer(&target).unwrap().group_key);
     }
 }

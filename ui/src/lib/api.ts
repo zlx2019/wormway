@@ -114,6 +114,7 @@ export interface TargetHealth {
   address: string
   host: string | null
   weight: number
+  backup: boolean
   state: "healthy" | "unhealthy" | "ejected"
   since: string | null
   until: string | null

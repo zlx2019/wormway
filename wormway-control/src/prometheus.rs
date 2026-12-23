@@ -78,7 +78,7 @@ pub(crate) fn write_state(
         for upstream in upstreams {
             for target in &upstream.targets {
                 let healthy = u8::from(target.state == TargetState::Healthy);
-                let (upstream, target) = (&upstream.name, target.address);
+                let (upstream, target) = (&upstream.name, &target.address);
                 let _ = writeln!(
                     out,
                     "{name}{{upstream=\"{upstream}\",target=\"{target}\"}} {healthy}"

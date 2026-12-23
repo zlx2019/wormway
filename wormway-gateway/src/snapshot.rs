@@ -97,7 +97,7 @@ impl GatewaySnapshot {
                 None => Ok(None),
             };
             let connect = match tls {
-                Ok(tls) => Arc::new(Connect::new(settings.protocol(), tls)),
+                Ok(tls) => Arc::new(Connect::new(settings.protocol(), tls, &settings.bind)),
                 Err(problems) => {
                     // Report the targets that do not resolve as well.
                     if let Err(targets) = upstream::resolve(&settings.targets).await {
@@ -498,7 +498,7 @@ mod tests {
         ));
         let found = route(&second, "web", None).unwrap();
         assert!(Arc::ptr_eq(
-            found.upstream().unwrap(),
+            found.upstream(|_| 0).unwrap(),
             &second.upstreams["app"]
         ));
     }

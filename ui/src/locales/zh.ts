@@ -208,6 +208,13 @@ export const zh: Messages = {
     action: "动作",
     actionKind: "路由做什么",
     toUpstream: "转发到上游",
+    toSplit: "按比例分给多个上游",
+    split: "上游",
+    splitHint:
+      "按权重分配请求，如 5 与 95，让少量请求试用新版本。把以后要放大比例的那个放在最前面。",
+    splitKey: "归到同一边的依据",
+    splitKeyHint: "值相同的请求总是去同一个上游；没有这个值的按客户端地址。",
+    splitKeyNone: "每个请求单独决定",
     redirect: "重定向",
     respond: "直接应答",
     upstream: "上游",
@@ -276,9 +283,11 @@ export const zh: Messages = {
     new: "新建上游",
     targets: "目标",
     targetsHint:
-      "IP 地址或域名加端口，如 10.0.0.1:8080；权重是它分到的请求比例，默认 1。",
+      "IP 地址或域名加端口（如 10.0.0.1:8080），或 Unix socket（如 unix:/run/app.sock）。权重是它分到的请求比例，默认 1；上限是它同时处理的请求数。备用目标只在其他目标都不能用时才接请求。",
     address: "地址",
     weight: "权重",
+    limit: "上限",
+    backup: "备用",
     balance: "负载均衡",
     roundRobin: "轮询",
     random: "随机",
@@ -301,6 +310,11 @@ export const zh: Messages = {
     retryOnReset: "连接被重置时也重试",
     retryOnResetHint:
       "目标还没响应就关闭了新建的连接（比如它退出了）时，GET、PUT、DELETE 等幂等请求也换目标重试。目标可能已经开始处理，请求可能被执行两次。",
+    retryOnStatus: "遇到这些状态码时重试",
+    retryOnStatusHint:
+      "每行一个，如 503：目标返回其中之一时，幂等请求换一个目标重试，次数算在重试次数内。",
+    bind: "出口地址",
+    bindHint: "本机的地址，每行一个，轮流使用；留空由系统选择。",
     timeouts: "超时",
     connect: "连接",
     read: "读",

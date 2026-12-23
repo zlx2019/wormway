@@ -221,6 +221,14 @@ export const en = {
     action: "Action",
     actionKind: "What the route does",
     toUpstream: "Pass on to an upstream",
+    toSplit: "Share between upstreams",
+    split: "Upstreams",
+    splitHint:
+      "Each gets a share of the requests by its weight, such as 5 and 95 to try a new version on a few of them. Put the one that is to grow first.",
+    splitKey: "Keep together",
+    splitKeyHint:
+      "Requests with the same value go to the same upstream; those without it go by their client address.",
+    splitKeyNone: "Every request on its own",
     redirect: "Redirect",
     respond: "Answer",
     upstream: "Upstream",
@@ -292,9 +300,11 @@ export const en = {
     new: "New upstream",
     targets: "Targets",
     targetsHint:
-      "An IP address or a host name with a port, such as 10.0.0.1:8080; the weight is its share of the requests, 1 by default.",
+      "An IP address or a host name with a port, such as 10.0.0.1:8080, or a Unix socket, such as unix:/run/app.sock. The weight is its share of the requests, 1 by default; the limit is the most requests it has in progress at once. A backup only gets requests that no other target can take.",
     address: "Address",
     weight: "Weight",
+    limit: "Limit",
+    backup: "Backup",
     balance: "Load balancing",
     roundRobin: "Round robin",
     random: "Random",
@@ -317,6 +327,12 @@ export const en = {
     retryOnReset: "Retry when the connection is reset",
     retryOnResetHint:
       "Also sends GET, PUT, DELETE and other idempotent requests to another target when the target closes the new connection before answering, as when it exits. The target may have started on them, so they can run twice.",
+    retryOnStatus: "Retry on these statuses",
+    retryOnStatusHint:
+      "One per line, such as 503: idempotent requests that a target answers with one of them go on to another target, within the retries.",
+    bind: "Connect from",
+    bindHint:
+      "Addresses of this machine, one per line, used in turn; the system chooses when empty.",
     timeouts: "Time limits",
     connect: "Connect",
     read: "Read",

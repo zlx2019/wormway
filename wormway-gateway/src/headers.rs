@@ -346,6 +346,13 @@ impl RequestId {
         Self(hex)
     }
 
+    /// Returns a number made of half of the ID, as unpredictable as the ID itself.
+    pub(crate) fn number(&self) -> u64 {
+        let half = self.0.first_chunk::<8>().copied().unwrap_or_default();
+        // Hex digits carry half their bits: spread them over the whole range.
+        u64::from_le_bytes(half).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
     /// Returns the ID as text.
     pub(crate) fn as_str(&self) -> &str {
         // Hex digits are always UTF-8.

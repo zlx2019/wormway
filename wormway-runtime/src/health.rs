@@ -1,6 +1,5 @@
 //! Health of the targets of the upstreams: the gateway reports it, and the Admin API shows it.
 
-use std::net::SocketAddr;
 use std::time::SystemTime;
 
 use wormway_core::config::{HealthCheckKind, Name};
@@ -20,19 +19,22 @@ pub struct UpstreamReport {
     pub health_check: Option<HealthCheckKind>,
     /// Whether the passive health checks are on.
     pub passive: bool,
-    /// Every address that the upstream balances over, in address order.
+    /// Every address that the upstream balances over, in address order, backups last.
     pub targets: Vec<TargetReport>,
 }
 
 /// A target of an upstream and its health.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetReport {
-    /// Address of the target.
-    pub address: SocketAddr,
+    /// Address of the target, as the configuration writes it: an IP address with a port, or
+    /// `unix:` and a path.
+    pub address: String,
     /// Host name that the address was resolved from, if any.
     pub host: Option<String>,
     /// Share of the requests relative to the other targets.
     pub weight: u32,
+    /// Whether the target only gets requests that no other target can take.
+    pub backup: bool,
     /// Whether the target gets requests.
     pub state: TargetState,
     /// When the state began: when the result of the active checks last changed, or when the

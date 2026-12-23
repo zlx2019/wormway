@@ -9,8 +9,8 @@ use bytes::Bytes;
 use http::HeaderValue;
 use pingora::http::RequestHeader;
 use wormway_core::config::{
-    Action, ByteSize, Issue, Name, Placeholder, Redirect, Respond, Route, RouteTimeouts, Template,
-    TextRegex,
+    Action, ByteSize, HashKey, Issue, Name, Placeholder, Redirect, Respond, Route, RouteTimeouts,
+    SplitPart, Template, TextRegex,
 };
 use wormway_core::net::AccessList;
 
@@ -81,6 +81,8 @@ pub(crate) struct Loaded {
 pub(crate) enum Handler {
     /// Forward it to this upstream.
     Upstream(Arc<CompiledUpstream>),
+    /// Forward it to one of several upstreams.
+    Split(Split),
     /// Answer with a redirect.
     Redirect(RedirectTarget),
     /// Answer with a fixed response.
@@ -104,14 +106,20 @@ impl CompiledRoute {
         loaded: Loaded,
     ) -> Result<Self, Issue> {
         let at = |field: &str| format!("routes.{name}{field}");
+        let find = |upstream: &Name, field: &str| {
+            let problem = || Issue::new(at(field), format!("unknown upstream \"{upstream}\""));
+            upstreams.get(upstream).cloned().ok_or_else(problem)
+        };
         let handler = match route.action() {
-            Some(Action::Upstream(upstream)) => match upstreams.get(upstream) {
-                Some(runtime) => Handler::Upstream(runtime.clone()),
-                None => {
-                    let problem = format!("unknown upstream \"{upstream}\"");
-                    return Err(Issue::new(at(".upstream"), problem));
-                }
-            },
+            Some(Action::Upstream(upstream)) => Handler::Upstream(find(upstream, ".upstream")?),
+            Some(Action::Split(parts)) => {
+                let find = |part: &SplitPart| {
+                    let upstream = find(&part.upstream, ".split")?;
+                    Ok((upstream, u64::from(part.weight)))
+                };
+                let parts = parts.iter().map(find).collect::<Result<_, _>>()?;
+                Handler::Split(Split::new(parts, route.split_key.clone()))
+            }
             Some(Action::Redirect(redirect)) => Handler::Redirect(
                 RedirectTarget::new(redirect)
                     .map_err(|problem| Issue::new(at(".redirect.to"), problem))?,
@@ -125,7 +133,7 @@ impl CompiledRoute {
                 None => return Err(Issue::new(at(".files"), "the files were not loaded")),
             },
             None => {
-                let problem = "set exactly one of upstream, redirect, respond and files";
+                let problem = "set exactly one of upstream, split, redirect, respond and files";
                 return Err(Issue::new(at(""), problem));
             }
         };
@@ -184,12 +192,55 @@ impl CompiledRoute {
             .find(|metrics| metrics.listener() == listener)
     }
 
-    /// Returns the upstream of a route that forwards requests.
-    pub(crate) fn upstream(&self) -> Option<&Arc<CompiledUpstream>> {
+    /// Returns the upstream that a request goes to on a route that forwards requests. When
+    /// several share them, `draw` decides, which gets the key that keeps requests together, if
+    /// the route has one.
+    pub(crate) fn upstream(
+        &self,
+        draw: impl FnOnce(Option<&HashKey>) -> u64,
+    ) -> Option<&Arc<CompiledUpstream>> {
         match &self.handler {
             Handler::Upstream(upstream) => Some(upstream),
+            Handler::Split(split) => split.pick(draw(split.key.as_ref())),
             Handler::Redirect(_) | Handler::Respond(_) | Handler::Files(_) => None,
         }
+    }
+}
+
+/// Upstreams that share the requests of a route by weight.
+pub(crate) struct Split {
+    /// The upstreams and their weights.
+    parts: Vec<(Arc<CompiledUpstream>, u64)>,
+    /// The sum of the weights.
+    total: u64,
+    /// What keeps requests on the same side.
+    key: Option<HashKey>,
+}
+
+impl Split {
+    /// Shares requests among `parts`, those with the same `key`, if set, always the same way.
+    fn new(parts: Vec<(Arc<CompiledUpstream>, u64)>, key: Option<HashKey>) -> Self {
+        Self {
+            total: parts.iter().map(|(_, weight)| weight).sum(),
+            parts,
+            key,
+        }
+    }
+
+    /// Returns the upstream that `draw`, any number, falls to: each has a range of the numbers
+    /// as wide as its weight, in order. So a number that falls to the first one still does when
+    /// its share grows.
+    fn pick(&self, draw: u64) -> Option<&Arc<CompiledUpstream>> {
+        // At most the total, which fits.
+        let place = (u128::from(draw) * u128::from(self.total)) >> 64;
+        let mut place = u64::try_from(place).unwrap_or_default();
+        self.parts.iter().find_map(|(upstream, weight)| {
+            if place < *weight {
+                return Some(upstream);
+            }
+            place -= weight;
+            None
+        })
     }
 }
 
@@ -294,6 +345,50 @@ mod tests {
         assert_eq!(target.status, 301);
         let location = target.location(&request, &facts)?;
         Some(location.to_str().unwrap().to_owned())
+    }
+
+    /// Every number falls to an upstream with a weight, as often as its share says, and what
+    /// falls to the first one still does when its share grows.
+    #[tokio::test]
+    async fn splits_by_weight() {
+        let mut upstreams = Vec::new();
+        for name in ["canary", "stable", "off"] {
+            upstreams.push(upstream(name).await);
+        }
+        let split = |canary: u64| {
+            let weights = [canary, 100 - canary, 0];
+            Split::new(upstreams.iter().cloned().zip(weights).collect(), None)
+        };
+        let (small, large) = (split(5), split(20));
+        let name = |split: &Split, draw| split.pick(draw).unwrap().name().to_string();
+        let mut canary = 0;
+        for step in 0..1000_u64 {
+            let draw = step * (u64::MAX / 999);
+            if name(&small, draw) == "canary" {
+                canary += 1;
+                assert_eq!(name(&large, draw), "canary");
+            }
+            assert_ne!(name(&large, draw), "off");
+        }
+        assert_eq!(canary, 50);
+        assert_eq!(name(&small, u64::MAX), "stable");
+    }
+
+    /// An upstream called `name` with one target.
+    async fn upstream(name: &str) -> Arc<CompiledUpstream> {
+        use crate::upstream::{Connect, UpstreamRuntime};
+        use wormway_core::config::{Upstream, UpstreamProtocol};
+        let settings: Upstream = serde_json::from_str(r#"{"targets":["127.0.0.1:1"]}"#).unwrap();
+        let connect = Arc::new(Connect::new(UpstreamProtocol::H1, None, &[]));
+        let runtime = UpstreamRuntime::new(&name.parse().unwrap(), &settings, None, &connect)
+            .await
+            .unwrap();
+        Arc::new(CompiledUpstream::new(
+            runtime,
+            &settings,
+            connect,
+            Arc::default(),
+        ))
     }
 
     /// Placeholders take the host name and the request target.

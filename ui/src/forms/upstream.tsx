@@ -12,15 +12,17 @@ import {
   TextSetting,
   useSetting,
 } from "@/components/draft"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Field,
+  FieldDescription,
   FieldError,
   FieldGroup,
   FieldLabel,
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
-import type { Json } from "@/lib/api"
+import type { Json, JsonObject } from "@/lib/api"
 import { isObject } from "@/lib/draft"
 
 /** The form of an upstream. */
@@ -35,50 +37,9 @@ export function UpstreamForm() {
         hint={t("upstreams.targetsHint")}
         fresh=""
         keep={true}
-        render={(item, change, readOnly) => {
-          const address = isObject(item)
-            ? String(item.address ?? "")
-            : String(item)
-          const weight =
-            isObject(item) && typeof item.weight === "number"
-              ? item.weight
-              : undefined
-          /** A target at `at` with weight `share`; weight 1 is written as the address. */
-          const make = (at: string, share: number | undefined): Json =>
-            share === undefined || share === 1
-              ? at
-              : { address: at, weight: share }
-          return (
-            <>
-              <Input
-                value={address}
-                placeholder="10.0.0.1:8080"
-                className="font-mono"
-                disabled={readOnly}
-                aria-label={t("upstreams.address")}
-                onChange={(event) => change(make(event.target.value, weight))}
-              />
-              <Input
-                type="number"
-                value={weight ?? ""}
-                placeholder="1"
-                className="w-24"
-                disabled={readOnly}
-                aria-label={t("upstreams.weight")}
-                onChange={(event) =>
-                  change(
-                    make(
-                      address,
-                      event.target.value === ""
-                        ? undefined
-                        : Number(event.target.value)
-                    )
-                  )
-                }
-              />
-            </>
-          )
-        }}
+        render={(item, change, readOnly) => (
+          <TargetRow item={item} change={change} readOnly={readOnly} />
+        )}
       />
       <SelectSetting
         path="balance"
@@ -113,6 +74,18 @@ export function UpstreamForm() {
         path="retry_on_reset"
         label={t("upstreams.retryOnReset")}
         hint={t("upstreams.retryOnResetHint")}
+      />
+      <LinesSetting
+        path="retry_on_status"
+        label={t("upstreams.retryOnStatus")}
+        hint={t("upstreams.retryOnStatusHint")}
+        numbers={true}
+        placeholder={"502\n503"}
+      />
+      <LinesSetting
+        path="bind"
+        label={t("upstreams.bind")}
+        hint={t("upstreams.bindHint")}
       />
       <Group title={t("upstreams.timeouts")}>
         <TextSetting
@@ -242,21 +215,116 @@ export function UpstreamForm() {
   )
 }
 
+/** A target of the upstream: its address, and the settings that differ from the defaults. */
+function TargetRow({
+  item,
+  change,
+  readOnly,
+}: {
+  item: Json
+  change: (next: Json) => void
+  readOnly: boolean
+}) {
+  const { t } = useTranslation()
+  const id = useId()
+  const target: JsonObject = isObject(item)
+    ? item
+    : { address: typeof item === "string" ? item : "" }
+  /** Changes some settings; a target with an address only is written as the address. */
+  function edit(changed: Record<string, Json | undefined>) {
+    const next = Object.fromEntries(
+      Object.entries({ ...target, ...changed }).filter(
+        ([key, value]) =>
+          value !== undefined &&
+          value !== false &&
+          !(key === "weight" && value === 1)
+      )
+    ) as JsonObject
+    change(Object.keys(next).length === 1 ? (next.address ?? "") : next)
+  }
+  /** The number typed, or undefined for the default. */
+  const number = (text: string) => (text === "" ? undefined : Number(text))
+  return (
+    <>
+      <Input
+        value={String(target.address ?? "")}
+        placeholder="10.0.0.1:8080"
+        className="font-mono"
+        disabled={readOnly}
+        aria-label={t("upstreams.address")}
+        onChange={(event) => edit({ address: event.target.value })}
+      />
+      <Input
+        type="number"
+        value={typeof target.weight === "number" ? target.weight : ""}
+        placeholder={t("upstreams.weight")}
+        className="w-24 shrink-0"
+        disabled={readOnly}
+        aria-label={t("upstreams.weight")}
+        onChange={(event) => edit({ weight: number(event.target.value) })}
+      />
+      <Input
+        type="number"
+        value={
+          typeof target.concurrency_limit === "number"
+            ? target.concurrency_limit
+            : ""
+        }
+        placeholder={t("upstreams.limit")}
+        className="w-24 shrink-0"
+        disabled={readOnly}
+        aria-label={t("upstreams.limit")}
+        onChange={(event) =>
+          edit({ concurrency_limit: number(event.target.value) })
+        }
+      />
+      <Checkbox
+        id={id}
+        checked={target.backup === true}
+        disabled={readOnly}
+        onCheckedChange={(on) => edit({ backup: on })}
+      />
+      <FieldLabel htmlFor={id} className="shrink-0 font-normal">
+        {t("upstreams.backup")}
+      </FieldLabel>
+    </>
+  )
+}
+
 /** What consistent hashing hashes: the client IP address unless set, the URI, a header or a
  * cookie. */
 function HashKeySetting() {
   const { t } = useTranslation()
+  return <KeySetting path="hash_key" label={t("upstreams.hashKey")} />
+}
+
+/** What a request is told apart by, set at `path`: the client IP address unless set, the URI, a
+ * header or a cookie. With `none`, a first choice so named leaves the setting out instead. */
+export function KeySetting({
+  path,
+  label,
+  hint,
+  none,
+}: {
+  path: string
+  label: string
+  hint?: string
+  none?: string
+}) {
+  const { t } = useTranslation()
   const id = useId()
-  const { value, set, messages, readOnly } = useSetting("hash_key")
+  const { value, set, messages, readOnly } = useSetting(path)
+  const implied = none === undefined ? "client_ip" : ""
   const kind = isObject(value)
     ? "header" in value
       ? "header"
       : "cookie"
     : typeof value === "string"
       ? value
-      : "client_ip"
+      : implied
   const name = isObject(value) ? String(value.header ?? value.cookie ?? "") : ""
   const kinds = [
+    ...(none === undefined ? [] : [{ value: "", label: none }]),
     { value: "client_ip", label: t("upstreams.hashClientIp") },
     { value: "uri", label: t("upstreams.hashUri") },
     { value: "header", label: t("upstreams.hashHeader") },
@@ -264,7 +332,7 @@ function HashKeySetting() {
   ]
   return (
     <Field data-invalid={messages.length > 0}>
-      <FieldLabel htmlFor={id}>{t("upstreams.hashKey")}</FieldLabel>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
       <div className="flex gap-2">
         <NativeSelect
           id={id}
@@ -274,7 +342,7 @@ function HashKeySetting() {
           onChange={(event) => {
             const next = event.target.value
             set(
-              next === "client_ip"
+              next === implied
                 ? undefined
                 : next === "header" || next === "cookie"
                   ? { [next]: name }
@@ -298,6 +366,7 @@ function HashKeySetting() {
           />
         )}
       </div>
+      {hint && <FieldDescription>{hint}</FieldDescription>}
       <FieldError errors={messages.map((message) => ({ message }))} />
     </Field>
   )

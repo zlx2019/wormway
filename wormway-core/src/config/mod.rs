@@ -35,7 +35,9 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::net::{InvalidIpNet, IpNet};
 pub use access::AccessRules;
-pub use action::{Action, Files, HeaderReplace, HeaderRules, Redirect, Respond, Rewrite};
+pub use action::{
+    Action, Files, HeaderReplace, HeaderRules, Redirect, Respond, Rewrite, SplitPart,
+};
 pub use auth::{
     ApiKeyAuth, ApiKeyHash, Consumer, InvalidApiKeyHash, InvalidPasswordHash, Jwt, JwtAlgorithm,
     PasswordHash, RouteAuth,

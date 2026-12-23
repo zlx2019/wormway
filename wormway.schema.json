@@ -1110,7 +1110,7 @@
     },
     "Route": {
       "additionalProperties": false,
-      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or get a redirect,\na fixed response or files. Exactly one of `upstream`, `redirect`, `respond` and `files` is\nset.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more conditions on headers, parameters of the query and client addresses;\n6. the route name in alphabetical order.",
+      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of\nseveral, or get a redirect, a fixed response or files. Exactly one of `upstream`, `split`,\n`redirect`, `respond` and `files` is set.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more conditions on headers, parameters of the query and client addresses;\n6. the route name in alphabetical order.",
       "properties": {
         "access": {
           "allOf": [
@@ -1270,6 +1270,24 @@
             }
           ],
           "description": "Changes to the path of the requests sent to the upstream, or of the files looked up."
+        },
+        "split": {
+          "description": "Upstreams that share the requests by weight, such as\n`[{ upstream = \"canary\", weight = 5 }, { upstream = \"stable\", weight = 95 }]` to try a new\nversion on some of them.",
+          "items": {
+            "$ref": "#/definitions/SplitPart"
+          },
+          "type": "array"
+        },
+        "split_key": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HashKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What keeps requests on the same side of `split`: those with the same key, written like\n`hash_key` of upstreams, go to the same upstream, also when the weights grow. A request\nwithout the key goes by its client IP address. Default: each request goes on its own."
         },
         "timeouts": {
           "allOf": [
@@ -1479,6 +1497,28 @@
       },
       "type": "object"
     },
+    "SplitPart": {
+      "additionalProperties": false,
+      "description": "An upstream that shares the requests of a route with others.",
+      "properties": {
+        "upstream": {
+          "description": "The upstream.",
+          "pattern": "^[a-z0-9_-]{1,64}$",
+          "type": "string"
+        },
+        "weight": {
+          "description": "Its share of the requests relative to the others; 0 for none.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "upstream",
+        "weight"
+      ],
+      "type": "object"
+    },
     "StorageSettings": {
       "additionalProperties": false,
       "description": "Where Wormway keeps its database and runtime state.",
@@ -1503,6 +1543,16 @@
               "description": "Address of the server.",
               "type": "string"
             },
+            "backup": {
+              "default": false,
+              "description": "Give the target only the requests that no other target can take, as when all of them are unhealthy or at their limit.",
+              "type": "boolean"
+            },
+            "concurrency_limit": {
+              "description": "The most requests in progress at the target at once. When every target is at its limit, requests get 503.",
+              "minimum": 1,
+              "type": "integer"
+            },
             "weight": {
               "default": 1,
               "description": "Share of the requests relative to the other targets.",
@@ -1517,7 +1567,7 @@
           "type": "object"
         }
       ],
-      "description": "A server of an upstream: its address, such as \"10.0.0.1:8080\" or \"api.internal:8080\", or a table with a weight. Host names are resolved when the configuration is applied and every 30 seconds after."
+      "description": "A server of an upstream: its address, such as \"10.0.0.1:8080\", \"api.internal:8080\" or \"unix:/run/app.sock\", or a table with more settings. Host names are resolved when the configuration is applied and every 30 seconds after."
     },
     "TimeZone": {
       "description": "The time zone of the times in the logs.",
@@ -1603,6 +1653,14 @@
           ],
           "description": "How requests are spread over the targets. Default: `\"round_robin\"`."
         },
+        "bind": {
+          "description": "Addresses of this machine to connect from, used in turn: to go out through one of\nseveral, or to have more ports than one address has. Default: the system chooses.",
+          "items": {
+            "format": "ip",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "hash_key": {
           "anyOf": [
             {
@@ -1648,7 +1706,7 @@
           "description": "The protocol spoken with the targets. Default: `\"h1\"`."
         },
         "retries": {
-          "description": "How many other targets a request tries when it cannot connect, from 0 to\n[`Upstream::MAX_RETRIES`]. A request that reached a target is not sent to another one,\nunless `retry_on_reset` allows it. Default: 1.",
+          "description": "How many other targets a request tries when it cannot connect, from 0 to\n[`Upstream::MAX_RETRIES`]. A request that reached a target is not sent to another one,\nunless `retry_on_reset` or `retry_on_status` allows it. Default: 1.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -1662,6 +1720,16 @@
             "boolean",
             "null"
           ]
+        },
+        "retry_on_status": {
+          "description": "Also send a request to another target, within `retries`, when a target answers with one of\nthese statuses, such as `[502, 503, 504]`: for idempotent methods, and only while the\nrequest body can be sent again. The answer of the last target goes to the client,\nwhatever its status. Default: none.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
         },
         "targets": {
           "description": "The servers. A server with weight 2 gets twice the share of one with weight 1.",

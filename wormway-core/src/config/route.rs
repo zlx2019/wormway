@@ -10,13 +10,13 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    AccessRules, Action, ByteSize, ErrorPages, Files, HeaderName, HeaderRules, IpNet, Method, Name,
-    RateLimit, Redirect, Respond, Rewrite, RouteAuth, RouteTimeouts,
+    AccessRules, Action, ByteSize, ErrorPages, Files, HashKey, HeaderName, HeaderRules, IpNet,
+    Method, Name, RateLimit, Redirect, Respond, Rewrite, RouteAuth, RouteTimeouts, SplitPart,
 };
 
-/// A rule of the HTTP listeners: the requests it matches go to its upstream, or get a redirect,
-/// a fixed response or files. Exactly one of `upstream`, `redirect`, `respond` and `files` is
-/// set.
+/// A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of
+/// several, or get a redirect, a fixed response or files. Exactly one of `upstream`, `split`,
+/// `redirect`, `respond` and `files` is set.
 ///
 /// When several routes match a request, they are compared in this order, and the first
 /// difference decides:
@@ -44,6 +44,16 @@ pub struct Route {
     /// Upstream that serves the requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<Name>,
+    /// Upstreams that share the requests by weight, such as
+    /// `[{ upstream = "canary", weight = 5 }, { upstream = "stable", weight = 95 }]` to try a new
+    /// version on some of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split: Vec<SplitPart>,
+    /// What keeps requests on the same side of `split`: those with the same key, written like
+    /// `hash_key` of upstreams, go to the same upstream, also when the weights grow. A request
+    /// without the key goes by its client IP address. Default: each request goes on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_key: Option<HashKey>,
     /// A redirect to answer the requests with, such as
     /// `{ to = "https://{host}{uri}", status = 301 }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,16 +125,26 @@ pub struct Route {
 }
 
 impl Route {
-    /// Returns what the route does, or `None` unless exactly one of `upstream`, `redirect`,
-    /// `respond` and `files` is set, which validation rules out.
+    /// Returns what the route does, or `None` unless exactly one of `upstream`, `split`,
+    /// `redirect`, `respond` and `files` is set, which validation rules out.
     pub fn action(&self) -> Option<Action<'_>> {
-        match (&self.upstream, &self.redirect, &self.respond, &self.files) {
-            (Some(upstream), None, None, None) => Some(Action::Upstream(upstream)),
-            (None, Some(redirect), None, None) => Some(Action::Redirect(redirect)),
-            (None, None, Some(respond), None) => Some(Action::Respond(respond)),
-            (None, None, None, Some(files)) => Some(Action::Files(files)),
-            _ => None,
-        }
+        let split = (!self.split.is_empty()).then_some(Action::Split(&self.split));
+        let mut set = [
+            self.upstream.as_ref().map(Action::Upstream),
+            split,
+            self.redirect.as_ref().map(Action::Redirect),
+            self.respond.as_ref().map(Action::Respond),
+            self.files.as_ref().map(Action::Files),
+        ]
+        .into_iter()
+        .flatten();
+        let action = set.next()?;
+        set.next().is_none().then_some(action)
+    }
+
+    /// Whether the route forwards requests to an upstream.
+    pub fn forwards(&self) -> bool {
+        self.upstream.is_some() || !self.split.is_empty()
     }
 
     /// Whether responses are compressed.
@@ -848,6 +868,22 @@ mod tests {
             toml::from_str("upstream = \"api\"\nfiles = { root = \"dist\" }").unwrap();
         assert_eq!(both.action(), None);
         assert_eq!(Route::default().action(), None);
+        assert!(!redirect.forwards() && both.forwards());
+
+        let split: Route = toml::from_str(
+            r#"
+            split = [{ upstream = "canary", weight = 5 }, { upstream = "api", weight = 95 }]
+            split_key = { cookie = "session" }
+            "#,
+        )
+        .unwrap();
+        let Some(Action::Split(parts)) = split.action() else {
+            panic!("{:?}", split.action());
+        };
+        assert_eq!((parts[1].upstream.as_str(), parts[1].weight), ("api", 95));
+        assert!(split.forwards());
+        let toml = toml::to_string(&split).unwrap();
+        assert_eq!(toml::from_str::<Route>(&toml).unwrap(), split);
 
         let bad_value = r#"response_headers = { set = { "X-A" = "a\nb" } }"#;
         let error = toml::from_str::<Route>(bad_value).unwrap_err();

@@ -45,6 +45,7 @@ export function TargetState({ target }: { target: TargetHealth }) {
       <span className="font-mono text-xs">{target.address}</span>
       <span className="text-muted-foreground text-xs">
         {t(`health.${target.state}`)}
+        {target.backup && ` · ${t("upstreams.backup")}`}
       </span>
     </State>
   )

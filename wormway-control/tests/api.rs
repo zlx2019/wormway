@@ -57,9 +57,10 @@ impl HealthReport for Report {
     fn upstreams(&self) -> Vec<UpstreamReport> {
         let at = |secs| Some(UNIX_EPOCH + Duration::from_secs(secs));
         let target = |address: &str, state, since, reason: Option<&str>| TargetReport {
-            address: address.parse().expect("address"),
+            address: address.to_owned(),
             host: None,
             weight: 1,
+            backup: false,
             state,
             since,
             reason: reason.map(str::to_owned),
@@ -70,6 +71,9 @@ impl HealthReport for Report {
         let ejected = TargetState::Ejected {
             until: UNIX_EPOCH + Duration::from_secs(1_761_696_070),
         };
+        let since = at(1_761_696_060);
+        let mut spare = target("[::1]:80", ejected, since, Some("connection refused"));
+        spare.backup = true;
         vec![
             UpstreamReport {
                 name: "app".parse().expect("name"),
@@ -83,12 +87,7 @@ impl HealthReport for Report {
                         at(1_761_696_030),
                         Some("status 503"),
                     ),
-                    target(
-                        "[::1]:80",
-                        ejected,
-                        at(1_761_696_060),
-                        Some("connection refused"),
-                    ),
+                    spare,
                 ],
             },
             UpstreamReport {
@@ -461,8 +460,8 @@ async fn reports_the_health_of_upstreams() {
                   until: Value,
                   reason: Value| {
         json!({
-            "address": address, "host": host, "weight": weight, "state": state,
-            "since": since, "until": until, "reason": reason,
+            "address": address, "host": host, "weight": weight, "backup": address == "[::1]:80",
+            "state": state, "since": since, "until": until, "reason": reason,
         })
     };
     let expected = json!({ "upstreams": [

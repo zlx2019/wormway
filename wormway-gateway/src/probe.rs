@@ -9,7 +9,8 @@ use pingora::ErrorType;
 use pingora::connectors::http::Connector;
 use pingora::http::RequestHeader;
 use pingora::lb::Backend;
-use tokio::net::TcpStream;
+use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
+use tokio::net::{TcpStream, UnixStream};
 use wormway_core::config::{HealthCheck, HealthCheckKind};
 
 use crate::listener::panic_message;
@@ -116,26 +117,27 @@ impl Prober {
     }
 }
 
-/// Connects to `target` over TCP.
+/// Connects to `target` over TCP, or to its Unix socket.
 async fn tcp(target: &Backend) -> Result<(), String> {
-    let Some(address) = target.addr.as_inet() else {
-        return Err("not an IP address".to_owned());
+    let connected = match &target.addr {
+        PeerAddr::Inet(address) => TcpStream::connect(address).await.map(drop),
+        PeerAddr::Unix(address) => match address.as_pathname() {
+            Some(path) => UnixStream::connect(path).await.map(drop),
+            None => return Err("a Unix socket without a path".to_owned()),
+        },
     };
-    match TcpStream::connect(address).await {
-        Ok(_) => Ok(()),
-        Err(error) => Err(describe_io(&error)),
-    }
+    connected.map_err(|error| describe_io(&error))
 }
 
 /// Returns the `Host` header of a probe of `target`: the one of `check`, or the configured
 /// name of TLS, the host name of the target or its IP address, with the port unless it is the
-/// default one of the scheme.
+/// default one of the scheme. A Unix socket without a name is `localhost`.
 fn host(check: &HealthCheck, connect: &Connect, target: &Backend) -> String {
     if let Some(host) = &check.host {
         return host.clone();
     }
     let Some(address) = target.addr.as_inet() else {
-        return String::new();
+        return connect.sni().unwrap_or("localhost").to_owned();
     };
     let name = match (connect.sni(), target.ext.get::<TargetHost>()) {
         (Some(sni), _) => sni.to_owned(),
@@ -231,7 +233,7 @@ mod tests {
     /// default one; a configured host wins.
     #[test]
     fn names_the_target_in_the_host_header() {
-        let plain = Connect::new(UpstreamProtocol::H1, None);
+        let plain = Connect::new(UpstreamProtocol::H1, None, &[]);
         let http = check(HealthCheckKind::Http);
         assert_eq!(
             host(&http, &plain, &target("10.0.0.1:80", None)),
@@ -268,7 +270,7 @@ mod tests {
         };
         let prober = Prober::default();
         let tcp = check(HealthCheckKind::Tcp);
-        let plain = Connect::new(UpstreamProtocol::H1, None);
+        let plain = Connect::new(UpstreamProtocol::H1, None, &[]);
         let passed = prober.probe(&tcp, &plain, &target(&open, None)).await;
         assert_eq!(passed, Ok(()));
         let failed = prober.probe(&tcp, &plain, &target(&closed, None)).await;

@@ -156,11 +156,21 @@ match = { hosts = ["www.example.com"] }
 files = { root = "dist", index = ["index.html"], fallback = "/index.html", precompressed = false }
 response_headers = { set = { "Cache-Control" = "no-cache" } }
 
-# Targets are IP addresses or host names, with a port. Host names are resolved on every change
-# and every 30 seconds after; each of their addresses becomes a target with the weight of the
-# name. A change with a name that does not resolve is rejected.
+# Several upstreams can share the requests of a route by weight, for example to try a new version
+# on a few of them. Requests with the same split_key ("client_ip", "uri", { header = "..." } or
+# { cookie = "..." }) stay on one side, also when the first upstream gets a larger share.
+[routes.shop]
+match = { hosts = ["shop.example.com"] }
+split = [{ upstream = "payments", weight = 5 }, { upstream = "app", weight = 95 }]
+split_key = { cookie = "session" }       # default: every request on its own
+
+# Targets are IP addresses or host names with a port, or Unix sockets, such as
+# "unix:/run/app.sock". Host names are resolved on every change and every 30 seconds after; each of
+# their addresses becomes a target with the settings of the name. A change with a name that does
+# not resolve is rejected. A target takes concurrency_limit requests at once, if set, and a
+# backup only those that no other target can take.
 [upstreams.app]
-targets = ["127.0.0.1:3000", { address = "localhost:3001", weight = 2 }]
+targets = ["127.0.0.1:3000", { address = "localhost:3001", weight = 2, concurrency_limit = 200 }, { address = "127.0.0.1:3009", backup = true }]
 balance = "round_robin"                  # default; or random, least_conn, consistent_hash
 # hash_key = { cookie = "session" }      # consistent_hash only: "client_ip" (default), "uri",
                                          # { header = "X-User" } or { cookie = "..." }; requests
@@ -171,6 +181,9 @@ retries = 1                              # default; other targets tried when con
 retry_on_reset = false                   # default; true: also idempotent requests, such as GET,
                                          # whose new connection the target closed or reset before
                                          # answering, as when it exits; they may run twice
+retry_on_status = [502, 503]             # default none: also idempotent requests that a target
+                                         # answers with one of these
+# bind = ["192.0.2.10", "192.0.2.11"]    # addresses of this machine to connect from, in turn
 # Probe every target, and new ones before they get requests; kind "tcp" only connects.
 health_check = { kind = "http", path = "/healthz", interval = "5s", timeout = "2s", healthy = 2, unhealthy = 3 }
 # Off unless set: a target whose requests fail max_fails times within fail_timeout gets none for

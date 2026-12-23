@@ -13,12 +13,25 @@ use super::{HeaderName, HeaderValue, Name, Template, TextRegex};
 pub enum Action<'a> {
     /// Forward it to this upstream.
     Upstream(&'a Name),
+    /// Forward it to one of these upstreams.
+    Split(&'a [SplitPart]),
     /// Send the client elsewhere.
     Redirect(&'a Redirect),
     /// Answer it with a fixed response.
     Respond(&'a Respond),
     /// Answer it with a file from a directory.
     Files(&'a Files),
+}
+
+/// An upstream that shares the requests of a route with others.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SplitPart {
+    /// The upstream.
+    pub upstream: Name,
+    /// Its share of the requests relative to the others; 0 for none.
+    pub weight: u32,
 }
 
 /// An answer that sends the client elsewhere.

@@ -1,8 +1,8 @@
 //! Upstreams: the servers that requests are balanced over.
 
 use std::fmt;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::de::value::MapAccessDeserializer;
@@ -30,7 +30,7 @@ pub struct Upstream {
     pub timeouts: Timeouts,
     /// How many other targets a request tries when it cannot connect, from 0 to
     /// [`Upstream::MAX_RETRIES`]. A request that reached a target is not sent to another one,
-    /// unless `retry_on_reset` allows it. Default: 1.
+    /// unless `retry_on_reset` or `retry_on_status` allows it. Default: 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
     /// Also send a request to another target, within `retries`, when the connection opened for
@@ -41,6 +41,16 @@ pub struct Upstream {
     /// to another target. Default: `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_on_reset: Option<bool>,
+    /// Also send a request to another target, within `retries`, when a target answers with one of
+    /// these statuses, such as `[502, 503, 504]`: for idempotent methods, and only while the
+    /// request body can be sent again. The answer of the last target goes to the client,
+    /// whatever its status. Default: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_on_status: Vec<u16>,
+    /// Addresses of this machine to connect from, used in turn: to go out through one of
+    /// several, or to have more ports than one address has. Default: the system chooses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bind: Vec<IpAddr>,
     /// The protocol spoken with the targets. Default: `"h1"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<UpstreamProtocol>,
@@ -376,8 +386,8 @@ impl RouteTimeouts {
     }
 }
 
-/// A server of an upstream. Written as its address, such as `"10.0.0.1:8080"` or
-/// `"api.internal:8080"`, or as a table with a weight, such as
+/// A server of an upstream. Written as its address, such as `"10.0.0.1:8080"`,
+/// `"api.internal:8080"` or `"unix:/run/app.sock"`, or as a table with more settings, such as
 /// `{ address = "10.0.0.1:8080", weight = 2 }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -385,6 +395,12 @@ pub struct Target {
     pub address: TargetAddress,
     /// Share of the requests relative to the other targets, from 1 to [`Target::MAX_WEIGHT`].
     pub weight: u32,
+    /// Whether the target only gets requests that no other target can take, as when all of them
+    /// are unhealthy or at their limit.
+    pub backup: bool,
+    /// The most requests in progress at the target at once, if limited. When every target is at
+    /// its limit, requests get 503.
+    pub concurrency_limit: Option<u32>,
 }
 
 impl Target {
@@ -394,18 +410,20 @@ impl Target {
     /// bounded.
     pub const MAX_WEIGHT: u32 = 256;
 
-    /// A target with the default weight.
+    /// A target with the default settings.
     pub fn new(address: TargetAddress) -> Self {
         Self {
             address,
             weight: Self::DEFAULT_WEIGHT,
+            backup: false,
+            concurrency_limit: None,
         }
     }
 }
 
-/// Where a target is: an IP address and a port, or a host name and a port. Host names are
-/// resolved when the configuration is applied and every 30 seconds after; each of their
-/// addresses becomes a target with the weight of the name.
+/// Where a target is: an IP address and a port, a host name and a port, or a Unix socket. Host
+/// names are resolved when the configuration is applied and every 30 seconds after; each of
+/// their addresses becomes a target with the settings of the name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TargetAddress {
     /// An IP address and a port.
@@ -417,6 +435,8 @@ pub enum TargetAddress {
         /// The port.
         port: u16,
     },
+    /// The absolute path of a Unix socket, written after `unix:`.
+    Unix(PathBuf),
 }
 
 impl From<SocketAddr> for TargetAddress {
@@ -429,12 +449,20 @@ impl From<SocketAddr> for TargetAddress {
 impl FromStr for TargetAddress {
     type Err = InvalidTargetAddress;
 
-    /// Parses `ip:port`, `[ipv6]:port` or `host:port`.
+    /// Parses `ip:port`, `[ipv6]:port`, `host:port` or `unix:/path`.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         if let Ok(address) = text.parse() {
             return Ok(Self::Ip(address));
         }
         let invalid = || InvalidTargetAddress(text.to_owned());
+        if let Some(path) = text.strip_prefix("unix:") {
+            // Quotes and backslashes would need escaping in logs and metrics.
+            let plain = |b: u8| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\');
+            if !Path::new(path).is_absolute() || !path.bytes().all(plain) {
+                return Err(invalid());
+            }
+            return Ok(Self::Unix(path.into()));
+        }
         let (host, port) = text.rsplit_once(':').ok_or_else(invalid)?;
         let port = port.parse().map_err(|_| invalid())?;
         if !is_host_name(host) {
@@ -453,6 +481,7 @@ impl fmt::Display for TargetAddress {
         match self {
             Self::Ip(address) => address.fmt(f),
             Self::Name { host, port } => write!(f, "{host}:{port}"),
+            Self::Unix(path) => write!(f, "unix:{}", path.display()),
         }
     }
 }
@@ -492,7 +521,8 @@ pub(crate) fn is_host_name(host: &str) -> bool {
             .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A target address that is neither an IP address with a port nor a host name with a port.
+/// A target address that is neither an IP address with a port, a host name with a port nor the
+/// absolute path of a Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidTargetAddress(String);
 
@@ -502,7 +532,8 @@ impl fmt::Display for InvalidTargetAddress {
         write!(
             f,
             "invalid address {:?}, expected an IP address or a host name with a port, such as \
-             \"10.0.0.1:8080\" or \"api.internal:8080\"",
+             \"10.0.0.1:8080\" or \"api.internal:8080\", or a Unix socket such as \
+             \"unix:/run/app.sock\"",
             self.0
         )
     }
@@ -517,8 +548,14 @@ struct TargetTable {
     /// Address of the server.
     address: TargetAddress,
     /// Share of the requests.
-    #[serde(default = "default_weight")]
+    #[serde(default = "default_weight", skip_serializing_if = "is_default_weight")]
     weight: u32,
+    /// Whether the target is in reserve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    backup: bool,
+    /// The most requests in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concurrency_limit: Option<u32>,
 }
 
 /// Weight of a table without one.
@@ -526,18 +563,28 @@ fn default_weight() -> u32 {
     Target::DEFAULT_WEIGHT
 }
 
+/// Whether a weight is the default one, which is not written out.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature that serde asks for"
+)]
+fn is_default_weight(weight: &u32) -> bool {
+    *weight == Target::DEFAULT_WEIGHT
+}
+
 impl Serialize for Target {
-    /// Writes the address alone when the weight is the default, the table otherwise.
+    /// Writes the address alone when the other settings are the defaults, the table otherwise.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.weight == Self::DEFAULT_WEIGHT {
-            self.address.serialize(serializer)
-        } else {
-            TargetTable {
-                address: self.address.clone(),
-                weight: self.weight,
-            }
-            .serialize(serializer)
+        if *self == Self::new(self.address.clone()) {
+            return self.address.serialize(serializer);
         }
+        TargetTable {
+            address: self.address.clone(),
+            weight: self.weight,
+            backup: self.backup,
+            concurrency_limit: self.concurrency_limit,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -556,7 +603,9 @@ impl<'de> Visitor<'de> for TargetVisitor {
 
     /// Describes both forms for error messages.
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an address such as \"10.0.0.1:8080\", or a table with address and weight")
+        f.write_str(
+            "an address such as \"10.0.0.1:8080\", or a table with address and more settings",
+        )
     }
 
     /// The address form.
@@ -570,6 +619,8 @@ impl<'de> Visitor<'de> for TargetVisitor {
         Ok(Target {
             address: table.address,
             weight: table.weight,
+            backup: table.backup,
+            concurrency_limit: table.concurrency_limit,
         })
     }
 }
@@ -584,7 +635,7 @@ impl schemars::JsonSchema for Target {
     /// Either form; keep the weight bounds in sync with `Target`.
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "A server of an upstream: its address, such as \"10.0.0.1:8080\" or \"api.internal:8080\", or a table with a weight. Host names are resolved when the configuration is applied and every 30 seconds after.",
+            "description": "A server of an upstream: its address, such as \"10.0.0.1:8080\", \"api.internal:8080\" or \"unix:/run/app.sock\", or a table with more settings. Host names are resolved when the configuration is applied and every 30 seconds after.",
             "anyOf": [
                 { "type": "string" },
                 {
@@ -600,6 +651,16 @@ impl schemars::JsonSchema for Target {
                             "minimum": 1,
                             "maximum": Target::MAX_WEIGHT,
                             "default": Target::DEFAULT_WEIGHT
+                        },
+                        "backup": {
+                            "description": "Give the target only the requests that no other target can take, as when all of them are unhealthy or at their limit.",
+                            "type": "boolean",
+                            "default": false
+                        },
+                        "concurrency_limit": {
+                            "description": "The most requests in progress at the target at once. When every target is at its limit, requests get 503.",
+                            "type": "integer",
+                            "minimum": 1
                         }
                     },
                     "required": ["address"],
@@ -636,8 +697,8 @@ mod tests {
             [
                 target("10.0.0.1:80"),
                 Target {
-                    address: "[::1]:8080".parse().unwrap(),
-                    weight: 3
+                    weight: 3,
+                    ..target("[::1]:8080")
                 },
                 target("10.0.0.2:80"),
             ]
@@ -651,8 +712,13 @@ mod tests {
             targets: vec![
                 target("10.0.0.1:80"),
                 Target {
-                    address: "api.internal:80".parse().unwrap(),
                     weight: 2,
+                    ..target("api.internal:80")
+                },
+                Target {
+                    backup: true,
+                    concurrency_limit: Some(20),
+                    ..target("unix:/run/app.sock")
                 },
             ],
             ..Upstream::default()
@@ -660,7 +726,7 @@ mod tests {
         let json = serde_json::to_string(&upstream).unwrap();
         assert_eq!(
             json,
-            r#"{"targets":["10.0.0.1:80",{"address":"api.internal:80","weight":2}]}"#
+            r#"{"targets":["10.0.0.1:80",{"address":"api.internal:80","weight":2},{"address":"unix:/run/app.sock","backup":true,"concurrency_limit":20}]}"#
         );
         assert_eq!(serde_json::from_str::<Upstream>(&json).unwrap(), upstream);
         let toml = toml::to_string(&upstream).unwrap();
@@ -679,7 +745,15 @@ mod tests {
             })
         );
         assert!("my_service:80".parse::<TargetAddress>().is_ok());
+        assert_eq!(
+            "unix:/run/app.sock".parse::<TargetAddress>(),
+            Ok(TargetAddress::Unix("/run/app.sock".into()))
+        );
         for text in [
+            "unix:",
+            "unix:run/app.sock",
+            "unix:/run/my app.sock",
+            "unix:/run/\"app\".sock",
             "backend",
             "backend:",
             "backend:http",
@@ -708,9 +782,9 @@ mod tests {
         let error = targets(r#"targets = [{ address = "10.0.0.1", weight = 2 }]"#).unwrap_err();
         assert!(error.message().contains("invalid address"), "{error}");
         let error =
-            targets(r#"targets = [{ address = "10.0.0.1:80", backup = true }]"#).unwrap_err();
+            targets(r#"targets = [{ address = "10.0.0.1:80", reserve = true }]"#).unwrap_err();
         assert!(
-            error.message().contains("unknown field `backup`"),
+            error.message().contains("unknown field `reserve`"),
             "{error}"
         );
         let error = targets("targets = [80]").unwrap_err();
@@ -804,6 +878,8 @@ mod tests {
             timeouts = { connect = "2s", idle = "5m" }
             retries = 0
             retry_on_reset = true
+            retry_on_status = [502, 503]
+            bind = ["192.0.2.1", "::1"]
         "#;
         let upstream: Upstream = toml::from_str(text).unwrap();
         assert_eq!(upstream.balance(), Balance::ConsistentHash);
@@ -813,6 +889,8 @@ mod tests {
         assert_eq!(upstream.timeouts.idle(), Duration::from_secs(300));
         assert_eq!(upstream.retries(), 0);
         assert!(upstream.retry_on_reset());
+        assert_eq!(upstream.retry_on_status, [502, 503]);
+        assert_eq!(upstream.bind.len(), 2);
         let toml = toml::to_string(&upstream).unwrap();
         assert_eq!(toml::from_str::<Upstream>(&toml).unwrap(), upstream);
         let json = serde_json::to_string(&upstream).unwrap();

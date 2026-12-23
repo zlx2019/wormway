@@ -2,6 +2,7 @@
 //! the request to the upstream of the route or answers it, with the changes the route asks for.
 
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -33,7 +34,7 @@ use crate::snapshot::GatewaySnapshot;
 use crate::stats;
 use crate::telemetry::{self, RequestMetrics};
 use crate::template::Facts;
-use crate::upstream::{CompiledUpstream, Inflight};
+use crate::upstream::{CompiledUpstream, Inflight, Picked};
 
 /// Where HTTP-01 challenges of ACME ask for the answer to a token.
 const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
@@ -75,16 +76,20 @@ pub(crate) struct RequestContext {
     snapshot: Arc<GatewaySnapshot>,
     /// Route of the request, once found.
     route: Option<Arc<CompiledRoute>>,
+    /// The upstream that the request goes to, if its route forwards requests.
+    upstream: Option<Arc<CompiledUpstream>>,
     /// ID of the request, sent to the upstream as `X-Request-Id`.
     request_id: RequestId,
     /// Targets the request went to, the current one last.
     tried: Vec<Backend>,
     /// Target of the next attempt, picked when an attempt failed.
-    next: Option<Backend>,
+    next: Option<Picked>,
     /// Attempts made at other targets after an attempt failed.
     retries: u32,
-    /// The request counted at its target, for upstreams balanced by requests in progress.
+    /// The request counted at its target, for upstreams that count the requests in progress.
     inflight: Option<Inflight>,
+    /// Whether the answer of the current target gives way to that of the next one.
+    passed_over: bool,
     /// Whether the current target sent its response header.
     answered: bool,
     /// Whether the metrics counted the current attempt already: one that failed to connect.
@@ -176,11 +181,13 @@ impl ProxyHttp for Proxy {
             upstream_duration: None,
             snapshot: self.snapshot.load_full(),
             route: None,
+            upstream: None,
             request_id: RequestId::new(),
             tried: Vec::new(),
             next: None,
             retries: 0,
             inflight: None,
+            passed_over: false,
             answered: false,
             counted: false,
             challenge: None,
@@ -218,7 +225,16 @@ impl ProxyHttp for Proxy {
             }
         }
         ctx.route = self.find_route(session.req_header(), &ctx.client, &ctx.snapshot);
-        if ctx.route.as_ref().is_some_and(|route| route.compress) {
+        let Some(route) = &ctx.route else {
+            return Ok(());
+        };
+        ctx.upstream = route
+            .upstream(|key| match key {
+                Some(key) => stable_hash(&key_value(session.req_header(), &ctx.client, key)),
+                None => ctx.request_id.number(),
+            })
+            .cloned();
+        if route.compress {
             compress::enable(session);
         }
         Ok(())
@@ -255,7 +271,7 @@ impl ProxyHttp for Proxy {
             return Ok(true);
         }
         match &route.handler {
-            Handler::Upstream(_) => return Ok(false),
+            Handler::Upstream(_) | Handler::Split(_) => return Ok(false),
             Handler::Redirect(target) => {
                 let facts = self.facts(ctx);
                 match target.location(session.req_header(), &facts) {
@@ -311,29 +327,29 @@ impl ProxyHttp for Proxy {
         session: &mut Session,
         ctx: &mut RequestContext,
     ) -> pingora::Result<Box<HttpPeer>> {
-        let route = ctx
-            .route
-            .clone()
-            .ok_or_else(|| Error::explain(ErrorType::InternalError, "request without route"))?;
-        let upstream = route
-            .upstream()
-            .ok_or_else(|| Error::explain(ErrorType::InternalError, "request without upstream"))?;
-        let target = match ctx.next.take() {
-            Some(target) => target,
+        let (Some(route), Some(upstream)) = (&ctx.route, &ctx.upstream) else {
+            return Err(Error::explain(
+                ErrorType::InternalError,
+                "request without upstream",
+            ));
+        };
+        let picked = match ctx.next.take() {
+            Some(picked) => picked,
             None => upstream
                 .runtime
                 .select(&selection_key(session, ctx, upstream), |_| true)
                 .ok_or_else(|| Error::explain(HTTPStatus(503), "no target available"))?,
         };
-        ctx.inflight = upstream.runtime.track(&target);
         ctx.answered = false;
         ctx.counted = false;
+        ctx.passed_over = false;
         // One reading of the clock for both.
         let now = Instant::now();
         ctx.upstream_started.get_or_insert(now);
         ctx.attempt_started = Some(now);
-        let peer = upstream.peer(&target, &route.timeouts)?;
-        ctx.tried.push(target);
+        let peer = upstream.peer(&picked.target, &route.timeouts)?;
+        ctx.inflight = picked.inflight;
+        ctx.tried.push(picked.target);
         Ok(Box::new(peer))
     }
 
@@ -347,13 +363,7 @@ impl ProxyHttp for Proxy {
         ctx: &mut RequestContext,
         mut e: Box<Error>,
     ) -> Box<Error> {
-        let Some(route) = ctx.route.clone() else {
-            return e;
-        };
-        let Some(upstream) = route.upstream() else {
-            return e;
-        };
-        let Some(target) = ctx.tried.last() else {
+        let (Some(upstream), Some(target)) = (ctx.upstream.clone(), ctx.tried.last()) else {
             return e;
         };
         upstream.runtime.failed(target, &e);
@@ -364,12 +374,12 @@ impl ProxyHttp for Proxy {
         }
         tracing::debug!(
             listener = %self.listener,
-            route = %route.name,
+            upstream = %upstream.name(),
             target = %target.addr,
             "cannot connect: {}; trying another target",
             describe(&e)
         );
-        if pick_another(session, ctx, upstream) {
+        if pick_another(session, ctx, &upstream) {
             e.set_retry(true);
         }
         e
@@ -393,28 +403,32 @@ impl ProxyHttp for Proxy {
             // Not a failure: the error page is the answer.
             return e;
         }
+        if ctx.passed_over {
+            let mut e = e;
+            e.set_retry(true);
+            return e;
+        }
         let mut e = e.more_context(format!("Peer: {peer}"));
         let stale = client_reused && e.retry == RetryType::ReusedOnly;
         let reset = !client_reused && !ctx.answered && dropped(&e);
         if !stale
             && !ctx.answered
             && *e.esource() == ErrorSource::Upstream
-            && let (Some(route), Some(target)) = (&ctx.route, ctx.tried.last())
-            && let Some(upstream) = route.upstream()
+            && let (Some(upstream), Some(target)) = (&ctx.upstream, ctx.tried.last())
         {
             upstream.runtime.failed(target, &e);
         }
-        if session.response_written().is_some()
-            || !session.req_header().method.is_idempotent()
-            || session.as_ref().retry_buffer_truncated()
-        {
+        if !repeatable(session) {
             e.set_retry(false);
         } else if reset && self.retry_reset(session, ctx, &e) {
             e.set_retry(true);
         } else {
             e.retry.decide_reuse(client_reused);
             if e.retry() {
-                ctx.next = ctx.tried.last().cloned();
+                ctx.next = ctx.tried.last().cloned().map(|target| Picked {
+                    target,
+                    inflight: ctx.inflight.take(),
+                });
             }
         }
         e
@@ -445,8 +459,9 @@ impl ProxyHttp for Proxy {
 
     /// Notes that the target answered, for the passive health checks as well, unless with an
     /// interim response. `101 Switching Protocols` is the last response of an upgraded
-    /// connection, not an interim one. An error that an error page takes the place of ends the
-    /// exchange here if [`Proxy::response_body_filter`] cannot put the page in.
+    /// connection, not an interim one. The exchange ends here if the upstream retries requests
+    /// with such a status and there is another target, or if an error page takes the place of
+    /// the answer and [`Proxy::response_body_filter`] cannot put it in.
     async fn upstream_response_filter(
         &self,
         session: &mut Session,
@@ -457,9 +472,14 @@ impl ProxyHttp for Proxy {
         if !status.is_informational() || status == StatusCode::SWITCHING_PROTOCOLS {
             ctx.answered = true;
             ctx.upstream_duration = ctx.upstream_started.map(|started| started.elapsed());
-            if let (Some(route), Some(target), Some(sent)) =
-                (&ctx.route, ctx.tried.last(), ctx.attempt_started)
-                && let Some(upstream) = route.upstream()
+            if self.pass_over(session, status.as_u16(), ctx) {
+                return Err(Error::explain(
+                    HTTPStatus(status.as_u16()),
+                    "answered by another target",
+                ));
+            }
+            if let (Some(upstream), Some(target), Some(sent)) =
+                (&ctx.upstream, ctx.tried.last(), ctx.attempt_started)
             {
                 upstream.runtime.passed(target, sent);
             }
@@ -506,7 +526,7 @@ impl ProxyHttp for Proxy {
         }
         if !ctx.counted
             && !ctx.tried.is_empty()
-            && let Some(upstream) = route.and_then(|route| route.upstream())
+            && let Some(upstream) = &ctx.upstream
         {
             upstream.attempts.record(attempt_result(error));
         }
@@ -680,13 +700,7 @@ impl Proxy {
     /// response header with `e`, if the upstream has `retry_on_reset` and retries and targets
     /// left. Counts the failed attempt in the metrics then, since the request goes on.
     fn retry_reset(&self, session: &Session, ctx: &mut RequestContext, e: &Error) -> bool {
-        let Some(route) = ctx.route.clone() else {
-            return false;
-        };
-        let Some(upstream) = route.upstream() else {
-            return false;
-        };
-        let Some(target) = ctx.tried.last() else {
+        let (Some(upstream), Some(target)) = (ctx.upstream.clone(), ctx.tried.last()) else {
             return false;
         };
         if !upstream.retry_on_reset() || ctx.retries >= upstream.retries() {
@@ -694,16 +708,50 @@ impl Proxy {
         }
         tracing::debug!(
             listener = %self.listener,
-            route = %route.name,
+            upstream = %upstream.name(),
             target = %target.addr,
             "connection closed before the response: {}; trying another target",
             describe(e)
         );
-        if !pick_another(session, ctx, upstream) {
+        if !pick_another(session, ctx, &upstream) {
             return false;
         }
         upstream.attempts.record(attempt_result(Some(e)));
         ctx.counted = true;
+        true
+    }
+
+    /// Picks another target for a request that the current one answered with `status`, if the
+    /// upstream retries that status, the request can be sent again, and retries and targets are
+    /// left. The answer counts as a failure of the target then, for the passive health checks
+    /// and the metrics.
+    fn pass_over(&self, session: &Session, status: u16, ctx: &mut RequestContext) -> bool {
+        let Some(upstream) = ctx.upstream.clone() else {
+            return false;
+        };
+        if !upstream.retries_status(status)
+            || ctx.retries >= upstream.retries()
+            || !repeatable(session)
+        {
+            return false;
+        }
+        let answered = ctx.tried.last().cloned();
+        if !pick_another(session, ctx, &upstream) {
+            return false;
+        }
+        if let Some(target) = answered {
+            tracing::debug!(
+                listener = %self.listener,
+                upstream = %upstream.name(),
+                target = %target.addr,
+                "answered with status {status}; trying another target"
+            );
+            let error = Error::new(HTTPStatus(status));
+            upstream.runtime.failed(&target, &error);
+        }
+        upstream.attempts.record("error");
+        ctx.counted = true;
+        ctx.passed_over = true;
         true
     }
 
@@ -722,8 +770,11 @@ impl Proxy {
             );
             return;
         }
-        let upstream = ctx.route.as_ref().and_then(|route| route.upstream());
-        let upstream = OrDash(upstream.map(|upstream| upstream.name().as_str()));
+        let upstream = ctx
+            .upstream
+            .as_ref()
+            .map(|upstream| upstream.name().as_str());
+        let upstream = OrDash(upstream);
         let target = ctx.tried.last().map(|target| target.addr.to_string());
         let target = OrDash(target.as_deref());
         let reason = describe(error);
@@ -782,15 +833,10 @@ impl Proxy {
             listener: self.listener.clone(),
             route: ctx.route.as_ref().map(|route| route.name.clone()),
             upstream: ctx
-                .route
+                .upstream
                 .as_ref()
-                .and_then(|route| route.upstream())
                 .map(|upstream| upstream.name().clone()),
-            target: ctx
-                .tried
-                .last()
-                .and_then(|target| target.addr.as_inet())
-                .copied(),
+            target: ctx.tried.last().map(|target| target.addr.clone()),
             upstream_duration: ctx.upstream_duration,
             consumer: ctx.consumer.clone(),
             request_id: ctx.request_id.as_str().to_owned(),
@@ -1084,9 +1130,9 @@ fn count_traffic(ctx: &RequestContext, status: u16, duration: Duration) {
     ctx.snapshot.all.record(second, error, Some(duration));
     if let Some(route) = &ctx.route {
         route.stats.record(second, error, Some(duration));
-        if let Some(upstream) = route.upstream() {
-            upstream.stats.record(second, error, ctx.upstream_duration);
-        }
+    }
+    if let Some(upstream) = &ctx.upstream {
+        upstream.stats.record(second, error, ctx.upstream_duration);
     }
 }
 
@@ -1145,13 +1191,25 @@ fn dropped(e: &Error) -> bool {
                 .is_some_and(|error| error.raw_os_error().is_some())
 }
 
-/// Returns what consistent hashing hashes for a request to `upstream`: its key, or the client
-/// IP address when the request does not have the key. Empty for other ways of balancing.
+/// Whether the request of `session` can be sent to an upstream again: its method is idempotent,
+/// its body is still there, and no response has started.
+fn repeatable(session: &Session) -> bool {
+    session.response_written().is_none()
+        && session.req_header().method.is_idempotent()
+        && !session.as_ref().retry_buffer_truncated()
+}
+
+/// Returns what consistent hashing hashes for a request to `upstream`; empty for other ways of
+/// balancing.
 fn selection_key(session: &Session, ctx: &RequestContext, upstream: &CompiledUpstream) -> Vec<u8> {
-    let Some(key) = upstream.hash_key() else {
-        return Vec::new();
-    };
-    let request = session.req_header();
+    upstream.hash_key().map_or_else(Vec::new, |key| {
+        key_value(session.req_header(), &ctx.client, key)
+    })
+}
+
+/// Returns the value of `key` in `request`, sent by `client`, or the IP address of the client
+/// when the request does not have the key.
+fn key_value(request: &RequestHeader, client: &Client, key: &HashKey) -> Vec<u8> {
     let found = match key {
         HashKey::ClientIp => None,
         HashKey::Uri => Some(request::target(request)),
@@ -1163,11 +1221,18 @@ fn selection_key(session: &Session, ctx: &RequestContext, upstream: &CompiledUps
     };
     match found {
         Some(key) => key.to_vec(),
-        None => ctx.client.ip.map_or_else(Vec::new, |ip| match ip {
+        None => client.ip.map_or_else(Vec::new, |ip| match ip {
             IpAddr::V4(ip) => ip.octets().to_vec(),
             IpAddr::V6(ip) => ip.octets().to_vec(),
         }),
     }
+}
+
+/// Hashes `key` the same way every time, also after a restart.
+fn stable_hash(key: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Returns the address that the connection of a request comes from: that of the client, or of a

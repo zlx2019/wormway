@@ -5,15 +5,18 @@
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant, SystemTime};
 
+use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
 use wormway_core::config::{AccessLogFormat, AccessLogSettings, Name};
 use wormway_core::time::{Fraction, LogTime};
+
+use crate::upstream::display;
 
 /// Lines that may wait for the writer; more are dropped and counted.
 const QUEUE: usize = 8192;
@@ -143,7 +146,7 @@ pub(crate) struct Record {
     /// The upstream of the route, if it has one.
     pub(crate) upstream: Option<Name>,
     /// The last target the request went to.
-    pub(crate) target: Option<SocketAddr>,
+    pub(crate) target: Option<PeerAddr>,
     /// From choosing the first target to the response header of the last one.
     pub(crate) upstream_duration: Option<Duration>,
     /// The consumer that the authentication of the route found.
@@ -189,10 +192,7 @@ impl Record {
         object.string("listener", Some(self.listener.as_str()));
         object.string("route", self.route.as_ref().map(Name::as_str));
         object.string("upstream", self.upstream.as_ref().map(Name::as_str));
-        object.string(
-            "target",
-            self.target.map(|target| target.to_string()).as_deref(),
-        );
+        object.string("target", self.target.as_ref().map(display).as_deref());
         object.seconds("upstream_duration", self.upstream_duration);
         object.string("consumer", self.consumer.as_deref());
         object.string("request_id", Some(&self.request_id));
@@ -526,7 +526,7 @@ mod tests {
             listener: "web".parse().unwrap(),
             route: Some("api".parse().unwrap()),
             upstream: Some("app".parse().unwrap()),
-            target: Some("10.0.0.1:80".parse().unwrap()),
+            target: Some(PeerAddr::Inet("10.0.0.1:80".parse().unwrap())),
             upstream_duration: Some(Duration::from_micros(1_200)),
             consumer: Some("alice".to_owned()),
             request_id: "0123abcd".to_owned(),

@@ -31,6 +31,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Switch } from "@/components/ui/switch"
+import { KeySetting } from "@/forms/upstream"
 import type { Json, JsonObject } from "@/lib/api"
 import { isObject, without } from "@/lib/draft"
 
@@ -461,16 +462,23 @@ function ActionSetting() {
         ? "respond"
         : "files" in draft
           ? "files"
-          : "upstream"
+          : "split" in draft
+            ? "split"
+            : "upstream"
   /** Switches to another action, leaving out the settings of the others. */
   function choose(next: string) {
     update((current) => {
       const rest = without(current, [
         "upstream",
+        "split",
+        "split_key",
         "redirect",
         "respond",
         "files",
       ])
+      if (next === "split") {
+        return { ...rest, split: [] }
+      }
       if (next === "redirect") {
         return { ...rest, redirect: { to: "https://{host}{uri}" } }
       }
@@ -490,6 +498,7 @@ function ActionSetting() {
         value={action}
         options={[
           { value: "upstream", label: t("routes.toUpstream") },
+          { value: "split", label: t("routes.toSplit") },
           { value: "redirect", label: t("routes.redirect") },
           { value: "respond", label: t("routes.respond") },
           { value: "files", label: t("routes.files") },
@@ -503,6 +512,57 @@ function ActionSetting() {
           options={upstreams.map((name) => ({ value: name, label: name }))}
           fallback={t("form.choose")}
         />
+      )}
+      {action === "split" && (
+        <>
+          <RowsSetting
+            path="split"
+            label={t("routes.split")}
+            hint={t("routes.splitHint")}
+            fresh={{ upstream: upstreams[0] ?? "", weight: 1 }}
+            keep={true}
+            render={(item, change, readOnly) => {
+              const part = isObject(item) ? item : {}
+              return (
+                <>
+                  <NativeSelect
+                    value={String(part.upstream ?? "")}
+                    className="w-full"
+                    disabled={readOnly}
+                    aria-label={t("routes.upstream")}
+                    onChange={(event) =>
+                      change({ ...part, upstream: event.target.value })
+                    }
+                  >
+                    {[
+                      ...new Set([...upstreams, String(part.upstream ?? "")]),
+                    ].map((name) => (
+                      <NativeSelectOption key={name} value={name}>
+                        {name}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <Input
+                    type="number"
+                    value={typeof part.weight === "number" ? part.weight : ""}
+                    className="w-24 shrink-0"
+                    disabled={readOnly}
+                    aria-label={t("upstreams.weight")}
+                    onChange={(event) =>
+                      change({ ...part, weight: Number(event.target.value) })
+                    }
+                  />
+                </>
+              )
+            }}
+          />
+          <KeySetting
+            path="split_key"
+            label={t("routes.splitKey")}
+            hint={t("routes.splitKeyHint")}
+            none={t("routes.splitKeyNone")}
+          />
+        </>
       )}
       {action === "redirect" && (
         <>
