@@ -27,6 +27,7 @@ The latest results are in [RESULTS.md](RESULTS.md).
 |---|---|
 | `bench.py` | Builds Wormway once per allocator and once for profiling, runs the scenarios against Wormway and Nginx, and summarizes the results as Markdown tables. Linux only; the Python standard library only. |
 | `env.sh` | Prints the environment of a run. |
+| `load/` | `wormway-load`, which loads what oha cannot: listeners for datagrams, and proxies for SOCKS5 and HTTP. It works as oha does, at a fixed rate and with latencies from when each exchange was due, and `bench.py build` builds it. |
 | `load.sh URL RATE [DURATION] [CONNECTIONS]` | Warms up, then sends HTTP requests to `URL` at `RATE` per second with [oha](https://github.com/hatoo/oha), and saves the latency report and the environment in `results/`. For a quick look at one setup. |
 
 `results/` is not committed.
@@ -52,9 +53,18 @@ sets the headers that Wormway tells every upstream about the client with: `X-Rea
 | 9 | Where the CPU time goes, with `perf`: counters per request, then sampled call stacks | 10000 per second as in scenario 1, with one thread or worker and with one per CPU; skipped without `perf` |
 | 10 | Memory of 10000 idle keep-alive connections, each after one request | resident memory before and while they are held |
 | 11 | Files from a directory: a page of 2 KiB, then 1 MiB | the rates of scenarios 1 and 4 |
+| 12 | Connections passed on to the upstream as they are (`stream` of Nginx): requests over kept ones, then a connection for each, then 1 MiB | rates from 5000 to 60000, from 500 to 10000 and from 50 to 1600 per second |
+| 13 | Datagrams of 64 bytes passed on, and their answers back: 64 clients that go on, then one for each datagram, as with DNS | rates from 5000 to 100000 and from 1000 to 40000 per second |
+| 14 | Wormway alone as a proxy whose clients sign in: setting up tunnels with SOCKS5 and with HTTP, exchanges of 64 bytes and of 1 MiB through kept ones, datagrams with SOCKS5, and plain HTTP requests | rates up to 10000 tunnels, 100000 exchanges and 40000 requests per second |
+| 15 | Memory of 10000 idle connections that are passed on | resident memory before and while they are held |
 
 A rate ladder stops at the first rate where the proxy falls more than 10% behind, p99 passes
 50 ms, or more than 1% of the requests fail.
+
+In scenarios 13 and 14, `wormway-load` is the server at the other end as well: it sends datagrams
+back, and over connections as many bytes as it is asked for. For datagrams, both proxies ask the
+system for the same room, 4 MiB, of which it gives as much as `net.core.rmem_max` allows, and Nginx
+listens with `reuseport`, without which it does not keep the datagrams of a client together.
 
 Then Wormway alone, against its defaults: the system and mimalloc allocators on scenarios 1,
 4, 5 and 10; a backlog of 128 on scenario 3; the default pool of idle upstream connections against a
@@ -83,7 +93,8 @@ caller; the stack above that is whole.
 ## On a Debian or Ubuntu server
 
 Install the build tools, cmake included (Pingora builds zlib-ng with it), and Nginx from
-nginx.org, for its current stable version, then stop the service it starts: `bench.py` starts its
+nginx.org, for its current stable version (scenarios 12, 13 and 15 need its `stream` module, which
+those of the distributions have in a package of its own), then stop the service it starts: `bench.py` starts its
 own instances.
 
 ```sh
@@ -117,8 +128,8 @@ The kernel lowers `kernel.perf_event_max_sample_rate` when taking samples holds 
 stack copies of DWARF unwinding do, and keeps it low until the next reboot; `env.sh` prints it.
 `sudo sysctl kernel.perf_event_max_sample_rate=100000` restores the default.
 
-Build Wormway once per allocator, and once more with frame pointers for scenario 9, into
-`target/bench/`. The release profile links the whole program at once, which needs more than
+Build Wormway once per allocator, once more with frame pointers for scenario 9, and the load tool,
+into `target/bench/`. The release profile links the whole program at once, which needs more than
 2 GB of memory: on smaller machines, add a swap file for
 the build, and remove it before measuring, so that swapping does not distort the memory figures.
 `build` links with `-z separate-code`: perf cannot unwind the stacks of Wormway in the default

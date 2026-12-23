@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -28,6 +30,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,9 +65,14 @@ UPSTREAM_TLS_PORT = 18443  # the upstream, HTTP/2 over TLS
 SECOND_UPSTREAM_PORT = 18082  # a second upstream, for scenario 6
 STATUS_PORT = 18089  # stub_status of the upstream
 WS_PORT = 18090  # the WebSocket upstream of scenario 5
+TCP_PORT = 8081  # the proxy under test, passing connections on to the upstream
+UDP_PORT = 8082  # the proxy under test, passing datagrams on, client by client
+UDP_ONCE_PORT = 8083  # the same, with one answer to each datagram, which ends the flow
+PROXY_PORT = 11080  # Wormway as a SOCKS5 and HTTP proxy
+LOAD_PORT = 18100  # the server of wormway-load, over TCP and UDP
 
-# Idle connections that scenarios 5 and 10 hold, 1000 with --quick. Each WebSocket connection
-# takes two through the proxy.
+# Idle connections that scenarios 5, 10 and 15 hold, 1000 with --quick. Each WebSocket connection
+# takes two through the proxy, and so does each one that is passed on.
 IDLE_CONNECTIONS = 10_000
 
 # Latency above which a rate counts as too high, in seconds, and the share of errors.
@@ -345,11 +353,15 @@ class Settings:
     targets: tuple[int, ...] = ()  # ports of the upstream targets; the upstream of the protocol if empty
     generation: int = 0  # changes a response header, for the reloads of scenario 8
     # Of each Nginx worker, which allocates them up front, about 450 bytes each: enough for every
-    # scenario but the fifth, which raises it.
+    # scenario but those that hold idle connections, which raise it.
     worker_connections: int = 4096
+    streams: bool = False  # the listeners of scenarios 12 to 15 as well
 
 
 API_KEY = "bench-key-0123456789abcdef"
+# The user of the proxies in scenario 14, as wormway-load signs in by default.
+USER, PASSWORD = "bench", "secret"
+PASSWORD_HASH = "$2y$05$5671NwHDccIoDPVGb0Gxn.GwLjaqD3thVwAtQT5Tx6TkjGuQ/zNFy"
 
 
 def wormway_config(work: Work, settings: Settings) -> str:
@@ -422,10 +434,45 @@ def wormway_config(work: Work, settings: Settings) -> str:
         # As Nginx does by default with proxy_next_upstream.
         lines.append("retry_on_reset = true")
     lines += ["[upstreams.ws]", f'targets = ["127.0.0.1:{WS_PORT}"]']
+    if settings.streams:
+        lines += wormway_streams()
     if "apikey" in settings.features:
         digest = hashlib.sha256(API_KEY.encode()).hexdigest()
         lines += ["[consumers.bench]", f'api_keys = ["sha256:{digest}"]']
     return "\n".join(lines) + "\n"
+
+
+def wormway_streams() -> list[str]:
+    """What Wormway passes on as it is, and its proxy for SOCKS5 and HTTP."""
+    return [
+        "[listeners.tcp]",
+        f'listen = ["127.0.0.1:{TCP_PORT}"]',
+        'protocol = "tcp"',
+        "[listeners.udp]",
+        f'listen = ["127.0.0.1:{UDP_PORT}"]',
+        'protocol = "udp"',
+        "[listeners.udp-once]",
+        f'listen = ["127.0.0.1:{UDP_ONCE_PORT}"]',
+        'protocol = "udp"',
+        "[listeners.proxy]",
+        f'listen = ["127.0.0.1:{PROXY_PORT}"]',
+        'protocol = "mixed"',
+        "proxy = { private_networks = true }",
+        "[routes.tcp]",
+        'listeners = ["tcp"]',
+        'upstream = "app"',
+        "[routes.udp]",
+        'listeners = ["udp"]',
+        'upstream = "load"',
+        "[routes.udp-once]",
+        'listeners = ["udp-once"]',
+        'upstream = "load"',
+        "responses = 1",
+        "[upstreams.load]",
+        f'targets = ["127.0.0.1:{LOAD_PORT}"]',
+        f"[consumers.{USER}]",
+        f'password_hash = "{PASSWORD_HASH}"',
+    ]
 
 
 def nginx_common(work: Work, name: str, workers: int, connections: int = Settings.worker_connections) -> list[str]:
@@ -539,13 +586,41 @@ def nginx_proxy_config(work: Work, settings: Settings) -> str:
         "    }",
         "}",
     ]
+    if settings.streams:
+        lines += nginx_streams(work, settings)
     return "\n".join(lines) + "\n"
+
+
+def nginx_streams(work: Work, settings: Settings) -> list[str]:
+    """The counterpart of `wormway_streams`, but for the proxy, which Nginx is not."""
+    # Nginx needs reuseport to keep the datagrams of a client in one worker, and Wormway asks for as
+    # much room for them.
+    datagrams = "udp reuseport rcvbuf=4m sndbuf=4m"
+    return [
+        "stream {",
+        "    server {",
+        f"        {nginx_listen(work, TCP_PORT, backlog=settings.backlog)}",
+        f"        proxy_pass 127.0.0.1:{UPSTREAM_PORT};",
+        "    }",
+        "    server {",
+        f"        listen 127.0.0.1:{UDP_PORT} {datagrams};",
+        f"        proxy_pass 127.0.0.1:{LOAD_PORT};",
+        "        proxy_timeout 2m;",
+        "    }",
+        "    server {",
+        f"        listen 127.0.0.1:{UDP_ONCE_PORT} {datagrams};",
+        f"        proxy_pass 127.0.0.1:{LOAD_PORT};",
+        "        proxy_responses 1;",
+        "    }",
+        "}",
+    ]
 
 
 def upstream_config(work: Work, name: str, port: int, with_extras: bool) -> str:
     """The configuration of an upstream nginx: a small answer on /, 1 MiB on /1m, and with
     `with_extras` HTTP/2 without TLS, HTTP/2 over TLS and its stub_status."""
-    lines = nginx_common(work, name, 1)
+    # As many connections as scenario 15 holds, which reach the upstream one by one.
+    lines = nginx_common(work, name, 1, IDLE_CONNECTIONS + 1024)
     lines += [
         "http {",
         "    access_log off;",
@@ -689,16 +764,46 @@ class Load:
     connections: int = 64
     flags: tuple[str, ...] = ()
 
+    def command(self, rate: float, seconds: int, output: Path | None) -> list[str]:
+        """The command that sends `rate` requests per second and writes JSON to `output`."""
+        command = ["oha", "--no-tui", "-q", f"{rate:g}", "-z", f"{seconds}s", "-c", str(self.connections),
+                   *self.flags]
+        if output:
+            command += ["--latency-correction", "--output-format", "json", "-o", str(output)]
+        return [*command, self.url]
 
-def run_oha(layout: Layout, load: Load, rate: float, duration: float, output: Path | None,
-            errors: Path | None = None) -> subprocess.Popen:
-    """Starts oha at `rate` requests per second for `duration` whole seconds, writing JSON to
-    `output` and its messages to `errors`."""
-    command = ["oha", "--no-tui", "-q", f"{rate:g}", "-z", f"{max(1, round(duration))}s",
-               "-c", str(load.connections), *load.flags]
-    if output:
-        command += ["--latency-correction", "--output-format", "json", "-o", str(output)]
-    command.append(load.url)
+
+@dataclass
+class Exchanges:
+    """How wormway-load loads the proxy, for what oha cannot: the way that it takes to its server,
+    the port of the proxy, and the flags besides rate and duration."""
+
+    way: str
+    port: int
+    clients: int = 64
+    flags: tuple[str, ...] = ()
+
+    def command(self, rate: float, seconds: int, output: Path | None) -> list[str]:
+        """The command that starts `rate` exchanges per second and writes JSON to `output`."""
+        command = [str(load_tool()), "run", self.way, f"127.0.0.1:{self.port}", "--target",
+                   f"127.0.0.1:{LOAD_PORT}", "--user", USER, "--password", PASSWORD, "--rate", f"{rate:g}",
+                   "--seconds", str(seconds), "--clients", str(self.clients), *self.flags]
+        return [*command, "--output", str(output)] if output else command
+
+
+def load_tool() -> Path:
+    """The binary of benches/load."""
+    for candidate in (BINARIES / "wormway-load", REPO / "target/release/wormway-load"):
+        if candidate.exists():
+            return candidate
+    sys.exit("no wormway-load: run `bench.py build`")
+
+
+def run_load(layout: Layout, load: Load | Exchanges, rate: float, duration: float, output: Path | None,
+             errors: Path | None = None) -> subprocess.Popen:
+    """Starts `load` at `rate` per second for `duration` whole seconds, writing JSON to `output`
+    and its messages to `errors`."""
+    command = load.command(rate, max(1, round(duration)), output)
     stderr = open(errors, "wb") if errors else subprocess.DEVNULL
     try:
         return subprocess.Popen(layout.pin(layout.tools, command), stdout=subprocess.DEVNULL,
@@ -718,20 +823,20 @@ class Options:
     quick: bool
 
 
-def measure(proxy: Proxy, layout: Layout, load: Load, rate: float, options: Options, record: Path,
+def measure(proxy: Proxy, layout: Layout, load: Load | Exchanges, rate: float, options: Options, record: Path,
             during=None) -> dict:
     """Warms up, then loads the proxy at `rate` and records the latencies, the CPU time and memory
     of the proxy, the full accept queues of the kernel and the reuse of upstream connections.
     `during` is called once a second while measuring, with the seconds elapsed."""
     if options.warmup > 0:
-        warm = run_oha(layout, load, rate, options.warmup, None)
+        warm = run_load(layout, load, rate, options.warmup, None)
         warm.wait()
     report, messages = record.with_suffix(".oha.json"), record.with_suffix(".oha.log")
     before, queues, upstream = Usage.of(proxy.pid), listen_counters(), upstream_status()
     started = time.monotonic()
-    oha = run_oha(layout, load, rate, options.duration, report, messages)
+    loading = run_load(layout, load, rate, options.duration, report, messages)
     second = 0
-    while oha.poll() is None:
+    while loading.poll() is None:
         time.sleep(0.05)
         elapsed = time.monotonic() - started
         if during and elapsed >= second + 1:
@@ -776,7 +881,8 @@ def outcome(result: dict) -> tuple[float, float, float]:
     return (total / seconds if seconds else 0.0), p99, (failed / total if total else 1.0)
 
 
-def ladder(proxy: Proxy, layout: Layout, load: Load, rates: list[float], options: Options, out: Path) -> None:
+def ladder(proxy: Proxy, layout: Layout, load: Load | Exchanges, rates: list[float], options: Options,
+           out: Path) -> None:
     """Measures at each rate, `options.repeats` times, and stops at the first rate where the proxy
     falls behind, answers too slowly or fails too often."""
     out.mkdir(parents=True, exist_ok=True)
@@ -848,6 +954,72 @@ def scenario_11(proxy: Proxy, run: Run) -> None:
            rates([50, 100, 200, 400, 800], [50, 200], run.options), run.options, out / "1m")
 
 
+def scenario_12(proxy: Proxy, run: Run) -> None:
+    """Connections passed on as they are: requests over kept ones, a connection each, 1 MiB."""
+    proxy.start(run.settings(streams=True))
+    out, url = run.out(12, proxy), f"http://127.0.0.1:{TCP_PORT}"
+    for name, load, full, quick in (
+        ("requests", Load(f"{url}/"), [5000, 10000, 20000, 30000, 40000, 60000], [5000, 20000]),
+        ("connections", Load(f"{url}/", flags=("--disable-keepalive",)), [500, 1000, 2000, 5000, 10000],
+         [500, 2000]),
+        ("1m", Load(f"{url}/1m", connections=16), [50, 100, 200, 400, 800, 1600], [50, 200]),
+    ):
+        print(f"   {name}", flush=True)
+        ladder(proxy, run.layout, load, rates(full, quick, run.options), run.options, out / name)
+
+
+def scenario_13(proxy: Proxy, run: Run) -> None:
+    """Datagrams passed on, and their answers back: flows that stay, then one for each datagram."""
+    proxy.start(run.settings(streams=True))
+    out = run.out(13, proxy)
+    with load_server(run):
+        for name, load, full, quick in (
+            ("flows", Exchanges("udp", UDP_PORT, flags=("--keep",)),
+             [5000, 10000, 20000, 40000, 60000, 80000, 100000], [5000, 40000]),
+            ("one-each", Exchanges("udp", UDP_ONCE_PORT), [1000, 2000, 5000, 10000, 20000, 40000], [1000, 10000]),
+        ):
+            print(f"   {name}", flush=True)
+            ladder(proxy, run.layout, load, rates(full, quick, run.options), run.options, out / name)
+
+
+def scenario_14(proxy: Proxy, run: Run) -> None:
+    """Wormway as a SOCKS5 and HTTP proxy: tunnels, exchanges, 1 MiB, datagrams, requests."""
+    if proxy.kind != "wormway":
+        print("    skipped: Nginx is no such proxy", flush=True)
+        return
+    proxy.start(run.settings(streams=True))
+    out = run.out(14, proxy)
+    credentials = base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
+    through_proxy = ("-x", f"http://127.0.0.1:{PROXY_PORT}", "--proxy-header",
+                     f"Proxy-Authorization: Basic {credentials}")
+    tunnels, exchanges = [500, 1000, 2000, 5000, 10000], [5000, 10000, 20000, 40000, 60000, 80000, 100000]
+    with load_server(run):
+        for name, load, full, quick in (
+            ("socks5-tunnels", Exchanges("socks5", PROXY_PORT), tunnels, [500, 2000]),
+            ("http-tunnels", Exchanges("http", PROXY_PORT), tunnels, [500, 2000]),
+            ("exchanges", Exchanges("socks5", PROXY_PORT, flags=("--keep",)), exchanges, [5000, 40000]),
+            ("1m", Exchanges("socks5", PROXY_PORT, clients=16, flags=("--keep", "--bytes", str(1 << 20))),
+             [50, 100, 200, 400, 800, 1600], [50, 200]),
+            ("datagrams", Exchanges("socks5-udp", PROXY_PORT, flags=("--keep",)), exchanges, [5000, 40000]),
+            ("requests", Load(f"http://127.0.0.1:{UPSTREAM_PORT}/", flags=through_proxy),
+             [2000, 5000, 10000, 15000, 20000, 30000, 40000], [2000, 10000]),
+        ):
+            print(f"   {name}", flush=True)
+            ladder(proxy, run.layout, load, rates(full, quick, run.options), run.options, out / name)
+
+
+@contextlib.contextmanager
+def load_server(run: Run) -> Iterator[None]:
+    """Runs the server that wormway-load gets to, on the tool CPUs."""
+    command = [str(load_tool()), "serve", f"127.0.0.1:{LOAD_PORT}"]
+    server = Process("load-server", run.layout.pin(run.layout.tools, command), run.work.path("load-server.log"))
+    try:
+        wait_for_port(LOAD_PORT, server)
+        yield
+    finally:
+        server.stop()
+
+
 def scenario_5(proxy: Proxy, run: Run) -> None:
     """Memory of idle WebSocket connections: the growth of the resident memory of the proxy."""
     upstream = Process("ws-upstream", run.layout.pin(run.layout.tools, [sys.executable, __file__, "ws-upstream",
@@ -865,11 +1037,18 @@ def scenario_10(proxy: Proxy, run: Run) -> None:
     hold_connections(proxy, run, run.out(10, proxy), "keepalive-clients")
 
 
-def hold_connections(proxy: Proxy, run: Run, out: Path, clients_command: str) -> None:
+def scenario_15(proxy: Proxy, run: Run) -> None:
+    """Memory of idle connections that are passed on: the growth of the resident memory."""
+    hold_connections(proxy, run, run.out(15, proxy), "keepalive-clients", TCP_PORT, streams=True)
+
+
+def hold_connections(proxy: Proxy, run: Run, out: Path, clients_command: str, port: int | None = None,
+                     **needs) -> None:
     """Records in `out` the resident memory of the proxy before and while `clients_command` of this
-    script holds idle connections through it, the proxy started anew for each repeat."""
+    script holds idle connections through its `port`, that for plain HTTP by default; the proxy is
+    started anew for each repeat, with the settings that the scenario `needs`."""
     count = 1000 if run.options.quick else IDLE_CONNECTIONS
-    settings = run.settings()
+    settings = run.settings(**needs)
     settings.worker_connections = max(settings.worker_connections, 2 * count + 1024)
     out.mkdir(parents=True, exist_ok=True)
     for repeat in range(1, run.options.repeats + 1):
@@ -878,8 +1057,8 @@ def hold_connections(proxy: Proxy, run: Run, out: Path, clients_command: str) ->
         time.sleep(2)
         base = Usage.of(proxy.pid)
         clients = subprocess.Popen(
-            run.layout.pin(run.layout.tools, [sys.executable, __file__, clients_command, str(HTTP_PORT),
-                                              str(count)]),
+            run.layout.pin(run.layout.tools, [sys.executable, __file__, clients_command,
+                                              str(port or HTTP_PORT), str(count)]),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env())
         ready = clients.stdout.readline().decode().strip() if clients.stdout else ""
         time.sleep(5)
@@ -1096,7 +1275,7 @@ def profile(proxy: Proxy, run: Run, settings: Settings, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     proxy.start(settings)
     load = Load(f"{HTTP}/")
-    warm = run_oha(run.layout, load, rate, run.options.warmup, None)
+    warm = run_load(run.layout, load, rate, run.options.warmup, None)
     warm.wait()
     options = Options(warmup=0, duration=run.options.duration, repeats=1, quick=run.options.quick)
 
@@ -1112,7 +1291,7 @@ def profile(proxy: Proxy, run: Run, settings: Settings, out: Path) -> None:
         proxy.stop()
         sampler, call_graph, frequency = Proxy("wormway", frames, run.work, run.layout), "fp", PERF_FRAMES_FREQUENCY
         sampler.start(settings)
-        run_oha(run.layout, load, rate, run.options.warmup, None).wait()
+        run_load(run.layout, load, rate, run.options.warmup, None).wait()
     (out / "sampling.txt").write_text(f"perf record -F {frequency} --call-graph {call_graph}, of "
                                       f"{sampler.binary or 'nginx'}\n")
     data = run.work.path(f"perf-{proxy.kind}.data")
@@ -1140,7 +1319,8 @@ def profile(proxy: Proxy, run: Run, settings: Settings, out: Path) -> None:
 
 
 SCENARIOS = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4, 5: scenario_5, 6: scenario_6,
-             7: scenario_7, 8: scenario_8, 9: scenario_9, 10: scenario_10, 11: scenario_11}
+             7: scenario_7, 8: scenario_8, 9: scenario_9, 10: scenario_10, 11: scenario_11, 12: scenario_12,
+             13: scenario_13, 14: scenario_14, 15: scenario_15}
 
 
 # ---- Variants of Wormway alone ----
@@ -1209,10 +1389,10 @@ class Run:
     variant: str = ""
     overrides: dict = field(default_factory=dict)
 
-    def settings(self) -> Settings:
-        """The settings of the proxy: one thread or worker per CPU it has, and the overrides of the
-        variant being measured."""
-        settings = Settings(threads=len(self.layout.proxy))
+    def settings(self, **needs) -> Settings:
+        """The settings of the proxy: one thread or worker per CPU it has, what the scenario `needs`,
+        and the overrides of the variant being measured."""
+        settings = Settings(threads=len(self.layout.proxy), **needs)
         for name, value in self.overrides.items():
             setattr(settings, name, value)
         return settings
@@ -1295,8 +1475,8 @@ def parse_cpus(text: str) -> list[int]:
 
 
 def command_build(_: argparse.Namespace) -> None:
-    """Builds the release binary once per allocator, and on Linux once more with frame pointers
-    for scenario 9, into target/bench/."""
+    """Builds the release binary once per allocator, on Linux once more with frame pointers for
+    scenario 9, and the load tool of scenarios 13 and 14, into target/bench/."""
     BINARIES.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     if sys.platform.startswith("linux"):
@@ -1322,6 +1502,10 @@ def command_build(_: argparse.Namespace) -> None:
         if built.returncode != 0:
             sys.exit("cargo build failed with frame pointers; see its output above")
         shutil.copy2(target / "release/wormway", BINARIES / f"wormway-{FRAMES}")
+    print("building wormway-load, for scenarios 13 and 14", flush=True)
+    if subprocess.run(["cargo", "build", "--release", "--locked", "-p", "wormway-load"], cwd=REPO).returncode != 0:
+        sys.exit("cargo build failed for wormway-load; see its output above")
+    shutil.copy2(REPO / "target/release/wormway-load", BINARIES / "wormway-load")
     print(f"binaries in {BINARIES}")
 
 
@@ -1336,6 +1520,8 @@ def command_configs(args: argparse.Namespace) -> None:
     work.path("wormway-h2.toml").write_text(wormway_config(work, Settings(upstream_protocol="h2")))
     work.path("nginx.conf").write_text(nginx_proxy_config(work, Settings()))
     work.path("nginx-features.conf").write_text(nginx_proxy_config(work, all_features))
+    work.path("wormway-streams.toml").write_text(wormway_config(work, Settings(streams=True)))
+    work.path("nginx-streams.conf").write_text(nginx_proxy_config(work, Settings(streams=True)))
     work.path("upstream.conf").write_text(upstream_config(work, "upstream", UPSTREAM_PORT, True))
     print(f"configurations in {work.root}")
 
@@ -1355,7 +1541,7 @@ def command_soak(args: argparse.Namespace) -> None:
     try:
         proxy.start(Settings(threads=len(layout.proxy)))
         end = time.monotonic() + args.hours * 3600
-        load = run_oha(layout, Load(f"{HTTP}/"), args.rate, args.hours * 3600 + 60, None)
+        load = run_load(layout, Load(f"{HTTP}/"), args.rate, args.hours * 3600 + 60, None)
         with open(out / "soak.csv", "w") as csv:
             csv.write("minute,rss_bytes,cpu_seconds\n")
             minute = 0
@@ -1387,7 +1573,7 @@ def summarize(out: Path) -> str:
     for scenario in sorted(results.glob("scenario-*"), key=lambda path: int(path.name.split("-")[1])):
         number = int(scenario.name.split("-")[1])
         lines += [f"## Scenario {number}: {SCENARIOS[number].__doc__.splitlines()[0]}", ""]
-        if number in (5, 10):
+        if number in (5, 10, 15):
             lines += memory_table(scenario)
         elif number == 9:
             lines += profile_table(scenario)

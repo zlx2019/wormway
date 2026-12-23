@@ -4962,6 +4962,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wormway-load"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "wormway-outbound"
 version = "0.0.0"
 dependencies = [

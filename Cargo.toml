@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-control", "wormway-dns", "wormway-gateway", "wormway-outbound", "wormway-proxy", "wormway-tls", "wormway-acme", "wormway-testing", "apps/*"]
+members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-control", "wormway-dns", "wormway-gateway", "wormway-outbound", "wormway-proxy", "wormway-tls", "wormway-acme", "wormway-testing", "apps/*", "benches/load"]
 
 [workspace.package]
 version = "0.0.0"
