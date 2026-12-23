@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
@@ -15,12 +15,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tower::ServiceExt;
-use wormway_control::{Admin, AdminToken, Metrics, Store};
+use wormway_control::{Admin, AdminToken, Metrics, Store, UsageRecord};
 use wormway_core::config::{Config, HealthCheckKind, Listener, Name, Protocol};
 use wormway_runtime::{
-    AcmeCertificateReport, AcmeReport, BoxError, BoxFuture, CertificateReport, Connection,
-    HealthReport, PeriodReport, SeriesReport, Server, Service, ServiceFactory, Services, Shutdown,
-    StatsReport, TargetReport, TargetState, TlsReport, TrafficReport, UpstreamReport,
+    AccountsReport, AcmeCertificateReport, AcmeReport, BoxError, BoxFuture, CertificateReport,
+    Connection, ConsumerReport, ConsumerState, HealthReport, PeriodReport, SeriesReport, Server,
+    Service, ServiceFactory, Services, Shutdown, StatsReport, TargetReport, TargetState, TlsReport,
+    TrafficReport, UpstreamReport,
 };
 
 /// Token of the Admin API in these tests.
@@ -170,6 +171,70 @@ impl AcmeReport for Acme {
     }
 }
 
+/// Reports four consumers at fixed times, one in each state. Notes the quotas that are reset, and
+/// saves what a test has used when it is asked to.
+#[derive(Clone)]
+struct Consumers {
+    /// Where usage goes.
+    store: Store,
+    /// What is not saved yet, with the hour of it.
+    used: Arc<Mutex<Vec<(SystemTime, UsageRecord)>>>,
+    /// The consumers whose quota was reset, in order.
+    resets: Arc<Mutex<Vec<String>>>,
+}
+
+impl AccountsReport for Consumers {
+    /// Returns the same consumers every time.
+    fn consumers(&self) -> Vec<ConsumerReport> {
+        let at = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+        let consumer = |name: &str, state| ConsumerReport {
+            name: name.parse().expect("name"),
+            state,
+            connections: 2,
+            total: 100,
+            used: 60,
+            quota: None,
+            since: at(1_761_696_000),
+            until: Some(at(1_761_782_400)),
+        };
+        vec![
+            consumer("alice", ConsumerState::Active),
+            consumer("bob", ConsumerState::TurnedOff),
+            consumer("carol", ConsumerState::Expired),
+            ConsumerReport {
+                quota: Some(50),
+                since: UNIX_EPOCH,
+                until: None,
+                ..consumer("dave", ConsumerState::UsedUp)
+            },
+        ]
+    }
+
+    /// Saves what a test has used.
+    fn save_usage(&self) -> BoxFuture<'_, ()> {
+        let used = std::mem::take(&mut *self.used.lock().expect("usage"));
+        Box::pin(async move {
+            for (hour, record) in used {
+                let saved = self.store.save_usage(hour, &[record]).await;
+                saved.expect("save the usage");
+            }
+        })
+    }
+
+    /// Notes the consumer, unless it is `nobody`, or fails for `broken`.
+    fn reset_quota<'a>(&'a self, name: &'a Name) -> BoxFuture<'a, Result<bool, BoxError>> {
+        let result = match name.as_str() {
+            "nobody" => Ok(false),
+            "broken" => Err("no room on the disk".into()),
+            name => {
+                self.resets.lock().expect("resets").push(name.to_owned());
+                Ok(true)
+            }
+        };
+        Box::pin(std::future::ready(result))
+    }
+}
+
 /// Reports two seconds of traffic: a quiet one, then a busy one.
 struct Traffic;
 
@@ -207,6 +272,8 @@ struct Harness {
     store: Store,
     /// Certificates whose renewal ACME was asked for.
     renewals: Arc<Mutex<Vec<String>>>,
+    /// The consumers.
+    consumers: Consumers,
     /// Directory of the database, removed when the test ends.
     dir: TempDir,
 }
@@ -229,6 +296,12 @@ impl Harness {
         services.set_tls_report(Tls);
         let acme = Acme::default();
         services.set_acme_report(acme.clone());
+        let consumers = Consumers {
+            store: store.clone(),
+            used: Arc::default(),
+            resets: Arc::default(),
+        };
+        services.set_accounts_report(consumers.clone());
         services.set_stats_report(Traffic);
         let text = format!("version = 1\n[config]\nsource = \"{source}\"\n");
         let mut config = Config::from_toml(&text).expect("configuration");
@@ -248,6 +321,7 @@ impl Harness {
             server,
             store,
             renewals: acme.renewals,
+            consumers,
             dir,
         }
     }
@@ -372,7 +446,7 @@ async fn requires_the_token() {
 }
 
 /// The metrics end with the state in effect, as the reports tell it at the scrape: whether each
-/// target gets requests, and when each certificate expires.
+/// target gets requests, when each certificate expires, and what each consumer uses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exports_the_state_as_metrics() {
     let harness = Harness::start("db").await;
@@ -394,9 +468,30 @@ async fn exports_the_state_as_metrics() {
         r#"wormway_certificate_expiry_timestamp_seconds{certificate="example"} 1793000000"#,
         r#"wormway_certificate_expiry_timestamp_seconds{certificate="wildcard"} 1800000000"#,
         "",
+        "# TYPE wormway_consumer_connections gauge",
+        r#"wormway_consumer_connections{consumer="alice"} 2"#,
+        r#"wormway_consumer_connections{consumer="bob"} 2"#,
+        r#"wormway_consumer_connections{consumer="carol"} 2"#,
+        r#"wormway_consumer_connections{consumer="dave"} 2"#,
+        "",
+        "# TYPE wormway_consumer_bytes_total counter",
+        r#"wormway_consumer_bytes_total{consumer="alice"} 100"#,
+        r#"wormway_consumer_bytes_total{consumer="bob"} 100"#,
+        r#"wormway_consumer_bytes_total{consumer="carol"} 100"#,
+        r#"wormway_consumer_bytes_total{consumer="dave"} 100"#,
+        "",
+        "# TYPE wormway_consumer_used_bytes gauge",
+        r#"wormway_consumer_used_bytes{consumer="alice"} 60"#,
+        r#"wormway_consumer_used_bytes{consumer="bob"} 60"#,
+        r#"wormway_consumer_used_bytes{consumer="carol"} 60"#,
+        r#"wormway_consumer_used_bytes{consumer="dave"} 60"#,
+        "",
+        "# TYPE wormway_consumer_quota_bytes gauge",
+        r#"wormway_consumer_quota_bytes{consumer="dave"} 50"#,
+        "",
     ];
     assert_eq!(lines, expected, "{body}");
-    assert_eq!(body.matches("# HELP ").count(), 2, "{body}");
+    assert_eq!(body.matches("# HELP ").count(), 6, "{body}");
 }
 
 /// The traffic of the last minute comes as one array per value, the oldest second first, for
@@ -1161,4 +1256,127 @@ async fn reports_certificates_and_renews_them() {
         assert_eq!(body["error"]["code"], code, "{name}");
     }
     assert_eq!(*harness.renewals.lock().expect("renewals"), ["pending"]);
+}
+
+/// The consumers come with their state and with what they have used, and quotas start anew on
+/// request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reports_consumers_and_resets_their_quotas() {
+    let harness = Harness::start("db").await;
+    let (status, body) = harness.get("/api/v1/status/consumers").await;
+    assert_eq!(status, StatusCode::OK);
+    let consumer = |name: &str, state: &str| {
+        json!({
+            "name": name, "state": state, "connections": 2, "used": 60, "quota": null,
+            "since": "2025-10-29T00:00:00.000Z", "until": "2025-10-30T00:00:00.000Z",
+        })
+    };
+    let mut dave = consumer("dave", "used_up");
+    dave["quota"] = json!(50);
+    (dave["since"], dave["until"]) = (Value::Null, Value::Null);
+    let expected = json!({ "consumers": [
+        consumer("alice", "active"),
+        consumer("bob", "turned_off"),
+        consumer("carol", "expired"),
+        dave,
+    ]});
+    assert_eq!(body, expected);
+
+    for (name, status, code) in [
+        ("dave", StatusCode::NO_CONTENT, Value::Null),
+        ("nobody", StatusCode::NOT_FOUND, json!("not_found")),
+        (
+            "broken",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!("internal"),
+        ),
+        (
+            "not%20a%20name",
+            StatusCode::BAD_REQUEST,
+            json!("invalid_request"),
+        ),
+    ] {
+        let uri = format!("/api/v1/consumers/{name}/reset-quota");
+        let (answer, _, body) = harness.call("POST", &uri, None, &[]).await;
+        assert_eq!((answer, &body["error"]["code"]), (status, &code), "{name}");
+    }
+    assert_eq!(*harness.consumers.resets.lock().expect("resets"), ["dave"]);
+}
+
+/// Usage is saved before it is read, and comes added up by what the request asks for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adds_up_usage() {
+    let harness = Harness::start("db").await;
+    let now = SystemTime::now();
+    let use_up = |days_ago: u64, consumer: &str, listener: &str, upload: u64| {
+        let since = now.duration_since(UNIX_EPOCH).expect("after 1970");
+        let hour = UNIX_EPOCH + Duration::from_secs(since.as_secs() / 3600 * 3600);
+        let record = UsageRecord {
+            consumer: consumer.to_owned(),
+            listener: listener.to_owned(),
+            upload,
+            download: 2 * upload,
+            connections: 1,
+        };
+        let day = Duration::from_secs(24 * 60 * 60);
+        let used = (hour - day * days_ago as u32, record);
+        harness.consumers.used.lock().expect("usage").push(used);
+    };
+    use_up(0, "alice", "web", 1);
+    use_up(0, "", "web", 10);
+    use_up(20, "alice", "api", 100);
+    use_up(40, "alice", "web", 1000);
+
+    let usage = async |query: &str| {
+        let (status, body) = harness.get(&format!("/api/v1/usage?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        body["usage"].clone()
+    };
+    let used = |key: &str, value: Value, upload: u64, connections: u64| json!({ key: value, "upload": upload, "download": 2 * upload, "connections": connections });
+    let by_consumer = json!([
+        used("consumer", Value::Null, 10, 1),
+        used("consumer", json!("alice"), 101, 2),
+    ]);
+    assert_eq!(usage("group=consumer").await, by_consumer);
+    let by_listener = json!([
+        used("listener", json!("api"), 100, 1),
+        used("listener", json!("web"), 11, 2),
+    ]);
+    assert_eq!(usage("group=listener").await, by_listener);
+    let since_last_year = "since=2025-12-01T00:00:00Z&group=listener&consumer=alice";
+    let by_listener = json!([
+        used("listener", json!("api"), 100, 1),
+        used("listener", json!("web"), 1001, 2),
+    ]);
+    assert_eq!(usage(since_last_year).await, by_listener);
+    let nobody = json!([used("listener", json!("web"), 10, 1)]);
+    assert_eq!(usage("group=listener&consumer=").await, nobody);
+
+    // By day unless it says otherwise, where days start at midnight or as asked.
+    let days = usage("listener=web").await;
+    assert_eq!(days[0]["upload"], 11, "{days}");
+    let start = days[0]["time"].as_str().expect("time");
+    assert!(start.ends_with("T00:00:00.000Z"), "{days}");
+    let elsewhere = usage("listener=web&offset=19800").await;
+    let start = elsewhere[0]["time"].as_str().expect("time");
+    assert!(start.ends_with("T18:30:00.000Z"), "{elsewhere}");
+
+    let range = "since=2020-02-01T00:00:00Z&until=2020-03-01T08:00:00%2B08:00";
+    let (_, body) = harness.get(&format!("/api/v1/usage?{range}")).await;
+    let nothing = json!({
+        "since": "2020-02-01T00:00:00.000Z", "until": "2020-03-01T00:00:00.000Z", "usage": [],
+    });
+    assert_eq!(body, nothing);
+
+    for query in [
+        "group=year",
+        "since=yesterday",
+        "offset=86401",
+        "offset=-86401",
+        "by=day",
+    ] {
+        let (status, body) = harness.get(&format!("/api/v1/usage?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_request", "{query}");
+    }
 }

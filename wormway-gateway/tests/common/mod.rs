@@ -67,10 +67,19 @@ pub async fn start_with(
     certificates: Certificates,
     access_log: Option<AccessLog>,
 ) -> Server {
+    start_counting(text, certificates, Accounts::new(), access_log).await
+}
+
+/// Like [`start_with`], with `accounts` for the consumers.
+pub async fn start_counting(
+    text: &str,
+    certificates: Certificates,
+    accounts: Accounts,
+    access_log: Option<AccessLog>,
+) -> Server {
     let config = parse(text);
     let mut services = Services::new();
     certificates.register(&mut services);
-    let accounts = Accounts::new();
     accounts.register(&mut services);
     let resolver = Resolver::new(config.dns.clone());
     let outbounds = Outbounds::new(resolver.clone(), certificates.clone());

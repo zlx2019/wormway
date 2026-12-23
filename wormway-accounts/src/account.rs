@@ -1,5 +1,6 @@
 //! The account of a consumer: whether it may come in, its sessions, and what they use.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -8,9 +9,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use tokio_util::sync::CancellationToken;
 use wormway_core::config::{Consumer, Name, Quota, QuotaPeriod};
-use wormway_runtime::{Direction, Meter, Pass};
+use wormway_runtime::{ConsumerReport, ConsumerState, Direction, Meter, Pass};
 
 use crate::pace::{self, Pace};
+use crate::usage::{Counter, Ledger, Usage};
 
 /// A consumer of the configuration, and what it uses.
 pub struct Account {
@@ -22,18 +24,40 @@ pub struct Account {
     end: Mutex<CancellationToken>,
     /// The open sessions.
     connections: AtomicUsize,
-    /// The bytes from the consumer since the account exists.
-    up: AtomicU64,
-    /// The bytes to the consumer, likewise.
-    down: AtomicU64,
-    /// The bytes both ways in the period of the quota, or in the month without one.
-    used: AtomicU64,
-    /// When that period started, in seconds since 1970.
-    since: AtomicU64,
+    /// Where what everybody uses is counted.
+    ledger: Arc<Ledger>,
+    /// The places there of the consumer, by listener.
+    usages: ArcSwap<HashMap<Name, Arc<Usage>>>,
+    /// The bytes both ways since the account exists.
+    total: AtomicU64,
+    /// The period of the quota, or the month without one.
+    period: ArcSwap<Period>,
     /// Spreads what the consumer sends over time.
     pace_up: Pace,
     /// Spreads what it gets.
     pace_down: Pace,
+}
+
+/// A period of a quota, and what was used in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Period {
+    /// When it started.
+    pub(crate) start: SystemTime,
+    /// The bytes that were used in it up to some moment.
+    pub(crate) used: u64,
+    /// The total of the account at that moment.
+    pub(crate) total: u64,
+}
+
+impl Default for Period {
+    /// One that is over.
+    fn default() -> Self {
+        Self {
+            start: UNIX_EPOCH,
+            used: 0,
+            total: 0,
+        }
+    }
 }
 
 /// What the configuration says about a consumer.
@@ -54,25 +78,27 @@ struct Settings {
 }
 
 impl Account {
-    /// Creates the account of the consumer called `name`, who may not come in yet.
-    pub(crate) fn new(name: Name) -> Self {
+    /// Creates the account of the consumer called `name`, who may not come in yet. What it uses is
+    /// counted in `ledger`.
+    pub(crate) fn new(name: Name, ledger: Arc<Ledger>) -> Self {
         Self {
             name,
             settings: ArcSwap::default(),
             end: Mutex::default(),
             connections: AtomicUsize::new(0),
-            up: AtomicU64::new(0),
-            down: AtomicU64::new(0),
-            used: AtomicU64::new(0),
-            since: AtomicU64::new(0),
+            ledger,
+            usages: ArcSwap::default(),
+            total: AtomicU64::new(0),
+            period: ArcSwap::default(),
             pace_up: Pace::default(),
             pace_down: Pace::default(),
         }
     }
 
-    /// Takes the settings of `consumer`, which hold for open sessions as well. They end if the
+    /// Takes the settings of `consumer`, which hold for open sessions as well, and what is known
+    /// about the `period` of its quota, if that is another one than before. The sessions end if the
     /// consumer may not come in any longer at `now`.
-    pub(crate) fn update(&self, consumer: &Consumer, now: SystemTime) {
+    pub(crate) fn update(&self, consumer: &Consumer, period: Option<Period>, now: SystemTime) {
         let limits = &consumer.limits;
         let connections = limits.connections;
         let password = consumer.password_hash.as_ref();
@@ -84,6 +110,9 @@ impl Account {
             bandwidth: limits.bandwidth.map(|rate| rate.bytes()),
             quota: consumer.quota,
         }));
+        if let Some(period) = period {
+            self.period.store(Arc::new(period));
+        }
         self.look(now);
     }
 
@@ -97,18 +126,32 @@ impl Account {
     /// sessions of a consumer that may not come in any longer.
     pub(crate) fn look(&self, now: SystemTime) {
         let settings = self.settings.load();
-        // Without a quota as if there were one by month, for when it gets one.
-        let period = settings
-            .quota
-            .map_or(QuotaPeriod::Month, |quota| quota.per());
-        let start = period.start(now).duration_since(UNIX_EPOCH);
-        let start = start.map_or(0, |since| since.as_secs());
-        if self.since.swap(start, Ordering::Relaxed) != start {
-            self.used.store(0, Ordering::Relaxed);
+        let start = period_of(settings.quota).start(now);
+        if self.period.load().start != start {
+            self.begin(start);
         }
         if settings.admit(now).is_err() {
             self.end_sessions();
         }
+    }
+
+    /// Starts to count the traffic of the period that started at `start` from nothing.
+    pub(crate) fn begin(&self, start: SystemTime) {
+        self.period.store(Arc::new(Period {
+            start,
+            used: 0,
+            total: self.total(),
+        }));
+    }
+
+    /// Returns when the period started that the traffic is counted in.
+    pub(crate) fn since(&self) -> SystemTime {
+        self.period.load().start
+    }
+
+    /// Returns the bytes both ways since the account exists.
+    pub(crate) fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
     }
 
     /// Tells the open sessions to end.
@@ -141,9 +184,24 @@ impl Account {
         Ok(())
     }
 
-    /// Opens a session, which counts as a connection until it is dropped, if the consumer may come
-    /// in and has as many as it may.
-    pub fn open(self: &Arc<Self>) -> Result<Session, Refusal> {
+    /// Returns what counts the traffic of the consumer on `listener`.
+    pub fn counter(self: &Arc<Self>, listener: &Name) -> Counter {
+        let known = self.usages.load().get(listener).cloned();
+        let usage = known.unwrap_or_else(|| {
+            let usage = self.ledger.entry(Some(&self.name), listener);
+            self.usages.rcu(|usages| {
+                let mut usages = HashMap::clone(usages);
+                usages.insert(listener.clone(), usage.clone());
+                usages
+            });
+            usage
+        });
+        Counter::new(Some(self.clone()), usage)
+    }
+
+    /// Opens a session on `listener`, which counts as a connection until it is dropped, if the
+    /// consumer may come in and has fewer than it may.
+    pub fn open(self: &Arc<Self>, listener: &Name) -> Result<Session, Refusal> {
         // Taken before the check: whoever is turned away after it is told through this one.
         let end = self.end().clone();
         self.check(SystemTime::now())?;
@@ -152,20 +210,18 @@ impl Account {
         self.connections
             .try_update(Ordering::Relaxed, Ordering::Relaxed, enter)
             .map_err(|_| Refusal::TooManyConnections)?;
+        let counter = self.counter(listener);
+        counter.connect();
         Ok(Session {
             account: self.clone(),
+            counter,
             end,
         })
     }
 
-    /// Counts `bytes` that went `direction`.
-    pub fn add(&self, direction: Direction, bytes: u64) {
-        let total = match direction {
-            Direction::Up => &self.up,
-            Direction::Down => &self.down,
-        };
-        total.fetch_add(bytes, Ordering::Relaxed);
-        self.used.fetch_add(bytes, Ordering::Relaxed);
+    /// Counts `bytes`, whichever way they went.
+    pub(crate) fn add(&self, bytes: u64) {
+        self.total.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Returns the number of open sessions.
@@ -173,24 +229,38 @@ impl Account {
         self.connections.load(Ordering::Relaxed)
     }
 
-    /// Returns the bytes from the consumer and to it since the account exists.
-    pub fn traffic(&self) -> (u64, u64) {
-        (
-            self.up.load(Ordering::Relaxed),
-            self.down.load(Ordering::Relaxed),
-        )
-    }
-
     /// Returns the bytes both ways in the period of the quota, or in the month without one.
     pub fn used(&self) -> u64 {
-        self.used.load(Ordering::Relaxed)
+        let Period { used, total, .. } = **self.period.load();
+        used + self.total().saturating_sub(total)
     }
 
-    /// Makes the period of the quota one that is over.
-    #[cfg(test)]
-    pub(crate) fn pretend_period_ended(&self) {
-        self.since.store(1, Ordering::Relaxed);
+    /// Reports how the consumer is doing at `now`.
+    pub(crate) fn report(&self, now: SystemTime) -> ConsumerReport {
+        let quota = self.settings.load().quota;
+        let since = self.since();
+        ConsumerReport {
+            name: self.name.clone(),
+            state: match self.check(now) {
+                Err(Refusal::TurnedOff) => ConsumerState::TurnedOff,
+                Err(Refusal::Expired) => ConsumerState::Expired,
+                Err(Refusal::QuotaUsedUp) => ConsumerState::UsedUp,
+                _ => ConsumerState::Active,
+            },
+            connections: self.connections(),
+            total: self.total(),
+            used: self.used(),
+            quota: quota.map(|quota| quota.traffic.bytes()),
+            since,
+            until: period_of(quota).next(since),
+        }
     }
+}
+
+/// Returns the period that traffic is counted by with `quota`. Without one that is the month, for
+/// when there is one.
+pub(crate) fn period_of(quota: Option<Quota>) -> QuotaPeriod {
+    quota.map_or(QuotaPeriod::Month, |quota| quota.per())
 }
 
 impl fmt::Debug for Account {
@@ -227,6 +297,8 @@ impl Settings {
 pub struct Session {
     /// The account of the consumer.
     account: Arc<Account>,
+    /// Counts what goes through.
+    counter: Counter,
     /// Tells the session to end.
     end: CancellationToken,
 }
@@ -251,7 +323,7 @@ impl Meter for Session {
         let settings = account.settings.load();
         // The last bytes that the quota allows may still go.
         let over = settings.has_used_up(account.used());
-        account.add(direction, bytes as u64);
+        self.counter.add(direction, bytes as u64);
         if over {
             return Pass::Stop;
         }

@@ -20,6 +20,7 @@ use pingora::proxy::{HttpProxy, http_proxy};
 use pingora::server::configuration::ServerConf;
 use tokio::io::AsyncReadExt;
 use tracing::debug;
+use wormway_accounts::Accounts;
 use wormway_core::config::{Listener, Name};
 use wormway_runtime::{
     AccessLog, BoxError, BoxFuture, Connection, Service, ServiceFactory, Shutdown,
@@ -48,6 +49,8 @@ pub(crate) struct HttpListeners {
     conf: Arc<ServerConf>,
     /// Certificates of the listeners with TLS.
     certificates: Certificates,
+    /// Count what goes through.
+    accounts: Accounts,
     /// Where every listener writes the line of each request, if the access log is on.
     access_log: Option<AccessLog>,
 }
@@ -58,12 +61,14 @@ impl HttpListeners {
         snapshot: Arc<ArcSwap<GatewaySnapshot>>,
         conf: Arc<ServerConf>,
         certificates: Certificates,
+        accounts: Accounts,
         access_log: Option<AccessLog>,
     ) -> Self {
         Self {
             snapshot,
             conf,
             certificates,
+            accounts,
             access_log,
         }
     }
@@ -85,6 +90,7 @@ impl ServiceFactory for HttpListeners {
             name.clone(),
             listener,
             keepalive.http1,
+            self.accounts.strangers(name),
             self.snapshot.clone(),
             self.access_log.clone(),
             self.certificates.challenges().clone(),

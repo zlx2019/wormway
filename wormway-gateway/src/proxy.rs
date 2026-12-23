@@ -16,7 +16,7 @@ use pingora::lb::Backend;
 use pingora::proxy::{FailToProxy, ProxyHttp, ProxyWarnLogContext, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorSource, ErrorType, HTTPStatus, RetryType};
-use wormway_accounts::Account;
+use wormway_accounts::Counter;
 use wormway_core::config::{HashKey, LimitKey, Listener, Name};
 use wormway_core::routing::{self, Request};
 use wormway_runtime::{AccessLog, Direction, Record};
@@ -69,6 +69,8 @@ pub(crate) struct Proxy {
     access_log: Option<AccessLog>,
     /// The answers to the HTTP-01 challenges of ACME in progress.
     challenges: Challenges,
+    /// Counts what goes through for clients that are no consumer of the configuration.
+    strangers: Counter,
     /// The metrics of the requests that match no route.
     unrouted: RequestMetrics,
 }
@@ -120,10 +122,10 @@ pub(crate) struct RequestContext {
     turned_away: Option<Cow<'static, str>>,
     /// The consumer that the authentication of the route found.
     consumer: Option<String>,
-    /// Its account, if it is one of the configuration.
-    account: Option<Arc<Account>>,
-    /// The bytes of the request and of the response counted for the account so far.
-    accounted: [u64; 2],
+    /// Counts what goes through for it, if it is one of the configuration.
+    counter: Option<Counter>,
+    /// The bytes of the request and of the response that were counted so far.
+    passed: [u64; 2],
     /// Headers for the client besides those of the response: the cookies of the authentication
     /// service of the route, and where the client stands with its rate limit.
     own_headers: Vec<(CasedHeaderName, HeaderValue)>,
@@ -137,13 +139,15 @@ pub(crate) struct RequestContext {
 
 impl Proxy {
     /// Creates the application of listener `name` with `settings`, keeping HTTP/1.1 connections
-    /// for `keepalive` seconds, writing a line for every request to `access_log` if set, and
-    /// answering the HTTP-01 challenges of `challenges`. The settings passed validation, so this
-    /// fails only if the validation rules miss a case.
+    /// for `keepalive` seconds, counting with `strangers` what clients use that nobody knows,
+    /// writing a line for every request to `access_log` if set, and answering the HTTP-01
+    /// challenges of `challenges`. The settings passed validation, so this fails only if the
+    /// validation rules miss a case.
     pub(crate) fn new(
         name: Name,
         settings: &Listener,
         keepalive: Option<u64>,
+        strangers: Counter,
         snapshot: Arc<ArcSwap<GatewaySnapshot>>,
         access_log: Option<AccessLog>,
         challenges: Challenges,
@@ -159,6 +163,7 @@ impl Proxy {
             clients: Clients::new(settings)?,
             access_log,
             challenges,
+            strangers,
         })
     }
 
@@ -224,8 +229,8 @@ impl ProxyHttp for Proxy {
             body_bytes: 0,
             turned_away: None,
             consumer: None,
-            account: None,
-            accounted: [0; 2],
+            counter: None,
+            passed: [0; 2],
             own_headers: Vec::new(),
             pace: None,
             replacement: None,
@@ -334,7 +339,7 @@ impl ProxyHttp for Proxy {
         _end_of_stream: bool,
         ctx: &mut RequestContext,
     ) -> pingora::Result<()> {
-        count_for_consumer(session, ctx);
+        self.count_bytes(session, ctx);
         if session.was_upgraded() {
             return stay(ctx);
         }
@@ -566,7 +571,7 @@ impl ProxyHttp for Proxy {
             upstream.attempts.record(attempt_result(error));
         }
         count_traffic(ctx, status, duration);
-        count_for_consumer(session, ctx);
+        self.count_bytes(session, ctx).connect();
         let route = ctx.route.as_ref();
         if let Some(access_log) = &self.access_log
             && route.is_none_or(|route| route.access_log)
@@ -681,7 +686,7 @@ impl ProxyHttp for Proxy {
         end_of_stream: bool,
         ctx: &mut RequestContext,
     ) -> pingora::Result<Option<Duration>> {
-        count_for_consumer(session, ctx);
+        self.count_bytes(session, ctx);
         if session.was_upgraded() {
             stay(ctx)?;
         }
@@ -745,7 +750,8 @@ impl Proxy {
             .check(session.req_header(), &self.facts(ctx))
             .await
             .map_err(|refusal| Rejection::from_auth(refusal, auth))?;
-        (ctx.consumer, ctx.account) = (grant.consumer, grant.account);
+        ctx.counter = grant.account.map(|account| account.counter(&self.listener));
+        ctx.consumer = grant.consumer;
         let cookies = grant.cookies.into_iter();
         ctx.own_headers
             .extend(cookies.map(|cookie| (SET_COOKIE.clone(), cookie)));
@@ -760,6 +766,22 @@ impl Proxy {
         } else {
             Err(Rejection::Forbidden)
         }
+    }
+
+    /// Counts the bytes that have come and gone since the last time: for the consumer of the
+    /// request, if it is one of the configuration. Returns what counts.
+    fn count_bytes<'a>(&'a self, session: &Session, ctx: &'a mut RequestContext) -> &'a Counter {
+        let counter = ctx.counter.as_ref().unwrap_or(&self.strangers);
+        let now = [session.body_bytes_read(), session.body_bytes_sent()].map(|bytes| bytes as u64);
+        for ((direction, now), before) in [Direction::Up, Direction::Down]
+            .into_iter()
+            .zip(now)
+            .zip(&mut ctx.passed)
+        {
+            counter.add(direction, now.saturating_sub(*before));
+            *before = now;
+        }
+        counter
     }
 
     /// Answers a request that `route` turns away, and notes why.
@@ -1166,27 +1188,10 @@ impl Rejection {
     }
 }
 
-/// Counts what has come and gone since the last time for the consumer of the request, if it is
-/// one of the configuration.
-fn count_for_consumer(session: &Session, ctx: &mut RequestContext) {
-    let Some(account) = &ctx.account else {
-        return;
-    };
-    let now = [session.body_bytes_read(), session.body_bytes_sent()].map(|bytes| bytes as u64);
-    for ((direction, now), before) in [Direction::Up, Direction::Down]
-        .into_iter()
-        .zip(now)
-        .zip(&mut ctx.accounted)
-    {
-        account.add(direction, now.saturating_sub(*before));
-        *before = now;
-    }
-}
-
 /// Ends an upgraded connection, which can go on for days, once its consumer may not come in any
 /// longer or has used up its traffic.
 fn stay(ctx: &mut RequestContext) -> pingora::Result<()> {
-    let Some(account) = &ctx.account else {
+    let Some(account) = ctx.counter.as_ref().and_then(Counter::account) else {
         return Ok(());
     };
     account.check(SystemTime::now()).map_err(|refusal| {

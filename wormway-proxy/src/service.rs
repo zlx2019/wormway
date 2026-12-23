@@ -13,7 +13,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
-use wormway_accounts::{Account, Accounts, Session};
+use wormway_accounts::{Account, Accounts, Counter, Session};
 use wormway_core::config::{Listener, Name, PortRange, Protocol, Transport};
 use wormway_dns::Resolver;
 use wormway_outbound::{Addresses, ConnectError, Destination, Kind, Outbound};
@@ -89,6 +89,7 @@ impl ServiceFactory for ProxyListeners {
             udp_ports: settings.udp_ports,
             udp_address: settings.udp_address,
             udp_turn: AtomicU16::new(0),
+            strangers: self.0.accounts.strangers(name),
             metrics: ListenerMetrics::new(name.clone()),
         }))
     }
@@ -123,6 +124,8 @@ pub(crate) struct ProxyService {
     udp_address: Option<IpAddr>,
     /// Which of the ports comes next.
     udp_turn: AtomicU16,
+    /// Counts what goes through for clients that do not sign in.
+    pub(crate) strangers: Counter,
     /// Its metrics.
     pub(crate) metrics: ListenerMetrics,
 }

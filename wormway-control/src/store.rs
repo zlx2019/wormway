@@ -1,5 +1,8 @@
-//! The SQLite database: versions of the dynamic settings, small values of this instance, and
-//! the accounts and certificates of ACME. It holds private keys, so only its owner may read it.
+//! The SQLite database: versions of the dynamic settings, small values of this instance, the
+//! accounts and certificates of ACME, and what consumers have used. It holds private keys, so only
+//! its owner may read it.
+
+mod usage;
 
 use std::error::Error;
 use std::path::Path;
@@ -11,6 +14,7 @@ use sqlx::sqlite::{
 };
 use wormway_core::config::DynamicConfig;
 
+pub use self::usage::{UsageGroup, UsageQuery, UsageRecord, UsageSum};
 use crate::token::random_hex;
 
 /// Schema changes, embedded from `migrations/` at compile time.

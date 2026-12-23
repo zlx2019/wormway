@@ -1,4 +1,4 @@
-//! The Admin API: status, configuration, entities and metrics over HTTP, behind a bearer
+//! The Admin API: status, configuration, entities, usage and metrics over HTTP, behind a bearer
 //! token.
 
 mod auth;
@@ -8,6 +8,7 @@ mod credentials;
 mod entity;
 mod error;
 mod status;
+mod usage;
 
 use std::future::Future;
 use std::io;
@@ -79,7 +80,9 @@ impl Admin {
             .route("/api/v1/status", get(status::status))
             .route("/api/v1/status/upstreams", get(status::upstreams))
             .route("/api/v1/status/certificates", get(certificates::status))
+            .route("/api/v1/status/consumers", get(usage::consumers))
             .route("/api/v1/stats", get(status::stats))
+            .route("/api/v1/usage", get(usage::usage))
             .route("/api/v1/config", get(config::show).put(config::replace))
             .route("/api/v1/config/validate", post(config::validate))
             .route("/api/v1/config/versions", get(config::versions))
@@ -99,6 +102,10 @@ impl Admin {
             .route(
                 "/api/v1/consumers/{name}/api-keys",
                 post(credentials::add_api_key),
+            )
+            .route(
+                "/api/v1/consumers/{name}/reset-quota",
+                post(usage::reset_quota),
             )
             .route("/metrics", get(status::metrics));
         let protected = entity::routes(protected).route_layer(middleware::from_fn_with_state(

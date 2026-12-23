@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use wormway_core::config::{Listener, Name, Protocol};
 
+use crate::consumers::AccountsReport;
 use crate::datagram::{DatagramClient, StartedFlow};
 use crate::engine::Engine;
 use crate::health::HealthReport;
@@ -77,8 +78,8 @@ pub trait ServiceFactory: Send + Sync + 'static {
 }
 
 /// Service factories by protocol, the engines that build their shared state, and the reports
-/// of the health of the upstreams, of the certificates, of ACME and of the traffic. A listener
-/// whose protocol has no factory is rejected.
+/// of the health of the upstreams, of the certificates, of ACME, of the consumers and of the
+/// traffic. A listener whose protocol has no factory is rejected.
 #[derive(Default)]
 pub struct Services {
     /// The factory of each available protocol.
@@ -91,6 +92,8 @@ pub struct Services {
     tls: Option<Arc<dyn TlsReport>>,
     /// Reports the certificates that ACME manages and renews them on request, if ACME runs.
     acme: Option<Arc<dyn AcmeReport>>,
+    /// Reports the consumers and resets their quotas on request, if they have accounts.
+    accounts: Option<Arc<dyn AccountsReport>>,
     /// Reports the traffic of the last minute, if a service counts it.
     stats: Option<Arc<dyn StatsReport>>,
 }
@@ -126,6 +129,11 @@ impl Services {
         self.acme = Some(Arc::new(report));
     }
 
+    /// Sets the report of the consumers, replacing any previous one.
+    pub fn set_accounts_report(&mut self, report: impl AccountsReport) {
+        self.accounts = Some(Arc::new(report));
+    }
+
     /// Sets the report of the traffic of the last minute, replacing any previous one.
     pub fn set_stats_report(&mut self, report: impl StatsReport) {
         self.stats = Some(Arc::new(report));
@@ -149,6 +157,11 @@ impl Services {
     /// Returns the report of the certificates that ACME manages, if any.
     pub(crate) fn acme_report(&self) -> Option<&Arc<dyn AcmeReport>> {
         self.acme.as_ref()
+    }
+
+    /// Returns the report of the consumers, if any.
+    pub(crate) fn accounts_report(&self) -> Option<&Arc<dyn AccountsReport>> {
+        self.accounts.as_ref()
     }
 
     /// Returns the report of the traffic of the last minute, if any.

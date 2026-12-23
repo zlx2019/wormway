@@ -7,11 +7,13 @@
 //! routing table, through [`Engine`]; [`Server`] runs the listeners of a configuration and
 //! applies new ones. A [`HealthReport`] tells how the targets of the upstreams are doing, a
 //! [`TlsReport`] which certificates are in effect, an [`AcmeReport`] how ACME is getting its
-//! certificates, and a [`StatsReport`] how much traffic there was in the last minute. Services
-//! that pass connections on as they are do so with [`relay()`], and all of them write what they
-//! did to the [`AccessLog`]. On UDP listeners, what belongs together is a [`Flow`] of datagrams.
+//! certificates, an [`AccountsReport`] what the consumers have used, and a [`StatsReport`] how
+//! much traffic there was in the last minute. Services that pass connections on as they are do so
+//! with [`relay()`], and all of them write what they did to the [`AccessLog`]. On UDP listeners,
+//! what belongs together is a [`Flow`] of datagrams.
 
 mod access_log;
+mod consumers;
 mod datagram;
 mod engine;
 mod health;
@@ -28,6 +30,7 @@ mod telemetry;
 mod tls;
 
 pub use access_log::{AccessLog, Endpoint, Record};
+pub use consumers::{AccountsReport, ConsumerReport, ConsumerState};
 pub use datagram::{
     DatagramClient, Flow, StartedFlow, bind_datagrams, connect_datagrams, send_datagram,
     send_datagram_to,

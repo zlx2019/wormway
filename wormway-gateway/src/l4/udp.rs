@@ -28,6 +28,7 @@ use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
+use wormway_accounts::Accounts;
 use wormway_core::config::{Listener, Name};
 use wormway_runtime::{
     AccessLog, BoxError, Counted, DatagramClient, Direction, Flow, Service, ServiceFactory,
@@ -66,6 +67,8 @@ thread_local! {
 pub(crate) struct UdpListeners {
     /// Routes and upstreams in effect, shared by every listener.
     snapshot: Arc<ArcSwap<GatewaySnapshot>>,
+    /// Count what goes through.
+    accounts: Accounts,
     /// Where every listener writes the line of each flow, if the access log is on.
     access_log: Option<AccessLog>,
 }
@@ -74,10 +77,12 @@ impl UdpListeners {
     /// Creates the factory.
     pub(crate) fn new(
         snapshot: Arc<ArcSwap<GatewaySnapshot>>,
+        accounts: Accounts,
         access_log: Option<AccessLog>,
     ) -> Self {
         Self {
             snapshot,
+            accounts,
             access_log,
         }
     }
@@ -87,7 +92,7 @@ impl ServiceFactory for UdpListeners {
     /// Builds the service.
     fn create(&self, name: &Name, _: &Listener) -> Result<Arc<dyn Service>, BoxError> {
         Ok(Arc::new(UdpService {
-            common: Common::new(name.clone(), self.access_log.clone()),
+            common: Common::new(name.clone(), &self.accounts, self.access_log.clone()),
             snapshot: self.snapshot.clone(),
         }))
     }
@@ -119,6 +124,7 @@ impl Service for UdpService {
         let (mut trip, mut tried) = (Trip::default(), Vec::new());
         match self.open(ends, &mut trip, &mut tried) {
             Ok(passage) => {
+                self.common.strangers.connect();
                 let passage = Arc::new(passage);
                 let run = Run {
                     passage: passage.clone(),
@@ -409,6 +415,7 @@ impl Passage {
     /// Counts a datagram of `bytes` that goes `direction`.
     fn count(&self, direction: Direction, bytes: usize) {
         self.counted.add(direction, bytes);
+        self.service.common.strangers.add(direction, bytes as u64);
         if let Some(metrics) = self.metrics() {
             metrics.pass(direction, bytes);
         }

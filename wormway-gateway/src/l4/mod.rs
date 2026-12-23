@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use pingora::Error;
 use pingora::lb::Backend;
+use wormway_accounts::{Accounts, Counter};
 use wormway_core::config::{LimitKey, Name};
 use wormway_core::routing::{Request, RequestHeaders};
 use wormway_runtime::{AccessLog, Counted, Record};
@@ -40,6 +41,8 @@ struct Common {
     listener: Name,
     /// Where the line of each connection or flow goes, if the access log is on.
     access_log: Option<AccessLog>,
+    /// Counts what goes through. Nobody has to say here who they are.
+    strangers: Counter,
     /// The metrics of what matches no route.
     unrouted: ConnectionMetrics,
 }
@@ -117,10 +120,12 @@ impl Refusal {
 }
 
 impl Common {
-    /// Creates what the service of `listener` needs, which writes to `access_log` if set.
-    fn new(listener: Name, access_log: Option<AccessLog>) -> Self {
+    /// Creates what the service of `listener` needs, which has `accounts` count what goes through,
+    /// and writes to `access_log` if set.
+    fn new(listener: Name, accounts: &Accounts, access_log: Option<AccessLog>) -> Self {
         Self {
             unrouted: ConnectionMetrics::new(listener.clone(), None),
+            strangers: accounts.strangers(&listener),
             listener,
             access_log,
         }

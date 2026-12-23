@@ -71,8 +71,9 @@ impl ConsumerLimits {
     }
 }
 
-/// The traffic that a consumer may have in a period: what it sends and what it gets. Once it is
-/// used up, its requests get 429 and its connections end, until the next period starts.
+/// The traffic that a consumer may have in a period: what it sends and what it gets, which on
+/// routes for HTTP is the content of its requests and of the responses. Once it is used up, its
+/// requests get 429 and its connections end, until the next period starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

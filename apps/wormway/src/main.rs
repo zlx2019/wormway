@@ -8,6 +8,7 @@ mod load;
 mod logging;
 mod run;
 mod signals;
+mod usage;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

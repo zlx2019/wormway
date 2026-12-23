@@ -16,6 +16,7 @@ use pingora::lb::Backend;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
+use wormway_accounts::{Accounts, Counter};
 use wormway_core::config::{Listener, Name, Protocol};
 use wormway_runtime::{
     AccessLog, BoxError, BoxFuture, Connection, Counted, Direction, End, Meter, Pass, Service,
@@ -46,6 +47,8 @@ pub(crate) struct TcpListeners {
     snapshot: Arc<ArcSwap<GatewaySnapshot>>,
     /// Certificates of the listeners where TLS ends.
     certificates: Certificates,
+    /// Count what goes through.
+    accounts: Accounts,
     /// Where every listener writes the line of each connection, if the access log is on.
     access_log: Option<AccessLog>,
 }
@@ -55,11 +58,13 @@ impl TcpListeners {
     pub(crate) fn new(
         snapshot: Arc<ArcSwap<GatewaySnapshot>>,
         certificates: Certificates,
+        accounts: Accounts,
         access_log: Option<AccessLog>,
     ) -> Self {
         Self {
             snapshot,
             certificates,
+            accounts,
             access_log,
         }
     }
@@ -78,7 +83,7 @@ impl ServiceFactory for TcpListeners {
             (_, None) => Start::Plain,
         };
         Ok(Arc::new(TcpService {
-            common: Common::new(name.clone(), self.access_log.clone()),
+            common: Common::new(name.clone(), &self.accounts, self.access_log.clone()),
             start,
             snapshot: self.snapshot.clone(),
         }))
@@ -200,12 +205,15 @@ impl TcpService {
             },
         };
         let Passing { ends, trip, .. } = &mut passing;
+        let sent = client.first.len();
         let connected = Box::pin(self.connect(ends, &mut client, trip, started)).await;
         match connected {
             Ok(mut upstream) => {
+                self.common.strangers.connect();
                 passing.outcome.status = 200;
                 let Passing { trip, counted, .. } = &passing;
-                let error = self.relay(&mut client, &mut upstream, trip, counted).await;
+                let relay = self.relay(&mut client, &mut upstream, trip, counted, sent);
+                let error = relay.await;
                 passing.outcome.error = error;
             }
             Err(refusal) => {
@@ -349,24 +357,28 @@ impl TcpService {
     }
 
     /// Relays between `client` and `upstream` until both are done, counting the bytes in
-    /// `counted`. Returns why the connection ended early, if it did.
+    /// `counted`, with those that were `sent` to the upstream before. Returns why the connection
+    /// ended early, if it did.
     async fn relay(
         &self,
         client: &mut Client,
         upstream: &mut Stream,
         trip: &Trip,
         counted: &Counted,
+        sent: usize,
     ) -> Option<Cow<'static, str>> {
         let route = trip.route.as_ref()?;
         let idle = route.timeouts.idle(false).get();
         let measured = Measured {
             counted,
             metrics: self.common.metrics(trip),
+            strangers: &self.common.strangers,
             pace: route
                 .bandwidth_limit
                 .as_ref()
                 .map(|limit| Mutex::new(Pace::new(limit))),
         };
+        measured.count(Direction::Up, sent);
         match relay(&mut client.stream, upstream, idle, &measured).await {
             End::Finished | End::Stopped => None,
             End::Idle => Some("silent for too long".into()),
@@ -411,6 +423,8 @@ struct Measured<'a> {
     counted: &'a Counted,
     /// The bytes of its route.
     metrics: &'a ConnectionMetrics,
+    /// The bytes of its listener.
+    strangers: &'a Counter,
     /// Spreads what goes to the client over time.
     pace: Option<Mutex<Pace>>,
 }
@@ -433,6 +447,7 @@ impl Meter for Measured<'_> {
     fn count(&self, direction: Direction, bytes: usize) -> Pass {
         self.counted.add(direction, bytes);
         self.metrics.pass(direction, bytes);
+        self.strangers.add(direction, bytes as u64);
         let pause = self.paced(direction, |pace| pace.pause(bytes, Instant::now()));
         pause.flatten().map_or(Pass::On, Pass::After)
     }

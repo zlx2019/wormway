@@ -26,12 +26,15 @@ use wormway_tls::Certificates;
 
 use crate::acme::AcmeStore;
 use crate::signals::{Signal, Signals};
+use crate::usage::{self, UsageDatabase};
 use crate::{ADMIN_TOKEN_ENV, limits, load, logging};
 
 /// Name of the database file in the data directory.
 const DATABASE_FILE: &str = "wormway.db";
 /// How long the Admin API may take to finish its requests on shutdown.
 const ADMIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long saving what was used may take after a second shutdown signal.
+const LAST_SAVE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What the control plane starts from.
 struct Setup {
@@ -130,24 +133,24 @@ fn data_plane(threads: usize) -> std::io::Result<Runtime> {
 
 /// Service factories and engines of the protocols built into this binary, with the static settings
 /// of `config`: the certificates, ACME, which keeps its accounts and certificates in `store`, the
-/// consumers, the outbounds, and the proxies and the gateway, which send connections through them
-/// and write to `access_log` if set. `threads`
-/// is the number of data-plane workers; relative paths are resolved against `config_dir`. Returns
-/// ACME as well, to run it.
+/// consumers, whose usage is kept there as well, the outbounds, and the proxies and the gateway,
+/// which send connections through them and write to `access_log` if set. `threads` is the number
+/// of data-plane workers; relative paths are resolved against `config_dir`. Returns ACME and the
+/// accounts of the consumers as well, to run them.
 fn services(
     threads: usize,
     config: &Config,
     config_dir: &Path,
     access_log: Option<AccessLog>,
     store: Store,
-) -> (Services, Acme) {
+) -> (Services, Acme, Accounts) {
     let mut services = Services::new();
     let certificates = Certificates::new(config_dir);
     certificates.register(&mut services);
-    let store = AcmeStore(store);
-    let acme = Acme::new(&config.acme, certificates.clone(), store, config_dir);
+    let acme_store = AcmeStore(store.clone());
+    let acme = Acme::new(&config.acme, certificates.clone(), acme_store, config_dir);
     acme.register(&mut services);
-    let accounts = Accounts::new();
+    let accounts = Accounts::with_store(UsageDatabase(store));
     accounts.register(&mut services);
     let resolver = Resolver::new(config.dns.clone());
     let outbounds = Outbounds::new(resolver.clone(), certificates.clone());
@@ -158,7 +161,7 @@ fn services(
         resolver,
         outbounds.clone(),
     );
-    let mut gateway = Gateway::new(threads, certificates, accounts, outbounds)
+    let mut gateway = Gateway::new(threads, certificates, accounts.clone(), outbounds)
         .with_upstream_keepalive_pool_size(config.server.upstream_keepalive_pool_size);
     if let Some(access_log) = access_log {
         proxy = proxy.with_access_log(access_log.clone());
@@ -166,7 +169,7 @@ fn services(
     }
     proxy.register(&mut services);
     gateway.register(&mut services);
-    (services, acme)
+    (services, acme, accounts)
 }
 
 /// Serves until a shutdown signal. A second shutdown signal closes open connections at once.
@@ -191,7 +194,7 @@ async fn serve(setup: Setup, data_plane: Handle) -> anyhow::Result<ExitCode> {
     }
     let workers = data_plane.metrics().num_workers();
     let config_dir = load::config_dir(&path);
-    let (services, acme) = services(
+    let (services, acme, accounts) = services(
         workers,
         &config,
         config_dir,
@@ -201,6 +204,8 @@ async fn serve(setup: Setup, data_plane: Handle) -> anyhow::Result<ExitCode> {
     let server = Arc::new(Server::start(data_plane, services, config).await?);
     tokio::spawn(metrics.clone().keep_up());
     tokio::spawn(acme.run());
+    tokio::spawn(accounts.clone().run());
+    tokio::spawn(usage::sum_up(store.clone()));
     let admin = Admin::new(server.clone(), store.clone(), token, metrics).await?;
     let listener = TcpListener::bind(admin_addr)
         .await
@@ -242,6 +247,8 @@ async fn serve(setup: Setup, data_plane: Handle) -> anyhow::Result<ExitCode> {
         let _ = stop_admin.send(());
         stop_admin_api(admin_task).await;
         server.shutdown().await;
+        // Every connection is counted by now.
+        accounts.save().await;
         store.close().await;
     };
     tokio::select! {
@@ -251,6 +258,10 @@ async fn serve(setup: Setup, data_plane: Handle) -> anyhow::Result<ExitCode> {
         }
         () = next_shutdown(&mut signals) => {
             warn!("second shutdown signal, closing open connections now");
+            let saved = tokio::time::timeout(LAST_SAVE_TIMEOUT, accounts.save()).await;
+            if saved.is_err() {
+                warn!("the usage since the last minute could not be saved in time");
+            }
             Ok(ExitCode::FAILURE)
         }
     }

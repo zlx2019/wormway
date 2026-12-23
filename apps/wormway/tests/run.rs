@@ -936,3 +936,86 @@ fn reports_problems_with_applied_settings() {
     assert_eq!(code, Some(1));
     assert!(err.contains("cannot reach the Admin API"), "{err}");
 }
+
+/// Sends a request with the API key `test` to the listener at `addr`, and returns the status.
+fn with_api_key(addr: &str) -> u16 {
+    let mut stream = TcpStream::connect(addr).expect("connect to the listener");
+    let limited = stream.set_read_timeout(Some(PATIENCE));
+    limited.expect("set the read timeout");
+    let request = "GET / HTTP/1.1\r\nHost: a.test\r\nX-API-Key: test\r\nConnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).expect("send");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read");
+    let status = response.get(9..12).and_then(|code| code.parse().ok());
+    status.expect("status code")
+}
+
+/// What consumers use is saved when Wormway stops, so that quotas go on where they were when it
+/// starts again, until they are reset.
+#[test]
+fn keeps_usage_across_restarts() {
+    let key = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    let text = format!(
+        "version = 1\n[config]\nsource = \"file\"\n{ADMIN}\
+         [listeners.web]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"http\"\n\
+         [routes.hello]\nauth = {{ api_key = true }}\n\
+         respond = {{ status = 200, body = \"hello, world\" }}\n\
+         [consumers.alice]\napi_keys = [\"{key}\"]\n\
+         quota = {{ traffic = \"15B\", per = \"total\" }}\n"
+    );
+    let path = temp_config("run-usage", &text);
+    let start = || {
+        let mut wormway = Wormway::start_with_env(&path, &[("WORMWAY_ADMIN_TOKEN", "secret")]);
+        let web = wormway.listener_addr("web");
+        let admin = wormway.admin_addr();
+        (wormway, web, admin)
+    };
+    let api = |admin: &str, method: &str, path: &str| {
+        let (status, body) = request(admin, method, path, Some("secret"), "");
+        (status, serde_json::from_str(&body).unwrap_or_default())
+    };
+    // Requests are counted once they are over, which may be after the answer.
+    let wait_for_used = |admin: &str, bytes: u64| {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let (_, body): (_, serde_json::Value) = api(admin, "GET", "/api/v1/status/consumers");
+            let alice = &body["consumers"][0];
+            if alice["used"] == bytes {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{alice}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let (mut wormway, web, admin) = start();
+    assert_eq!(with_api_key(&web), 200);
+    wait_for_used(&admin, 12);
+    assert_eq!(with_api_key(&web), 200);
+    wait_for_used(&admin, 24);
+    assert_eq!(with_api_key(&web), 429);
+    wormway.signal("TERM");
+    assert_eq!(wormway.exit_code(), Some(0));
+
+    let (mut wormway, web, admin) = start();
+    assert_eq!(with_api_key(&web), 429);
+    wait_for_used(&admin, 24);
+    let (_, body) = api(&admin, "GET", "/api/v1/usage?group=consumer&listener=web");
+    let alice = &body["usage"][1];
+    let expected = serde_json::json!({
+        "consumer": "alice", "upload": 0, "download": 24, "connections": 2,
+    });
+    assert_eq!(alice, &expected, "{body}");
+    assert_eq!(body["usage"][0]["consumer"], serde_json::Value::Null);
+
+    let (status, _) = api(&admin, "POST", "/api/v1/consumers/alice/reset-quota");
+    assert_eq!(status, 204);
+    assert_eq!(with_api_key(&web), 200);
+    wait_for_used(&admin, 12);
+    wormway.signal("TERM");
+    assert_eq!(wormway.exit_code(), Some(0));
+
+    let (_wormway, web, admin) = start();
+    wait_for_used(&admin, 12);
+    assert_eq!(with_api_key(&web), 200);
+}

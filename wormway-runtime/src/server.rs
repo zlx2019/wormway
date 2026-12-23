@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::task::TaskTracker;
 use wormway_core::config::{Config, ConfigError, Listener, Name, Protocol};
 
+use crate::consumers::ConsumerReport;
 use crate::engine::Staged;
 use crate::health::UpstreamReport;
 use crate::host::Host;
@@ -206,6 +207,30 @@ impl Server {
         self.services
             .acme_report()
             .is_some_and(|report| report.renew(name))
+    }
+
+    /// Returns how the consumers are doing; none without a report of theirs.
+    pub fn consumers(&self) -> Vec<ConsumerReport> {
+        self.services
+            .accounts_report()
+            .map(|report| report.consumers())
+            .unwrap_or_default()
+    }
+
+    /// Has what was used until now saved, if it is saved at all.
+    pub async fn save_usage(&self) {
+        if let Some(report) = self.services.accounts_report() {
+            report.save_usage().await;
+        }
+    }
+
+    /// Has what consumer `name` has used in its period no longer count towards its quota. Returns
+    /// `false` if there is no such consumer.
+    pub async fn reset_quota(&self, name: &Name) -> Result<bool, BoxError> {
+        match self.services.accounts_report() {
+            Some(report) => report.reset_quota(name).await,
+            None => Ok(false),
+        }
     }
 
     /// Returns the traffic of the last minute, if a service counts it.

@@ -181,8 +181,14 @@ impl Passage {
     /// Starts to count what goes through, as a connection of the consumer with `account` if
     /// clients have to say who they are.
     pub(crate) fn count(&mut self, account: Option<&Arc<Account>>) -> Result<Arc<Tally>, Refusal> {
-        let session = account.map(|account| account.open()).transpose()?;
-        Ok(self.count_for(session.map(Arc::new)))
+        let session = match account {
+            Some(account) => Some(Arc::new(account.open(&self.service.listener)?)),
+            None => {
+                self.service.strangers.connect();
+                None
+            }
+        };
+        Ok(self.count_for(session))
     }
 
     /// Starts to count what goes through as part of `session`.
@@ -292,8 +298,13 @@ impl Meter for Tally {
     fn count(&self, direction: Direction, bytes: usize) -> Pass {
         self.counted.add(direction, bytes);
         self.service.metrics.pass(direction, bytes);
-        let session = self.session.as_ref();
-        session.map_or(Pass::On, |session| session.count(direction, bytes))
+        match &self.session {
+            Some(session) => session.count(direction, bytes),
+            None => {
+                self.service.strangers.add(direction, bytes as u64);
+                Pass::On
+            }
+        }
     }
 
     /// Reads as much at once as the limits of the consumer leave.

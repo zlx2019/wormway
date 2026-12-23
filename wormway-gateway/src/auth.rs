@@ -887,7 +887,8 @@ mod tests {
         );
         let consumers = consumers(&text, Path::new(".")).await;
         let spent = consumers.accounts.find("spent").unwrap();
-        spent.add(wormway_runtime::Direction::Up, 1);
+        let counter = spent.counter(&"web".parse().unwrap());
+        counter.add(wormway_runtime::Direction::Up, 1);
         let route = "[routes.api]\nrespond = { status = 204 }\n";
         let auth = authentication(
             &format!("{route}auth = {{ certificate = true, api_key = true }}\n"),

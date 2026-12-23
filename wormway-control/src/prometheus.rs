@@ -4,7 +4,7 @@ use std::fmt::Write;
 use std::time::{Duration, UNIX_EPOCH};
 
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
-use wormway_runtime::{CertificateReport, TargetState, UpstreamReport};
+use wormway_runtime::{CertificateReport, ConsumerReport, TargetState, UpstreamReport};
 
 /// Upper bounds of the buckets of every histogram, in seconds: from 5 milliseconds to a minute.
 const BUCKETS: [f64; 13] = [
@@ -73,6 +73,7 @@ pub(crate) fn write_state(
         write_family(
             out,
             name,
+            "gauge",
             "Whether a target of an upstream gets requests: 1 when its checks pass or it has none, 0 when the active checks failed or the passive checks took it out.",
         );
         for upstream in upstreams {
@@ -92,6 +93,7 @@ pub(crate) fn write_state(
         write_family(
             out,
             name,
+            "gauge",
             "When a certificate in effect expires, in seconds since the Unix epoch.",
         );
         for certificate in certificates {
@@ -109,13 +111,89 @@ pub(crate) fn write_state(
     }
 }
 
-/// Writes the help and type lines of gauge `name`.
-fn write_family(out: &mut String, name: &str, help: &str) {
+/// Returns a number of a consumer, if it has one.
+type Number = fn(&ConsumerReport) -> Option<u64>;
+
+/// Writes what each of `consumers` uses in the Prometheus text format, as [`write_state`] does.
+pub(crate) fn write_consumers(out: &mut String, consumers: &[ConsumerReport]) {
+    let families: [(&str, &str, &str, Number); 4] = [
+        (
+            "wormway_consumer_connections",
+            "gauge",
+            "Open connections of a consumer.",
+            |consumer| Some(consumer.connections as u64),
+        ),
+        (
+            "wormway_consumer_bytes_total",
+            "counter",
+            "Bytes both ways of a consumer.",
+            |consumer| Some(consumer.total),
+        ),
+        (
+            "wormway_consumer_used_bytes",
+            "gauge",
+            "Bytes both ways of a consumer in the period of its quota, or in the month without one.",
+            |consumer| Some(consumer.used),
+        ),
+        (
+            "wormway_consumer_quota_bytes",
+            "gauge",
+            "The most bytes that a consumer with a quota may use in its period.",
+            |consumer| consumer.quota,
+        ),
+    ];
+    for (name, kind, help, number) in families {
+        let numbers = consumers.iter();
+        let numbers = numbers.filter_map(|consumer| Some((&consumer.name, number(consumer)?)));
+        let mut numbers = numbers.peekable();
+        if numbers.peek().is_none() {
+            continue;
+        }
+        write_family(out, name, kind, help);
+        for (consumer, number) in numbers {
+            let _ = writeln!(out, "{name}{{consumer=\"{consumer}\"}} {number}");
+        }
+        out.push('\n');
+    }
+}
+
+/// Writes the help and type lines of `name`, a metric of this `kind`.
+fn write_family(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} gauge");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
 }
 
 /// The recorder could not be installed, usually because another one already was.
 #[derive(Debug, thiserror::Error)]
 #[error("cannot install the metrics recorder")]
 pub struct MetricsError(#[source] BuildError);
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use wormway_runtime::ConsumerState;
+
+    use super::*;
+
+    /// Metrics that no consumer has a number for are left out altogether.
+    #[test]
+    fn leaves_out_metrics_without_numbers() {
+        let mut text = String::new();
+        write_consumers(&mut text, &[]);
+        assert_eq!(text, "");
+        let consumer = ConsumerReport {
+            name: "alice".parse().unwrap(),
+            state: ConsumerState::Active,
+            connections: 1,
+            total: 2,
+            used: 3,
+            quota: None,
+            since: SystemTime::now(),
+            until: None,
+        };
+        write_consumers(&mut text, &[consumer]);
+        assert_eq!(text.matches("# TYPE ").count(), 3, "{text}");
+        assert!(!text.contains("quota_bytes"), "{text}");
+    }
+}

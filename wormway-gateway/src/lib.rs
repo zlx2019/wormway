@@ -62,6 +62,8 @@ pub struct Gateway {
     conf: ServerConf,
     /// Certificates of the listeners with TLS.
     certificates: Certificates,
+    /// The accounts of the consumers.
+    accounts: Accounts,
     /// The outbounds that upstreams name.
     outbounds: Outbounds,
     /// Where the line of each request and connection goes, if the access log is on.
@@ -85,9 +87,12 @@ impl Gateway {
             ..ServerConf::default()
         };
         Self {
-            snapshot: Arc::new(ArcSwap::from_pointee(GatewaySnapshot::new(accounts))),
+            snapshot: Arc::new(ArcSwap::from_pointee(GatewaySnapshot::new(
+                accounts.clone(),
+            ))),
             conf,
             certificates,
+            accounts,
             outbounds,
             access_log: None,
         }
@@ -125,16 +130,22 @@ impl Gateway {
         let tcp = TcpListeners::new(
             self.snapshot.clone(),
             self.certificates.clone(),
+            self.accounts.clone(),
             self.access_log.clone(),
         );
         services.register(Protocol::Tcp, tcp.clone());
         services.register(Protocol::Tls, tcp);
-        let udp = UdpListeners::new(self.snapshot.clone(), self.access_log.clone());
+        let udp = UdpListeners::new(
+            self.snapshot.clone(),
+            self.accounts.clone(),
+            self.access_log.clone(),
+        );
         services.register(Protocol::Udp, udp);
         let http = HttpListeners::new(
             self.snapshot,
             Arc::new(self.conf),
             self.certificates,
+            self.accounts,
             self.access_log,
         );
         services.register(Protocol::Http, http);

@@ -287,12 +287,13 @@ pub(crate) async fn upstreams(State(admin): State<Arc<Admin>>) -> Json<Upstreams
     Json(UpstreamsResponse { upstreams })
 }
 
-/// `GET /metrics`: metrics in the Prometheus text format, with the state of the upstreams and
-/// the certificates as it is now.
+/// `GET /metrics`: metrics in the Prometheus text format, with the state of the upstreams, the
+/// certificates and the consumers as it is now.
 pub(crate) async fn metrics(State(admin): State<Arc<Admin>>) -> impl IntoResponse {
     let mut text = admin.metrics.render();
     let (upstreams, certificates) = (admin.server.upstreams(), admin.server.certificates());
     prometheus::write_state(&mut text, &upstreams, &certificates);
+    prometheus::write_consumers(&mut text, &admin.server.consumers());
     (
         [(
             header::CONTENT_TYPE,

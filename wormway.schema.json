@@ -1580,7 +1580,7 @@
     },
     "Quota": {
       "additionalProperties": false,
-      "description": "The traffic that a consumer may have in a period: what it sends and what it gets. Once it is\nused up, its requests get 429 and its connections end, until the next period starts.",
+      "description": "The traffic that a consumer may have in a period: what it sends and what it gets, which on\nroutes for HTTP is the content of its requests and of the responses. Once it is used up, its\nrequests get 429 and its connections end, until the next period starts.",
       "properties": {
         "per": {
           "anyOf": [
