@@ -1,8 +1,9 @@
 //! Probes of the active health checks: a TCP connection, or a request that reaches the target
 //! the way the requests of its upstream do.
 
+use std::borrow::Cow;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use pingora::ErrorType;
@@ -42,10 +43,11 @@ impl Prober {
         connect: &Connect,
         target: &Backend,
     ) -> Result<(), String> {
+        let target = probed(check, target);
         let probe = async {
             match check.kind {
-                HealthCheckKind::Tcp => tcp(target).await,
-                HealthCheckKind::Http => self.http(check, connect, target).await,
+                HealthCheckKind::Tcp => tcp(&target).await,
+                HealthCheckKind::Http => self.http(check, connect, &target).await,
             }
         };
         tokio::time::timeout(check.timeout().get(), probe)
@@ -103,6 +105,17 @@ impl Prober {
         {}
         Ok(())
     }
+}
+
+/// Returns what a probe of `target` connects to: the target, at the port of `check` if it has
+/// one.
+fn probed<'a>(check: &HealthCheck, target: &'a Backend) -> Cow<'a, Backend> {
+    let (Some(port), PeerAddr::Inet(address)) = (check.port, &target.addr) else {
+        return Cow::Borrowed(target);
+    };
+    let mut target = target.clone();
+    target.addr = PeerAddr::Inet(SocketAddr::new(address.ip(), port.get()));
+    Cow::Owned(target)
 }
 
 /// Connects to `target` over TCP, or to its Unix socket.
@@ -198,6 +211,7 @@ mod tests {
     fn check(kind: HealthCheckKind) -> HealthCheck {
         HealthCheck {
             kind,
+            port: None,
             path: None,
             host: None,
             status: None,

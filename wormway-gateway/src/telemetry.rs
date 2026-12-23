@@ -16,6 +16,8 @@ const REQUEST_DURATION: &str = "wormway_http_request_duration_seconds";
 const CONNECTIONS_TOTAL: &str = "wormway_l4_connections_total";
 /// Bytes of the connections passed on, by listener, route and direction.
 const BYTES_TOTAL: &str = "wormway_l4_bytes_total";
+/// Datagrams that were lost for want of room, by listener, route and direction.
+const DATAGRAMS_LOST_TOTAL: &str = "wormway_l4_datagrams_lost_total";
 /// Attempts at the targets of the upstreams, by upstream and result.
 const UPSTREAM_REQUESTS_TOTAL: &str = "wormway_upstream_requests_total";
 /// Requests turned away by the rate limit of their route, by route.
@@ -33,11 +35,15 @@ pub(crate) fn describe() {
     );
     describe_counter!(
         CONNECTIONS_TOTAL,
-        "TCP and TLS connections passed on that ended, by listener, route (empty without one) and status, which says how they went as for HTTP: 200 when the upstream was reached."
+        "Connections and flows of datagrams passed on that ended, by listener, route (empty without one) and status, which says how they went as for HTTP: 200 when the upstream was reached."
     );
     describe_counter!(
         BYTES_TOTAL,
-        "Bytes of the TCP and TLS connections passed on, by listener, route and direction: in, from the clients, or out, to them."
+        "Bytes of the connections and flows of datagrams passed on, by listener, route and direction: in, from the clients, or out, to them."
+    );
+    describe_counter!(
+        DATAGRAMS_LOST_TOTAL,
+        "Datagrams that were not sent on because the system had no room for them, by listener, route and direction."
     );
     describe_counter!(
         UPSTREAM_REQUESTS_TOTAL,
@@ -134,6 +140,8 @@ pub(crate) struct ConnectionMetrics {
     connections: ByStatus,
     /// Counters of the bytes, from the clients and to them.
     bytes: [OnceLock<Counter>; 2],
+    /// Counters of the datagrams lost, from the clients and to them.
+    lost: [OnceLock<Counter>; 2],
 }
 
 impl ConnectionMetrics {
@@ -145,6 +153,7 @@ impl ConnectionMetrics {
             route,
             connections: ByStatus::new(),
             bytes: [const { OnceLock::new() }; 2],
+            lost: [const { OnceLock::new() }; 2],
         }
     }
 
@@ -167,20 +176,35 @@ impl ConnectionMetrics {
 
     /// Counts `bytes` that went `direction`.
     pub(crate) fn pass(&self, direction: Direction, bytes: usize) {
-        let (index, name) = match direction {
+        self.by_direction(&self.bytes, BYTES_TOTAL, direction)
+            .increment(bytes as u64);
+    }
+
+    /// Counts a datagram that should have gone `direction` but was lost.
+    pub(crate) fn lose(&self, direction: Direction) {
+        self.by_direction(&self.lost, DATAGRAMS_LOST_TOTAL, direction)
+            .increment(1);
+    }
+
+    /// Returns the counter of metric `name` for `direction`, kept in `handles`.
+    fn by_direction<'a>(
+        &self,
+        handles: &'a [OnceLock<Counter>; 2],
+        name: &'static str,
+        direction: Direction,
+    ) -> &'a Counter {
+        let (index, label_value) = match direction {
             Direction::Up => (0, "in"),
             Direction::Down => (1, "out"),
         };
-        self.bytes[index]
-            .get_or_init(|| {
-                counter!(
-                    BYTES_TOTAL,
-                    "listener" => self.listener.to_string(),
-                    "route" => label(self.route.as_ref()),
-                    "direction" => name
-                )
-            })
-            .increment(bytes as u64);
+        handles[index].get_or_init(|| {
+            counter!(
+                name,
+                "listener" => self.listener.to_string(),
+                "route" => label(self.route.as_ref()),
+                "direction" => label_value
+            )
+        })
     }
 }
 

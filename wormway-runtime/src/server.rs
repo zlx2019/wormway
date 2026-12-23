@@ -18,7 +18,7 @@ use crate::health::UpstreamReport;
 use crate::host::Host;
 use crate::service::{BoxError, ServiceFactory, Services};
 use crate::snapshot::Snapshot;
-use crate::socket::{self, Bound, Socket, SocketOptions};
+use crate::socket::{self, Bound, Socket, SocketOptions, Transport};
 use crate::stats::TrafficReport;
 use crate::telemetry;
 use crate::tls::{AcmeCertificateReport, CertificateReport};
@@ -294,12 +294,14 @@ impl Server {
         let mut kept = vec![false; state.sockets.len()];
         let mut sockets = Vec::new();
         for (name, (listener, host)) in &hosts {
+            let transport = Transport::of(listener.protocol);
             for &addr in &listener.listen {
                 // A fixed port keeps its socket whichever listener takes it over. Port 0 binds
                 // any free port, so its socket is kept only for the same, unchanged service.
                 let reusable = |&(i, socket): &(usize, &Socket)| {
                     !kept[i]
                         && socket.configured == addr
+                        && socket.transport == transport
                         && (addr.port() != 0 || Arc::ptr_eq(&socket.target.load(), host))
                 };
                 let planned = match state.sockets.iter().enumerate().find(reusable) {
@@ -308,7 +310,7 @@ impl Server {
                         Planned::Kept(i)
                     }
                     None => Planned::New(
-                        socket::bind(addr, self.socket_options, &self.handle).map_err(
+                        socket::bind(addr, transport, self.socket_options, &self.handle).map_err(
                             |source| ApplyError::Bind {
                                 listener: name.clone(),
                                 addr,

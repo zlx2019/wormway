@@ -1,7 +1,10 @@
 //! Rules of the listeners that pass connections on without looking into what they carry, and of
 //! the routes on them: only settings that mean something without HTTP.
 
-use super::super::{Config, HashKey, Issue, LimitKey, Listener, Name, Protocol, Route};
+use super::super::{
+    Config, HashKey, Issue, LimitKey, Listener, Name, Protocol, ProxyProtocol, Route,
+    TargetAddress, Upstream,
+};
 
 /// The longest name of an application protocol, whose length TLS writes in a byte.
 const MAX_ALPN_LEN: usize = 255;
@@ -64,6 +67,18 @@ pub(super) fn check_listener(name: &Name, listener: &Listener, issues: &mut Vec<
             "not with protocol \"tls\", which passes TLS on as it is: protocol \"tcp\" ends it here",
         ));
     }
+    if listener.protocol.takes_datagrams() {
+        for (field, set) in [
+            ("tls", listener.tls.is_some()),
+            ("trusted_proxies", !listener.trusted_proxies.is_empty()),
+            ("proxy_protocol", listener.proxy_protocol.is_some()),
+        ] {
+            if set {
+                let problem = "not with protocol \"udp\", which has no connections";
+                issues.push(Issue::new(format!("listeners.{name}.{field}"), problem));
+            }
+        }
+    }
 }
 
 /// Route `name` uses only settings that mean something on its listeners.
@@ -80,7 +95,7 @@ pub(super) fn check_route(config: &Config, name: &Name, route: &Route, issues: &
                 ("timeouts.idle", route.timeouts.idle.is_some()),
             ] {
                 if set {
-                    let problem = "only for routes on listeners with protocol \"tcp\" or \"tls\", named in listeners";
+                    let problem = "only for routes on listeners with protocol \"tcp\", \"tls\" or \"udp\", named in listeners";
                     issues.push(Issue::new(at(field), problem));
                 }
             }
@@ -96,6 +111,57 @@ pub(super) fn check_route(config: &Config, name: &Name, route: &Route, issues: &
             check_hosts(config, &at, route, issues);
         }
     }
+    if route.takes_datagrams(config) {
+        check_datagrams(config, &at, route, issues);
+    } else if route.responses.is_some() {
+        let problem = "only for routes on listeners with protocol \"udp\", named in listeners";
+        issues.push(Issue::new(at("responses"), problem));
+    }
+}
+
+/// Datagrams are told the client in the one version that has them, and go to upstreams that
+/// take them.
+fn check_datagrams(
+    config: &Config,
+    at: &dyn Fn(&str) -> String,
+    route: &Route,
+    issues: &mut Vec<Issue>,
+) {
+    if route.proxy_protocol == Some(ProxyProtocol::V1) {
+        let problem =
+            "must be \"v2\" on listeners with protocol \"udp\": \"v1\" is for connections";
+        issues.push(Issue::new(at("proxy_protocol"), problem));
+    }
+    let single = route
+        .upstream
+        .iter()
+        .map(|name| ("upstream".to_owned(), name));
+    let split = route.split.iter().enumerate();
+    let split = split.map(|(i, part)| (format!("split[{i}].upstream"), &part.upstream));
+    for (field, name) in single.chain(split) {
+        // Upstreams that do not exist are reported elsewhere.
+        let Some(upstream) = config.upstreams.get(name) else {
+            continue;
+        };
+        if let Some(how) = needs_connections(upstream) {
+            let problem = format!(
+                "upstream \"{name}\" is reached over {how}, which does not take the datagrams of listeners with protocol \"udp\""
+            );
+            issues.push(Issue::new(at(&field), problem));
+        }
+    }
+}
+
+/// Returns how the targets of `upstream` are reached if that takes connections.
+fn needs_connections(upstream: &Upstream) -> Option<&'static str> {
+    if upstream.tls.is_some() {
+        return Some("TLS");
+    }
+    upstream
+        .targets
+        .iter()
+        .any(|target| matches!(target.address, TargetAddress::Unix(_)))
+        .then_some("a Unix socket")
 }
 
 /// Returns the settings of a route that need HTTP, and whether `route` has them.
@@ -170,7 +236,12 @@ fn check_hosts(
         let Some(listener) = config.listeners.get(name) else {
             continue;
         };
-        if listener.protocol != Protocol::Tls && listener.tls.is_none() {
+        let learns = match listener.protocol {
+            Protocol::Tls => true,
+            Protocol::Udp => false,
+            Protocol::Http | Protocol::Tcp => listener.tls.is_some(),
+        };
+        if !learns {
             let problem = format!(
                 "listener \"{name}\" learns no host names: that takes protocol \"tls\", or \"tcp\" with tls"
             );
@@ -297,6 +368,66 @@ mod tests {
             "routes.web.timeouts.idle",
         ];
         assert_eq!(problems(&format!("{BASE}{routes}")), expected);
+    }
+
+    /// TCP and UDP have ports of their own, and a route can be on listeners of both, such as for
+    /// DNS; datagrams go to addresses only, without TLS, and are told the client in version 2.
+    #[test]
+    fn checks_datagrams() {
+        let dns = r#"
+            [listeners.dns]
+            listen = ["127.0.0.1:53"]
+            protocol = "udp"
+            max_connections = 1000
+            access = { deny = ["10.0.0.1"] }
+            [listeners.dns-tcp]
+            listen = ["127.0.0.1:53"]
+            protocol = "tcp"
+            [routes.dns]
+            listeners = ["dns", "dns-tcp"]
+            upstream = "app"
+            responses = 1
+            proxy_protocol = "v2"
+        "#;
+        assert_eq!(problems(&format!("{BASE}{dns}")), Vec::<String>::new());
+        let broken = r#"
+            [listeners.dns]
+            listen = ["127.0.0.1:53", "0.0.0.0:53"]
+            protocol = "udp"
+            tls = { certificates = ["site"] }
+            trusted_proxies = ["10.0.0.0/8"]
+            proxy_protocol = false
+            [routes.dns]
+            listeners = ["dns"]
+            match = { hosts = ["a.example.com"] }
+            split = [{ upstream = "secure", weight = 1 }, { upstream = "unix", weight = 1 }]
+            proxy_protocol = "v1"
+            [routes.tcp]
+            listeners = ["db"]
+            upstream = "unix"
+            responses = 1
+            [routes.web]
+            upstream = "unix"
+            responses = 1
+            [upstreams.secure]
+            targets = ["127.0.0.1:1"]
+            tls = {}
+            [upstreams.unix]
+            targets = ["unix:/a.sock"]
+        "#;
+        let expected = [
+            "listeners.dns.tls",
+            "listeners.dns.trusted_proxies",
+            "listeners.dns.proxy_protocol",
+            "listeners.dns.listen[1]",
+            "routes.dns.match.hosts",
+            "routes.dns.proxy_protocol",
+            "routes.dns.split[0].upstream",
+            "routes.dns.split[1].upstream",
+            "routes.tcp.responses",
+            "routes.web.responses",
+        ];
+        assert_eq!(problems(&format!("{BASE}{broken}")), expected);
     }
 
     /// Listeners that pass connections on have no HTTP settings, TLS is either passed on or

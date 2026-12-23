@@ -35,16 +35,14 @@ import { KeySetting } from "@/forms/upstream"
 import type { Json, JsonObject } from "@/lib/api"
 import { isObject, without } from "@/lib/draft"
 
-/** Whether the route is on listeners that pass whole connections on, where there is no HTTP to go
- * by or to change. */
-function usePassesOn(): boolean {
+/** The protocols of the listeners that the route names. Other than on "http", there are no
+ * requests to go by or to change: whole connections are passed on, or flows of datagrams. */
+function useProtocols(): Set<Json> {
   const { draft } = useDraft()
   const listeners = useEntities("listeners")
   const chosen = Array.isArray(draft.listeners) ? draft.listeners : []
-  return chosen.some((name) => {
-    const protocol = listeners[String(name)]?.protocol
-    return protocol !== undefined && protocol !== "http"
-  })
+  const protocols = chosen.map((name) => listeners[String(name)]?.protocol)
+  return new Set(protocols.filter((protocol) => protocol !== undefined))
 }
 
 /** The form of a route, with the settings that fit its listeners. The time limits of requests
@@ -52,7 +50,8 @@ function usePassesOn(): boolean {
 export function RouteForm() {
   const { t } = useTranslation()
   const listeners = useNames("listeners")
-  const passesOn = usePassesOn()
+  const protocols = useProtocols()
+  const passesOn = [...protocols].some((protocol) => protocol !== "http")
   return (
     <FieldGroup>
       <NamesSetting
@@ -67,7 +66,11 @@ export function RouteForm() {
         hint={t("routes.priorityHint")}
         placeholder="0"
       />
-      {passesOn ? <ConnectionSettings /> : <RequestSettings />}
+      {passesOn ? (
+        <ConnectionSettings datagrams={protocols.has("udp")} />
+      ) : (
+        <RequestSettings />
+      )}
       <SwitchSetting
         path="access_log"
         label={t("routes.accessLog")}
@@ -77,8 +80,8 @@ export function RouteForm() {
   )
 }
 
-/** The settings of a route that passes connections on. */
-function ConnectionSettings() {
+/** The settings of a route that passes connections on, or flows of `datagrams`. */
+function ConnectionSettings({ datagrams }: { datagrams: boolean }) {
   const { t } = useTranslation()
   return (
     <>
@@ -111,8 +114,15 @@ function ConnectionSettings() {
         path="timeouts.idle"
         label={t("routes.idle")}
         hint={t("routes.idleHint")}
-        placeholder="10m"
+        placeholder={datagrams ? "2m" : "10m"}
       />
+      {datagrams && (
+        <NumberSetting
+          path="responses"
+          label={t("routes.responses")}
+          hint={t("routes.responsesHint")}
+        />
+      )}
       <AccessSettings hint={t("routes.connectionAccessHint")} />
       <RateLimitSettings passesOn={true} />
       <BandwidthSettings hint={t("routes.connectionBandwidthHint")} />

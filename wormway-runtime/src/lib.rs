@@ -9,9 +9,10 @@
 //! [`TlsReport`] which certificates are in effect, an [`AcmeReport`] how ACME is getting its
 //! certificates, and a [`StatsReport`] how much traffic there was in the last minute. Services
 //! that pass connections on as they are do so with [`relay()`], and all of them write what they
-//! did to the [`AccessLog`].
+//! did to the [`AccessLog`]. On UDP listeners, what belongs together is a [`Flow`] of datagrams.
 
 mod access_log;
+mod datagram;
 mod engine;
 mod health;
 mod host;
@@ -27,9 +28,10 @@ mod telemetry;
 mod tls;
 
 pub use access_log::{AccessLog, Endpoint, Record};
+pub use datagram::{DatagramClient, Flow, StartedFlow, send_datagram};
 pub use engine::{Engine, Staged};
 pub use health::{HealthReport, TargetReport, TargetState, UpstreamReport};
-pub use proxy_protocol::proxy_header;
+pub use proxy_protocol::{datagram_header, proxy_header};
 pub use relay::{Counted, Direction, End, Meter, Pass, relay};
 pub use server::{ApplyError, Prepared, Server};
 pub use service::{BoxError, BoxFuture, Connection, Service, ServiceFactory, Services, Shutdown};

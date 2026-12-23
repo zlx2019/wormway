@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::net::{IpAddr, SocketAddr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::net::SocketAddr as UnixAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -21,12 +22,14 @@ use pingora::protocols::tls::ALPN;
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType};
 use tokio::io::AsyncWriteExt;
+use tokio::net::UdpSocket;
 use wormway_core::config::{
     Balance, HashKey, Name, RouteTimeouts, Target, TargetAddress, Timeouts, Upstream,
     UpstreamProtocol,
 };
 use wormway_runtime::{Endpoint, Stream, TargetReport, TargetState, UpstreamReport, keep_alive};
 
+use crate::changes;
 use crate::health::{UpstreamHealth, Watch};
 use crate::stats::Window;
 use crate::telemetry::AttemptMetrics;
@@ -155,6 +158,18 @@ impl CompiledUpstream {
             Err(_) => Err(Error::new_up(ErrorType::ConnectTimedout)),
         }
     }
+
+    /// Opens a UDP socket that sends datagrams to `target`, and gets those from there only.
+    pub(crate) fn open_datagrams(&self, target: &Backend) -> pingora::Result<UdpSocket> {
+        let PeerAddr::Inet(address) = &target.addr else {
+            // Validation rules them out.
+            let problem = "a Unix socket, which takes no datagrams";
+            return Err(Error::explain(ErrorType::SocketError, problem));
+        };
+        self.connect.open_datagrams(address).map_err(|error| {
+            Error::because(ErrorType::ConnectError, "a UDP socket", error).into_up()
+        })
+    }
 }
 
 /// How requests and health checks reach the targets of an upstream: the protocol, TLS and the
@@ -257,6 +272,20 @@ impl Connect {
                 Ok(stream)
             }
         }
+    }
+
+    /// Opens a UDP socket for datagrams to and from `target` only.
+    fn open_datagrams(&self, target: &SocketAddr) -> io::Result<UdpSocket> {
+        let any = if target.is_ipv4() {
+            IpAddr::from(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::from(Ipv6Addr::UNSPECIFIED)
+        };
+        let source = SocketAddr::new(self.source(target).unwrap_or(any), 0);
+        let socket = std::net::UdpSocket::bind(source)?;
+        socket.set_nonblocking(true)?;
+        socket.connect(target)?;
+        UdpSocket::from_std(socket)
     }
 
     /// Returns where to connect to `target` from, if the upstream says so.
@@ -475,6 +504,13 @@ impl UpstreamRuntime {
         })
     }
 
+    /// Whether what goes to the target at `addr` may go on: it is among the targets, and the
+    /// active checks have not failed.
+    pub(crate) fn keeps(&self, addr: &PeerAddr) -> bool {
+        let listed = |tier: &Tier| tier.resolved.load().iter().any(|to| to.addr == *addr);
+        self.tiers().any(listed) && self.health().is_none_or(|health| health.up(addr))
+    }
+
     /// Returns the upstream with the health of each of its targets.
     pub(crate) fn report(&self) -> UpstreamReport {
         let health = self.health();
@@ -566,9 +602,13 @@ impl Tier {
 
     /// Balances over `targets` from now on, for upstream `name`.
     async fn replace(&self, targets: BTreeSet<Backend>, name: &Name) {
-        self.resolved.store(Arc::new(targets));
+        let targets = Arc::new(targets);
+        let before = self.resolved.swap(targets.clone());
         if let Err(error) = self.balancer.update().await {
             tracing::warn!(upstream = %name, "cannot update the targets: {error}");
+        }
+        if before != targets {
+            changes::note();
         }
     }
 

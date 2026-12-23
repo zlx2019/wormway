@@ -6,37 +6,31 @@
 //! connection that its route turns away, or that finds no upstream, is closed, with a TLS alert
 //! that says why if the client expects TLS from the upstream.
 
-mod hello;
-
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use pingora::Error;
 use pingora::lb::Backend;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
-use wormway_core::config::{LimitKey, Listener, Name, Protocol};
-use wormway_core::routing::{Request, RequestHeaders};
+use wormway_core::config::{Listener, Name, Protocol};
 use wormway_runtime::{
-    AccessLog, BoxError, BoxFuture, Connection, Counted, Direction, End, Meter, Pass, Record,
-    Service, ServiceFactory, Shutdown, Stream, keep_alive, proxy_header, relay,
+    AccessLog, BoxError, BoxFuture, Connection, Counted, Direction, End, Meter, Pass, Service,
+    ServiceFactory, Shutdown, Stream, keep_alive, proxy_header, relay,
 };
 use wormway_tls::Certificates;
 
-use crate::client::ip_key;
-use crate::headers::RequestId;
-use crate::limit::{Key, Pace, Place};
+use super::hello::{self, HelloError};
+use super::{CUT, Common, Ends, Outcome, Refusal, Trip, count_traffic, pick};
+use crate::limit::Pace;
 use crate::probe::describe;
-use crate::proxy::{attempt_result, error_status};
-use crate::route::{CompiledRoute, stable_hash};
+use crate::proxy::attempt_result;
 use crate::snapshot::GatewaySnapshot;
-use crate::stats;
-use crate::telemetry::{self, ConnectionMetrics};
-use crate::upstream::{CompiledUpstream, Inflight, endpoint};
+use crate::telemetry::ConnectionMetrics;
+use crate::upstream::CompiledUpstream;
 
 /// How long a client may take to complete the TLS handshake with Wormway.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -84,11 +78,9 @@ impl ServiceFactory for TcpListeners {
             (_, None) => Start::Plain,
         };
         Ok(Arc::new(TcpService {
-            listener: name.clone(),
+            common: Common::new(name.clone(), self.access_log.clone()),
             start,
             snapshot: self.snapshot.clone(),
-            access_log: self.access_log.clone(),
-            unrouted: ConnectionMetrics::new(name.clone(), None),
         }))
     }
 }
@@ -105,16 +97,12 @@ enum Start {
 
 /// Passes the connections of one listener on.
 struct TcpService {
-    /// The listener.
-    listener: Name,
-    /// How its connections start.
+    /// The listener, the access log and the metrics.
+    common: Common,
+    /// How the connections start.
     start: Start,
     /// Routes and upstreams in effect.
     snapshot: Arc<ArcSwap<GatewaySnapshot>>,
-    /// Where the line of each connection goes, if the access log is on.
-    access_log: Option<AccessLog>,
-    /// The metrics of the connections that match no route.
-    unrouted: ConnectionMetrics,
 }
 
 impl Service for TcpService {
@@ -123,16 +111,6 @@ impl Service for TcpService {
     fn serve(self: Arc<Self>, conn: Connection, _shutdown: Shutdown) -> BoxFuture<'static> {
         Box::pin(async move { self.pass(conn).await })
     }
-}
-
-/// Who connected, and where to.
-struct Ends {
-    /// The client.
-    client: SocketAddr,
-    /// The trusted proxy that connected for the client, if one did.
-    proxy: Option<IpAddr>,
-    /// The address of the listener.
-    server: SocketAddr,
 }
 
 /// The side of the client, once it is clear what it wants.
@@ -147,51 +125,35 @@ struct Client {
     tls: Option<String>,
 }
 
-/// How far a connection got.
-#[derive(Default)]
-struct Trip {
-    /// The route.
-    route: Option<Arc<CompiledRoute>>,
-    /// The upstream that the route sends the connection to.
-    upstream: Option<Arc<CompiledUpstream>>,
-    /// The target that the connection went to, or the last one tried.
-    target: Option<Backend>,
-    /// From choosing the first target to the connection with the last one.
-    upstream_duration: Option<Duration>,
-    /// The connection counted among those of its route, while the route limits them.
-    place: Option<Place>,
-    /// The connection counted at its target, for upstreams that count.
-    inflight: Option<Inflight>,
+/// A connection on its way through. It is counted and gets its line in the access log when it is
+/// dropped, which is also how the runtime cuts it at the shutdown timeout.
+struct Passing<'a> {
+    /// The listener, the access log and the metrics.
+    common: &'a Common,
+    /// The client, and what it connected to.
+    ends: Ends,
+    /// The route, the upstream and the target.
+    trip: Trip,
+    /// The bytes that went each way.
+    counted: Counted,
+    /// When the connection came.
+    started: Instant,
+    /// How it went.
+    outcome: Outcome,
 }
 
-/// Why a connection is not passed on.
-struct Refusal {
-    /// The status that says so, as HTTP would.
-    status: u16,
-    /// The reason, for the logs.
-    reason: Cow<'static, str>,
-    /// Whether the upstream is to blame, which is worth a warning.
-    failure: bool,
-}
-
-impl Refusal {
-    /// A connection that the listener or its route turns away.
-    fn new(status: u16, reason: &'static str) -> Self {
-        Self {
-            status,
-            reason: reason.into(),
-            failure: false,
-        }
-    }
-
-    /// A connection whose upstream has no target left to try, after the last one failed with
-    /// `error`, if any was tried.
-    fn no_target(error: Option<&Error>) -> Self {
-        Self {
-            status: error.map_or(503, error_status),
-            reason: error.map_or_else(|| "no target available".into(), |e| describe(e).into()),
-            failure: true,
-        }
+impl Drop for Passing<'_> {
+    /// Counts the connection and writes its line.
+    fn drop(&mut self) {
+        let Self {
+            common,
+            ends,
+            trip,
+            counted,
+            started,
+            outcome,
+        } = self;
+        common.finish(ends, trip, counted, *started, outcome);
     }
 }
 
@@ -215,66 +177,44 @@ impl TcpService {
         let mut client = match Box::pin(self.start(conn.stream)).await {
             Ok(client) => client,
             Err(refusal) => {
-                tracing::debug!(
-                    listener = %self.listener, client = %ends.client, status = refusal.status,
-                    "connection closed: {}", refusal.reason
-                );
-                self.unrouted.record(refusal.status);
+                self.common.log_refusal(&refusal, &ends, &Trip::default());
+                self.common.unrouted.record(refusal.status);
                 return;
             }
         };
-        let mut trip = Trip::default();
-        let connected = Box::pin(self.connect(&ends, &mut client, &mut trip, started)).await;
-        let counted = Counted::default();
-        let (status, error) = match connected {
-            Ok(mut upstream) => (
-                200,
-                self.relay(&mut client, &mut upstream, &trip, &counted)
-                    .await,
-            ),
-            Err(refusal) => {
-                self.log_refusal(&refusal, &ends, &trip);
-                Box::pin(self.turn_away(&mut client.stream, refusal.status)).await;
-                (refusal.status, Some(refusal.reason))
-            }
-        };
-        self.metrics(&trip).record(status);
-        if let Some(access_log) = &self.access_log
-            && trip.route.as_ref().is_none_or(|route| route.access_log)
-        {
-            access_log.write(Record {
-                time: SystemTime::now(),
-                client_ip: Some(ends.client.ip()),
-                client_port: Some(ends.client.port()),
-                proxy_ip: ends.proxy,
-                method: None,
-                host: client.host,
-                uri: None,
+        let mut passing = Passing {
+            common: &self.common,
+            ends,
+            trip: Trip::default(),
+            counted: Counted::default(),
+            started,
+            outcome: Outcome {
+                status: 503,
                 protocol: match self.start {
                     Start::Plain | Start::Handshake(_) => "TCP",
                     Start::Hello => "TLS",
                 },
-                status,
-                request_bytes: counted.up(),
-                response_bytes: counted.down(),
-                duration: started.elapsed(),
-                listener: self.listener.clone(),
-                route: trip.route.as_ref().map(|route| route.name.clone()),
-                upstream: trip
-                    .upstream
-                    .as_ref()
-                    .map(|upstream| upstream.name().clone()),
-                target: trip.target.as_ref().map(|target| endpoint(&target.addr)),
-                upstream_duration: trip.upstream_duration,
-                consumer: None,
-                request_id: None,
-                user_agent: None,
-                referer: None,
-                tls: client.tls,
-                request_headers: access_log.request_headers(|_| None),
-                response_headers: access_log.response_headers(|_| None),
-                error: error.map(Cow::into_owned),
-            });
+                host: client.host.clone(),
+                tls: client.tls.take(),
+                error: Some(CUT.into()),
+            },
+        };
+        let Passing { ends, trip, .. } = &mut passing;
+        let connected = Box::pin(self.connect(ends, &mut client, trip, started)).await;
+        match connected {
+            Ok(mut upstream) => {
+                passing.outcome.status = 200;
+                let Passing { trip, counted, .. } = &passing;
+                let error = self.relay(&mut client, &mut upstream, trip, counted).await;
+                passing.outcome.error = error;
+            }
+            Err(refusal) => {
+                self.common
+                    .log_refusal(&refusal, &passing.ends, &passing.trip);
+                passing.outcome.status = refusal.status;
+                passing.outcome.error = Some(refusal.reason);
+                Box::pin(self.turn_away(&mut client.stream, refusal.status)).await;
+            }
         }
     }
 
@@ -295,9 +235,10 @@ impl TcpService {
                     tls: None,
                 }),
                 Err(error) => Err(Refusal {
-                    status: match error {
-                        hello::HelloError::Late => 408,
-                        _ => 400,
+                    status: if matches!(error, HelloError::Late) {
+                        408
+                    } else {
+                        400
                     },
                     reason: error.to_string().into(),
                     failure: false,
@@ -338,14 +279,7 @@ impl TcpService {
         let snapshot = self.snapshot.load_full();
         let result = self.reach(&snapshot, ends, client, trip).await;
         let error = result.as_ref().is_err_and(|refusal| refusal.status >= 500);
-        let (second, duration) = (stats::second(), Some(started.elapsed()));
-        snapshot.all.record(second, error, duration);
-        if let Some(route) = &trip.route {
-            route.stats.record(second, error, duration);
-        }
-        if let Some(upstream) = &trip.upstream {
-            upstream.stats.record(second, error, trip.upstream_duration);
-        }
+        count_traffic(&snapshot.all, trip, error, started.elapsed());
         result
     }
 
@@ -357,19 +291,8 @@ impl TcpService {
         client: &mut Client,
         trip: &mut Trip,
     ) -> Result<Stream, Refusal> {
-        let ip = ends.client.ip();
-        let route = self
-            .find_route(snapshot, client.host.as_deref(), ip)
-            .ok_or_else(|| Refusal::new(404, "no route matches"))?;
-        trip.route = Some(route.clone());
-        trip.place = admit(route, ip)?;
-        let upstream = route.upstream(|key| match key {
-            Some(_) => stable_hash(&ip_key(ip)),
-            None => RequestId::new().number(),
-        });
-        // Validation asks for an upstream.
-        let upstream = upstream.ok_or_else(|| Refusal::new(500, "route without upstream"))?;
-        trip.upstream = Some(upstream.clone());
+        let (ip, host) = (ends.client.ip(), client.host.as_deref());
+        let (route, upstream) = self.common.route(snapshot, host, ip, trip)?;
         let header = route
             .passed_on
             .as_ref()
@@ -379,25 +302,6 @@ impl TcpService {
         let first = std::mem::take(&mut client.first);
         self.try_targets(upstream, ip, (&header, &first), trip)
             .await
-    }
-
-    /// Returns the route in `snapshot` of a connection from `ip` that asks for `host`, if for any.
-    fn find_route<'a>(
-        &self,
-        snapshot: &'a GatewaySnapshot,
-        host: Option<&str>,
-        ip: IpAddr,
-    ) -> Option<&'a Arc<CompiledRoute>> {
-        // Routes on these listeners have no conditions on the rest.
-        let request = Request {
-            host,
-            path: b"/",
-            method: "",
-            headers: &NoHeaders,
-            query: b"",
-            client: Some(ip),
-        };
-        snapshot.route(self.listener.as_str(), &request)
     }
 
     /// Connects to a target of `upstream` for a client at `ip`, sending `header` and `first`
@@ -410,15 +314,11 @@ impl TcpService {
         (header, first): (&[u8], &[u8]),
         trip: &mut Trip,
     ) -> Result<Stream, Refusal> {
-        let key = upstream.hash_key().map(|_| ip_key(ip)).unwrap_or_default();
         let started = Instant::now();
         let mut tried: Vec<Backend> = Vec::new();
         let mut failure = None;
         for _ in 0..=upstream.retries() {
-            let picked = upstream.runtime.select(&key, |target| {
-                !tried.iter().any(|seen| seen.addr == target.addr)
-            });
-            let Some(picked) = picked else {
+            let Some(picked) = pick(upstream, ip, &tried) else {
                 break;
             };
             let target = trip.target.insert(picked.target);
@@ -437,7 +337,7 @@ impl TcpService {
                 Err(error) => {
                     upstream.runtime.failed(target, &error);
                     tracing::debug!(
-                        listener = %self.listener, upstream = %upstream.name(),
+                        listener = %self.common.listener, upstream = %upstream.name(),
                         target = %target.addr, "cannot connect: {}", describe(&error)
                     );
                     tried.push(target.clone());
@@ -458,50 +358,21 @@ impl TcpService {
         counted: &Counted,
     ) -> Option<Cow<'static, str>> {
         let route = trip.route.as_ref()?;
-        let passed_on = route.passed_on.as_ref()?;
-        let flow = Flow {
+        let idle = route.timeouts.idle(false).get();
+        let measured = Measured {
             counted,
-            metrics: self.metrics(trip),
+            metrics: self.common.metrics(trip),
             pace: route
                 .bandwidth_limit
                 .as_ref()
                 .map(|limit| Mutex::new(Pace::new(limit))),
         };
-        match relay(&mut client.stream, upstream, passed_on.idle, &flow).await {
+        match relay(&mut client.stream, upstream, idle, &measured).await {
             End::Finished | End::Stopped => None,
             End::Idle => Some("silent for too long".into()),
             End::Client(error) => Some(format!("client: {error}").into()),
             End::Upstream(error) => Some(format!("upstream: {error}").into()),
         }
-    }
-
-    /// Returns the metrics that a connection counts in: those of its route, if it has one.
-    fn metrics<'a>(&'a self, trip: &'a Trip) -> &'a ConnectionMetrics {
-        trip.route
-            .as_ref()
-            .and_then(|route| route.passed_on.as_ref()?.metrics(&self.listener))
-            .unwrap_or(&self.unrouted)
-    }
-
-    /// Logs why a connection is not passed on: a warning if its upstream is to blame.
-    fn log_refusal(&self, refusal: &Refusal, ends: &Ends, trip: &Trip) {
-        let route = trip.route.as_ref().map_or("-", |route| route.name.as_str());
-        let Refusal { status, reason, .. } = refusal;
-        if !refusal.failure {
-            tracing::debug!(
-                listener = %self.listener, route, client = %ends.client, status,
-                "connection turned away: {reason}"
-            );
-            return;
-        }
-        let upstream = trip.upstream.as_ref();
-        let upstream = upstream.map_or("-", |upstream| upstream.name().as_str());
-        let target = trip.target.as_ref().map(|target| target.addr.to_string());
-        let target = target.as_deref().unwrap_or("-");
-        tracing::warn!(
-            listener = %self.listener, route, upstream, target, status,
-            "connection failed: {reason}"
-        );
     }
 
     /// Closes the connection of a client that is not passed on, for the reason that `status`
@@ -533,49 +404,9 @@ fn alert(status: u16) -> [u8; 7] {
     [21, 3, 1, 0, 2, 2, description]
 }
 
-/// Checks the access rules and the limits of `route` for a connection from `ip`. Returns its
-/// place among those of the route, if the route limits how many there are.
-fn admit(route: &CompiledRoute, ip: IpAddr) -> Result<Option<Place>, Refusal> {
-    if !route.access.admits(ip) {
-        return Err(Refusal::new(403, "address not allowed"));
-    }
-    // Validation leaves only these two keys.
-    let key = |key: &LimitKey| match key {
-        LimitKey::Route => Key::Route,
-        _ => Key::Ip(ip),
-    };
-    let place = match &route.concurrency_limit {
-        Some(limiter) => {
-            let place = limiter.enter(&key(limiter.key()));
-            Some(place.ok_or_else(|| Refusal::new(503, "concurrency limit reached"))?)
-        }
-        None => None,
-    };
-    if let Some(limiter) = &route.rate_limit
-        && limiter
-            .check(&key(limiter.key()), Instant::now())
-            .wait
-            .is_some()
-    {
-        telemetry::rate_limited(&route.name);
-        return Err(Refusal::new(429, "rate limit reached"));
-    }
-    Ok(place)
-}
-
-/// The headers of a connection, which has none.
-struct NoHeaders;
-
-impl RequestHeaders for NoHeaders {
-    /// There is no header.
-    fn any(&self, _name: &str, _test: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-        false
-    }
-}
-
 /// Counts what goes through a connection, and slows down what goes to the client if its route
 /// says so.
-struct Flow<'a> {
+struct Measured<'a> {
     /// The bytes of this connection.
     counted: &'a Counted,
     /// The bytes of its route.
@@ -584,7 +415,7 @@ struct Flow<'a> {
     pace: Option<Mutex<Pace>>,
 }
 
-impl Flow<'_> {
+impl Measured<'_> {
     /// Does `act` with the pace of `direction`, if it has one.
     fn paced<T>(&self, direction: Direction, act: impl FnOnce(&mut Pace) -> T) -> Option<T> {
         let pace = self
@@ -597,7 +428,7 @@ impl Flow<'_> {
     }
 }
 
-impl Meter for Flow<'_> {
+impl Meter for Measured<'_> {
     /// Counts the bytes, and has the next ones to the client wait for their turn.
     fn count(&self, direction: Direction, bytes: usize) -> Pass {
         self.counted.add(direction, bytes);

@@ -123,6 +123,11 @@ export function UpstreamForm() {
             { value: "tcp", label: "TCP" },
           ]}
         />
+        <NumberSetting
+          path="health_check.port"
+          label={t("upstreams.checkPort")}
+          hint={t("upstreams.checkPortHint")}
+        />
         <TextSetting
           path="health_check.path"
           label={t("upstreams.checkPath")}

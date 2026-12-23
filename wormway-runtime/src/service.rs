@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use wormway_core::config::{Listener, Name, Protocol};
 
+use crate::datagram::{DatagramClient, StartedFlow};
 use crate::engine::Engine;
 use crate::health::HealthReport;
 use crate::stats::StatsReport;
@@ -38,14 +39,29 @@ pub struct Connection {
     pub proxy: Option<SocketAddr>,
 }
 
-/// Serves the connections of one listener.
+/// Serves the connections of one listener, or the flows of datagrams of a UDP listener.
 ///
 /// Every listener has its own service. When the settings of a listener change, new connections
-/// go to a new service, and the old one keeps its connections until they end or the shutdown
+/// and flows go to a new service, and the old one keeps its own until they end or the shutdown
 /// timeout closes them.
 pub trait Service: Send + Sync + 'static {
-    /// Serves one connection until it ends.
-    fn serve(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> BoxFuture<'static>;
+    /// Serves one connection until it ends. Services of UDP listeners get none.
+    fn serve(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> BoxFuture<'static> {
+        drop((conn, shutdown));
+        Box::pin(async {})
+    }
+
+    /// Starts a flow for `client`, which has sent its first datagram to a UDP listener, or
+    /// returns `None` to drop the datagram. The loop that calls it receives for every client of
+    /// the socket, so it must not wait for anything. Services of other listeners get none.
+    fn start_flow(
+        self: Arc<Self>,
+        client: DatagramClient,
+        shutdown: Shutdown,
+    ) -> Option<StartedFlow> {
+        drop((client, shutdown));
+        None
+    }
 
     /// Called once when the service starts draining, after `shutdown` turned `true`. Close idle
     /// connections here, such as HTTP keep-alive connections waiting for their next request.

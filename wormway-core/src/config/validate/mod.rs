@@ -284,19 +284,25 @@ fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
 }
 
 /// No two sockets of the process, listeners and the Admin API included, claim the same address.
+/// TCP and UDP have ports of their own.
 fn check_address_conflicts(config: &Config, issues: &mut Vec<Issue>) {
-    // Addresses checked so far, with the path of the setting that claims each one.
-    let mut claimed = vec![("admin.listen".to_owned(), config.admin.listen)];
+    // Addresses checked so far, with the path of the setting that claims each one and whether
+    // it is for UDP.
+    let mut claimed = vec![("admin.listen".to_owned(), config.admin.listen, false)];
     for (name, listener) in &config.listeners {
+        let udp = listener.protocol.takes_datagrams();
         for (i, addr) in listener.listen.iter().enumerate() {
             let path = format!("listeners.{name}.listen[{i}]");
-            if let Some((other, taken)) = claimed.iter().find(|(_, taken)| overlaps(taken, addr)) {
+            let other = claimed
+                .iter()
+                .find(|(_, taken, by_udp)| *by_udp == udp && overlaps(taken, addr));
+            if let Some((other, taken, _)) = other {
                 issues.push(Issue::new(
                     &path,
                     format!("{addr} overlaps {other} ({taken})"),
                 ));
             }
-            claimed.push((path, *addr));
+            claimed.push((path, *addr, udp));
         }
     }
 }
@@ -896,6 +902,13 @@ fn check_health(name: &Name, upstream: &Upstream, issues: &mut Vec<Issue>) {
                     "only for kind = \"http\"",
                 ));
             }
+        }
+        let unix = |target: &Target| matches!(target.address, TargetAddress::Unix(_));
+        if check.port.is_some() && upstream.targets.iter().any(unix) {
+            issues.push(Issue::new(
+                format!("{at}.port"),
+                "not with targets that are Unix sockets, which have no ports",
+            ));
         }
         if let Some(path) = &check.path
             && !is_request_path(path)
@@ -1607,8 +1620,11 @@ mod tests {
             health_check = { kind = "http", path = "/a#b", host = "api:", status = [] }
             [upstreams.fine]
             targets = ["10.0.0.1:80"]
-            health_check = { kind = "http", path = "/healthz?full=1", host = "[::1]:8080", status = [204], unhealthy = 1 }
+            health_check = { kind = "http", port = 9000, path = "/healthz?full=1", host = "[::1]:8080", status = [204], unhealthy = 1 }
             passive = {}
+            [upstreams.socket]
+            targets = ["10.0.0.1:80", "unix:/run/app.sock"]
+            health_check = { kind = "tcp", port = 9000 }
             "#,
         );
         let issues = errors(&config);
@@ -1622,6 +1638,7 @@ mod tests {
                 "upstreams.http.health_check.host",
                 "upstreams.http.health_check.status[1]",
                 "upstreams.http.health_check.status[2]",
+                "upstreams.socket.health_check.port",
                 "upstreams.tcp.health_check.path",
                 "upstreams.tcp.health_check.status",
                 "upstreams.tcp.health_check.interval",
@@ -1632,8 +1649,8 @@ mod tests {
         );
         assert_eq!(issues[2].message, "must list at least one status");
         assert_eq!(issues[5].message, "must be between 100 and 599");
-        assert_eq!(issues[7].message, "only for kind = \"http\"");
-        assert_eq!(issues[10].message, "must be at least 1");
+        assert_eq!(issues[8].message, "only for kind = \"http\"");
+        assert_eq!(issues[11].message, "must be at least 1");
     }
 
     /// Host headers take host names and IP addresses, IPv6 in brackets, with optional ports.

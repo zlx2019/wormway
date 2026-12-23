@@ -157,21 +157,24 @@ export const zh: Messages = {
     new: "新建路由",
     listeners: "监听器",
     listenersHint:
-      "路由从哪些监听器接收请求；不选则为全部 HTTP 监听器。TCP 与 TLS 监听器必须选上，路由在它们上面接收的是整条连接。",
+      "路由从哪些监听器接收请求；不选则为全部 HTTP 监听器。TCP、TLS 与 UDP 监听器必须选上，路由在它们上面接收的是整条连接，或一串数据报。",
     priority: "优先级",
     priorityHint: "多条路由都匹配时，优先级高的先用；默认 0。",
     connectionMatchHint:
       "连接要满足所有设置了的条件；一个都不设则接收所有连接。",
     sniHint:
-      "客户端用 TLS 请求的主机名，每行一个，如 example.com，或 *.example.com 匹配前面的一级；留空为任意主机名。没有 TLS 的 TCP 监听器得不到主机名。",
+      "客户端用 TLS 请求的主机名，每行一个，如 example.com，或 *.example.com 匹配前面的一级；留空为任意主机名。UDP 监听器与没有 TLS 的 TCP 监听器得不到主机名。",
     proxyProtocol: "PROXY 协议",
     proxyProtocolHint:
-      "在每条连接的开头把客户端地址告诉上游。上游必须也启用这个协议。",
+      "在每条连接的开头把客户端地址告诉上游；版本 2 也用于每个 UDP 数据报。上游必须也启用这个协议。",
     proxyNone: "不告诉",
     proxyV1: "版本 1（文本）",
     proxyV2: "版本 2（二进制）",
     idle: "空闲超时",
     idleHint: "两边都没有数据多久之后关闭连接。",
+    responses: "每个数据报的回复数",
+    responsesHint:
+      "客户端每发一个数据报，上游回复几个，例如 DNS 是 1：回复到齐后会话立即结束，一个也不回的目标算作失败。留空表示不确定。",
     connectionAccessHint:
       "哪些客户端地址可以使用这条路由；其余的连接会被关闭。",
     connectionRateHint: "每个周期内超出数量的连接会被直接关闭。",
@@ -371,6 +374,9 @@ export const zh: Messages = {
     healthCheck: "健康检查",
     healthCheckHint: "定期探测每个目标，不健康的目标不分配请求。",
     checkKind: "探测方式",
+    checkPort: "端口",
+    checkPortHint:
+      "探测这个端口，而不是目标自己的端口，例如管理端口，或 UDP 服务旁边的 TCP 端口。",
     checkPath: "路径",
     checkHost: "Host 请求头",
     checkHostHint: "默认是目标的域名，IP 目标则用 IP。",
@@ -413,6 +419,7 @@ export const zh: Messages = {
       http: "HTTP/1.1 与 HTTP/2，每个请求按路由处理。",
       tcp: "任意协议的连接，由选了这个监听器的路由转发。",
       tls: "TLS 连接，不解密，由选了这个监听器的路由转发，例如按客户端请求的主机名。",
+      udp: "数据报，由选了这个监听器的路由转发，回复也原路送回。同一个地址和端口发来的算作一个会话，两边都安静后结束。",
     },
     certificates: "证书",
     certificatesHint: "按顺序：每次握手使用第一张覆盖客户端所发主机名的证书。",
@@ -451,6 +458,10 @@ export const zh: Messages = {
     proxyProtocolHint:
       "受信任的代理在每个连接开头发送 PROXY protocol 头（版本 1 或 2）。",
     accessHint: "哪些地址可以连接，其他地址的连接会被关闭。",
+    maxConnections: "同时的连接数",
+    maxConnectionsHint: "超出的连接会被直接关闭；留空则不限。",
+    maxFlowsHint:
+      "同时最多有多少会话，每个发来数据的地址和端口算一个；超出的数据报会被丢弃。",
     errorPagesHint:
       "Wormway 自己回答错误时发送的文件，路径相对配置文件：按状态码，或用 4xx、5xx 覆盖其余的。路由上设置的优先。",
   },

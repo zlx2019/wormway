@@ -21,6 +21,7 @@ use tracing::{info, warn};
 use wormway_core::config::{HealthCheck, HealthCheckKind, Name, PassiveCheck, Upstream};
 use wormway_runtime::TargetState;
 
+use crate::changes;
 use crate::probe::{self, Prober};
 use crate::upstream::{Connect, TargetHost};
 
@@ -194,6 +195,7 @@ impl UpstreamHealth {
         }
         record.since = Some(SystemTime::now());
         health.up.store(passed, Ordering::Relaxed);
+        changes::note();
         let reason = record.reason.clone().unwrap_or_default();
         drop(record);
         let host = target
@@ -635,6 +637,7 @@ mod tests {
     async fn reports_why_targets_get_no_requests() {
         let check = HealthCheck {
             kind: HealthCheckKind::Tcp,
+            port: None,
             path: None,
             host: None,
             status: None,
@@ -690,6 +693,7 @@ mod tests {
     async fn shares_targets_between_runtimes() {
         let check = HealthCheck {
             kind: HealthCheckKind::Tcp,
+            port: None,
             path: None,
             host: None,
             status: None,

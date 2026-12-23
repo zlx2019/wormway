@@ -4,6 +4,8 @@
 
 #[allow(dead_code, reason = "these tests need no HTTP upstreams")]
 mod common;
+#[path = "common/log_file.rs"]
+mod log_file;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -19,11 +21,10 @@ use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use wormway_core::config::{AccessLogFormat, AccessLogSettings};
-use wormway_core::time::LogTime;
-use wormway_runtime::{AccessLog, Server};
+use wormway_runtime::Server;
 
 use crate::common::addr;
+use crate::log_file::LogFile;
 
 /// How long any exchange of a test may take, so that a test that hangs fails instead.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -654,14 +655,8 @@ async fn writes_a_line_per_connection() {
         targets = ["{a}"]
         "#
     );
-    let path = pki.dir.path().join("access.log");
-    let settings = AccessLogSettings {
-        format: AccessLogFormat::Json,
-        path: Some(path.clone()),
-        ..AccessLogSettings::default()
-    };
-    let log = AccessLog::open(&settings, LogTime::default(), Path::new(".")).expect("open");
-    let server = common::start_logged(&text, pki.dir.path(), Some(log.clone())).await;
+    let file = LogFile::open(pki.dir.path());
+    let server = common::start_logged(&text, pki.dir.path(), Some(file.log.clone())).await;
 
     assert_eq!(ask(addr(&server, "db").await, "12345").await, "up 12345");
     let ended = pki
@@ -678,21 +673,7 @@ async fn writes_a_line_per_connection() {
     let stream = pki.connect(sni, "a.test", &[]).await.expect("a.test");
     assert_eq!(exchange(stream, "hi").await, "a.test  hi");
 
-    let lines = in_time(async {
-        loop {
-            log.close();
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            if text.lines().count() >= 4 {
-                break text;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    let lines: Vec<serde_json::Value> = lines
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("JSON"))
-        .collect();
+    let lines = file.lines(4).await;
     let of = |listener: &str, host: Option<&str>| {
         lines
             .iter()
@@ -722,4 +703,40 @@ async fn writes_a_line_per_connection() {
     let sni = of("sni", Some("a.test"));
     assert_eq!(sni["protocol"], "TLS");
     assert_eq!(sni["status"], 200);
+}
+
+/// Connections that outlast the shutdown timeout are cut, and get their line as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_connections_that_are_cut() {
+    let up = echo("up").await;
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let text = format!(
+        r#"
+        [server]
+        shutdown_timeout = "100ms"
+        [listeners.db]
+        listen = ["127.0.0.1:0"]
+        protocol = "tcp"
+        [routes.db]
+        listeners = ["db"]
+        upstream = "up"
+        [upstreams.up]
+        targets = ["{up}"]
+        "#
+    );
+    let server = common::start_logged(&text, dir.path(), Some(file.log.clone())).await;
+    let db = addr(&server, "db").await;
+    let mut stream = TcpStream::connect(db).await.expect("connect");
+    stream.write_all(b"12345").await.expect("send");
+    let mut answer = [0; 8];
+    in_time(stream.read_exact(&mut answer)).await.expect("read");
+    assert_eq!(&answer, b"up 12345");
+    in_time(server.shutdown()).await;
+    let lines = file.lines(1).await;
+    assert_eq!(lines[0]["status"], 200);
+    assert_eq!(lines[0]["error"], "cut at the shutdown timeout");
+    assert_eq!(lines[0]["request_bytes"], 5);
+    assert_eq!(lines[0]["response_bytes"], 8);
+    assert_eq!(lines[0]["target"], up.to_string());
 }

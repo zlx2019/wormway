@@ -14,12 +14,18 @@ const CONFIG_APPLIES_TOTAL: &str = "wormway_config_applies_total";
 
 /// Registers the help text of every runtime metric.
 pub(crate) fn describe() {
-    describe_counter!(CONNECTIONS_TOTAL, "Connections accepted, by listener.");
+    describe_counter!(
+        CONNECTIONS_TOTAL,
+        "Connections accepted, by listener; with UDP, flows started or refused."
+    );
     describe_counter!(
         CONNECTIONS_REFUSED_TOTAL,
-        "Connections closed before their protocol started, by listener and reason (access: refused by the access rules, proxy_protocol: no valid PROXY protocol header)."
+        "Connections closed before their protocol started, by listener and reason (access: refused by the access rules, max_connections: too many at once, proxy_protocol: no valid PROXY protocol header); with UDP, datagrams dropped that would have started a flow."
     );
-    describe_gauge!(CONNECTIONS_ACTIVE, "Connections open, by listener.");
+    describe_gauge!(
+        CONNECTIONS_ACTIVE,
+        "Connections open, by listener; with UDP, flows."
+    );
     describe_counter!(
         CONFIG_APPLIES_TOTAL,
         "Configuration changes, by result (ok or error)."
@@ -35,6 +41,8 @@ pub(crate) struct ConnectionMetrics {
     pub(crate) active: Gauge,
     /// Counts those refused by the access rules.
     pub(crate) denied: Counter,
+    /// Counts those refused because there were too many already.
+    pub(crate) full: Counter,
     /// Counts those of trusted proxies without a valid PROXY protocol header.
     pub(crate) unannounced: Counter,
 }
@@ -49,6 +57,7 @@ impl ConnectionMetrics {
             accepted: counter!(CONNECTIONS_TOTAL, "listener" => label()),
             active: gauge!(CONNECTIONS_ACTIVE, "listener" => label()),
             denied: refused("access"),
+            full: refused("max_connections"),
             unannounced: refused("proxy_protocol"),
         }
     }

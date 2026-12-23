@@ -11,6 +11,7 @@ use wormway_runtime::{BoxFuture, Engine, HealthReport, Staged, UpstreamReport};
 use wormway_tls::Certificates;
 
 use crate::auth::{Consumers, PasswordChecks};
+use crate::changes;
 use crate::errors::{self, ErrorPages};
 use crate::files;
 use crate::health::UpstreamHealth;
@@ -384,12 +385,14 @@ struct Compiled {
 
 impl Staged for Compiled {
     /// Publishes the snapshot, and hands the TLS settings it read to the health checks.
-    /// Requests in flight keep the snapshot they started with.
+    /// Requests in flight keep the snapshot they started with; flows of datagrams see whether
+    /// they still belong where they go.
     fn commit(self: Box<Self>) {
         for upstream in self.next.upstreams.values() {
             upstream.publish();
         }
         self.target.store(self.next);
+        changes::note();
     }
 }
 

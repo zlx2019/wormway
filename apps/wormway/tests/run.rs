@@ -209,8 +209,9 @@ impl Wormway {
     fn listener_addr(&mut self, name: &str) -> String {
         let line = self.wait_for(&format!("listening listener={name}"));
         line.split_once("addr=")
-            .map(|(_, addr)| addr.trim().to_owned())
+            .and_then(|(_, rest)| rest.split_whitespace().next())
             .expect("address in the log line")
+            .to_owned()
     }
 
     /// Waits until the Admin API listens and returns its address, also when a wait for another

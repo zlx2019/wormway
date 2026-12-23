@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
 use http::HeaderValue;
@@ -73,12 +73,12 @@ pub(crate) struct CompiledRoute {
     pub(crate) passed_on: Option<PassedOn>,
 }
 
-/// How a route passes connections on.
+/// How a route passes connections, or flows of datagrams, on.
 pub(crate) struct PassedOn {
-    /// The longest silence of both sides.
-    pub(crate) idle: Duration,
     /// How the upstream is told the address of the client, if it is.
     pub(crate) proxy_protocol: Option<ProxyProtocol>,
+    /// How many datagrams the upstream answers each one of the client with, if that is known.
+    pub(crate) responses: Option<NonZeroU32>,
     /// The connection metrics, one for each listener of the route.
     metrics: Box<[ConnectionMetrics]>,
 }
@@ -235,8 +235,8 @@ impl CompiledRoute {
             auth,
             metrics: requests,
             passed_on: connections.map(|metrics| PassedOn {
-                idle: route.timeouts.idle().get(),
                 proxy_protocol: route.proxy_protocol,
+                responses: route.responses,
                 metrics,
             }),
         })
@@ -259,6 +259,19 @@ impl CompiledRoute {
         match &self.handler {
             Handler::Upstream(upstream) => Some(upstream),
             Handler::Split(split) => split.pick(draw(split.key.as_ref())),
+            Handler::Redirect(_) | Handler::Respond(_) | Handler::Files(_) => None,
+        }
+    }
+
+    /// Returns the upstream called `name`, if requests of the route can go there.
+    pub(crate) fn upstream_named(&self, name: &Name) -> Option<&Arc<CompiledUpstream>> {
+        let is_it = |upstream: &&Arc<CompiledUpstream>| upstream.name() == name;
+        match &self.handler {
+            Handler::Upstream(upstream) => Some(upstream).filter(is_it),
+            Handler::Split(split) => {
+                let mut taking = split.parts.iter().filter(|(_, weight)| *weight > 0);
+                taking.find_map(|(upstream, _)| Some(upstream).filter(is_it))
+            }
             Handler::Redirect(_) | Handler::Respond(_) | Handler::Files(_) => None,
         }
     }

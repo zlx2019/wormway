@@ -162,22 +162,25 @@ export const en = {
     new: "New route",
     listeners: "Listeners",
     listenersHint:
-      "Where the route takes requests from: every HTTP listener when none is chosen. On TCP and TLS listeners, which have to be chosen, it takes whole connections instead.",
+      "Where the route takes requests from: every HTTP listener when none is chosen. On TCP, TLS and UDP listeners, which have to be chosen, it takes whole connections, or flows of datagrams, instead.",
     priority: "Priority",
     priorityHint:
       "When several routes match, a higher priority comes first; 0 by default.",
     connectionMatchHint:
       "A connection must meet every condition that is set; without any, the route takes every connection.",
     sniHint:
-      "The host name that the client asks for with TLS, one per line, such as example.com, or *.example.com for one label in front; any when empty. TCP listeners without TLS learn none.",
+      "The host name that the client asks for with TLS, one per line, such as example.com, or *.example.com for one label in front; any when empty. UDP listeners and TCP listeners without TLS learn none.",
     proxyProtocol: "PROXY protocol",
     proxyProtocolHint:
-      "Tells the upstream the address of the client at the start of every connection. The upstream has to expect it.",
+      "Tells the upstream the address of the client at the start of every connection, or, with version 2, of every datagram. The upstream has to expect it.",
     proxyNone: "Do not tell",
     proxyV1: "Version 1 (text)",
     proxyV2: "Version 2 (binary)",
     idle: "Idle time limit",
     idleHint: "How long both sides may be silent before the connection closes.",
+    responses: "Answers per datagram",
+    responsesHint:
+      "How many datagrams the upstream answers each one of the client with, such as 1 for DNS: the flow then ends as soon as they have come, and a target that sends none counts as failed. Unknown when empty.",
     connectionAccessHint:
       "Which client addresses may use the route; the connections of the others are closed.",
     connectionRateHint:
@@ -392,6 +395,9 @@ export const en = {
     healthCheck: "Health check",
     healthCheckHint: "Probes every target; unhealthy targets get no requests.",
     checkKind: "Probe",
+    checkPort: "Port",
+    checkPortHint:
+      "Probes this port in place of that of the target, such as a port for administration, or a TCP port next to a service on UDP.",
     checkPath: "Path",
     checkHost: "Host header",
     checkHostHint: "The host name of the target by default, or its IP address.",
@@ -431,6 +437,7 @@ export const en = {
       http: "HTTP/1.1 and HTTP/2; each request goes by the routes.",
       tcp: "Connections of any protocol, passed on by routes that choose this listener.",
       tls: "TLS connections, passed on without decrypting them by routes that choose this listener, such as by the host name that clients ask for.",
+      udp: "Datagrams, passed on by routes that choose this listener, and the answers back. What comes from one address and port belongs together, as a flow that ends once both sides are silent.",
     },
     tls: "TLS",
     tlsHint:
@@ -482,6 +489,10 @@ export const en = {
       "The trusted proxies start every connection with a PROXY protocol header, version 1 or 2.",
     accessHint:
       "Which addresses may connect; the connections of the others are closed.",
+    maxConnections: "Connections at once",
+    maxConnectionsHint: "More are closed right away. No limit when empty.",
+    maxFlowsHint:
+      "The most flows at once, one for each address and port that sends; datagrams of more are dropped.",
     errorPagesHint:
       "Files, relative to the configuration file, to send with the errors that Wormway answers with: by status, or 4xx and 5xx for the others. Those of the route come first.",
   },

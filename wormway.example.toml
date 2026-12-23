@@ -97,6 +97,14 @@ protocol = "tcp"
 listen = ["0.0.0.0:9443"]
 protocol = "tls"
 
+# Protocol "udp" passes datagrams on, and the answers back. What comes from one address and port
+# belongs together, as a flow that ends once both sides are silent.
+[listeners.dns]
+listen = ["127.0.0.1:5353"]
+protocol = "udp"
+max_connections = 16384                  # default with "udp", where it counts flows; the other
+                                         # protocols have it too, without a limit by default
+
 # Requests go to the matching route with the highest priority; among equal ones, the most
 # specific: exact host, then wildcard host, then any host; then exact path, then regex, then the
 # longest prefix; then a route with methods; then the one with more conditions on headers, the
@@ -206,10 +214,10 @@ match = { hosts = ["shop.example.com"] }
 split = [{ upstream = "payments", weight = 5 }, { upstream = "app", weight = 95 }]
 split_key = { cookie = "session" }       # default: every request on its own
 
-# Routes that name "tcp" or "tls" listeners take whole connections, by client_ips and, with TLS,
-# by hosts, and pass them on to upstream or split. Of the settings above, access, rate_limit,
-# concurrency_limit, bandwidth_limit and access_log work here too. Connections that a route turns
-# away are closed.
+# Routes that name "tcp", "tls" or "udp" listeners take whole connections, or flows of datagrams,
+# by client_ips and, with TLS, by hosts, and pass them on to upstream or split. Of the settings
+# above, access, rate_limit, concurrency_limit, bandwidth_limit and access_log work here too.
+# Connections that a route turns away are closed.
 [routes.postgres]
 listeners = ["postgres"]
 upstream = "postgres"
@@ -223,11 +231,24 @@ listeners = ["sni"]
 match = { hosts = ["mail.example.com"] }
 upstream = "mail"
 
+[routes.dns]
+listeners = ["dns"]
+upstream = "dns"
+responses = 1                            # default unknown; datagrams that answer each one of the
+                                         # client: the flow ends once they have come, and a target
+                                         # that sends none counts as failed
+timeouts = { idle = "5s" }               # default "2m" with "udp"
+
 [upstreams.postgres]
 targets = ["10.0.0.5:5432", { address = "10.0.0.6:5432", backup = true }]
 
 [upstreams.mail]
 targets = ["10.0.0.7:993"]
+
+[upstreams.dns]
+targets = ["10.0.0.8:53", "10.0.0.9:53"]
+health_check = { kind = "tcp" }          # port = 8053 probes another port than that of the target
+passive = { max_fails = 3, fail_timeout = "10s" }
 
 # Targets are IP addresses or host names with a port, or Unix sockets, such as
 # "unix:/run/app.sock". Host names are resolved on every change and every 30 seconds after; each of

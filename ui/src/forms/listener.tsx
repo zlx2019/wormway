@@ -25,6 +25,7 @@ const PROTOCOLS = {
   http: [],
   tcp: ["http"],
   tls: ["http", "tls"],
+  udp: ["http", "tls", "trusted_proxies", "proxy_protocol"],
 } as const
 
 /** A protocol of a listener. */
@@ -53,6 +54,7 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
         { value: "http", label: "HTTP" },
         { value: "tcp", label: "TCP" },
         { value: "tls", label: t("listeners.tlsPassed") },
+        { value: "udp", label: "UDP" },
       ]}
       onChange={(next) => choose(next as Protocol)}
     />
@@ -151,28 +153,40 @@ export function ListenerForm() {
           )}
         </Section>
       )}
-      <Group title={t("listeners.proxies")} hint={t("listeners.proxiesHint")}>
-        <LinesSetting
-          path="trusted_proxies"
-          label={t("listeners.trusted")}
-          hint={t("listeners.trustedHint")}
-          placeholder={"10.0.0.0/8\n2001:db8::1"}
-        />
-        {has("http") && (
-          <TextSetting
-            path="http.client_ip_header"
-            label={t("listeners.clientIpHeader")}
-            hint={t("listeners.clientIpHeaderHint")}
-            placeholder="X-Forwarded-For"
+      {has("trusted_proxies") && (
+        <Group title={t("listeners.proxies")} hint={t("listeners.proxiesHint")}>
+          <LinesSetting
+            path="trusted_proxies"
+            label={t("listeners.trusted")}
+            hint={t("listeners.trustedHint")}
+            placeholder={"10.0.0.0/8\n2001:db8::1"}
           />
-        )}
-        <SwitchSetting
-          path="proxy_protocol"
-          label={t("listeners.proxyProtocol")}
-          hint={t("listeners.proxyProtocolHint")}
-        />
-      </Group>
+          {has("http") && (
+            <TextSetting
+              path="http.client_ip_header"
+              label={t("listeners.clientIpHeader")}
+              hint={t("listeners.clientIpHeaderHint")}
+              placeholder="X-Forwarded-For"
+            />
+          )}
+          <SwitchSetting
+            path="proxy_protocol"
+            label={t("listeners.proxyProtocol")}
+            hint={t("listeners.proxyProtocolHint")}
+          />
+        </Group>
+      )}
       <AccessSettings hint={t("listeners.accessHint")} />
+      <NumberSetting
+        path="max_connections"
+        label={t("listeners.maxConnections")}
+        hint={t(
+          protocol === "udp"
+            ? "listeners.maxFlowsHint"
+            : "listeners.maxConnectionsHint"
+        )}
+        placeholder={protocol === "udp" ? "16384" : undefined}
+      />
       {has("http") && (
         <Group title="HTTP">
           <TextSetting

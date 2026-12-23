@@ -1,6 +1,6 @@
 //! The gateway of Wormway: serves the listeners with protocol `http` through Pingora and routes
-//! their requests to upstreams, and passes the connections of those with protocol `tcp` or `tls`
-//! on to upstreams by the same kind of routes.
+//! their requests to upstreams, and passes the connections of those with protocol `tcp` or `tls`,
+//! and the datagrams of those with protocol `udp`, on to upstreams by the same kind of routes.
 //!
 //! [`Gateway::register`] adds four parts to the [`Services`] of the runtime: the service factories
 //! of these protocols, of which that of `http` gives every listener its own Pingora proxy, an
@@ -15,6 +15,7 @@
 //! not appear in the public API.
 
 mod auth;
+mod changes;
 mod client;
 mod compress;
 mod errors;
@@ -23,6 +24,7 @@ mod files;
 mod forward_auth;
 mod headers;
 mod health;
+mod l4;
 mod limit;
 mod listener;
 mod probe;
@@ -31,7 +33,6 @@ mod request;
 mod route;
 mod snapshot;
 mod stats;
-mod tcp;
 mod telemetry;
 mod template;
 mod upstream;
@@ -46,9 +47,9 @@ use wormway_core::config::Protocol;
 use wormway_runtime::{AccessLog, Services};
 use wormway_tls::Certificates;
 
+use crate::l4::{TcpListeners, UdpListeners};
 use crate::listener::HttpListeners;
 use crate::snapshot::{GatewaySnapshot, Report, Routing};
-use crate::tcp::TcpListeners;
 
 /// The gateway.
 pub struct Gateway {
@@ -110,6 +111,8 @@ impl Gateway {
         );
         services.register(Protocol::Tcp, tcp.clone());
         services.register(Protocol::Tls, tcp);
+        let udp = UdpListeners::new(self.snapshot.clone(), self.access_log.clone());
+        services.register(Protocol::Udp, udp);
         let http = HttpListeners::new(
             self.snapshot,
             Arc::new(self.conf),

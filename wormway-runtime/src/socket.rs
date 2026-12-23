@@ -1,4 +1,4 @@
-//! Listening sockets and their accept loops.
+//! Listening sockets and the loops that take what comes in.
 
 use std::io;
 use std::net::SocketAddr;
@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use wormway_core::config::{Name, ServerSettings};
 
+use crate::datagram::{DatagramSocket, receive_loop};
 use crate::host::Host;
 use crate::service::Connection;
 
@@ -51,36 +52,107 @@ impl SocketOptions {
     }
 }
 
-/// Bound sockets of one address that do not accept connections yet.
+/// What a socket takes: TCP and UDP have ports of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Transport {
+    /// TCP connections.
+    Tcp,
+    /// UDP datagrams.
+    Udp,
+}
+
+impl std::fmt::Display for Transport {
+    /// Formats the transport for the log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        })
+    }
+}
+
+impl Transport {
+    /// Returns what listeners with `protocol` take.
+    pub(crate) fn of(protocol: wormway_core::config::Protocol) -> Self {
+        if protocol.takes_datagrams() {
+            Self::Udp
+        } else {
+            Self::Tcp
+        }
+    }
+}
+
+/// Bound sockets of one address that do not take anything yet.
 pub(crate) struct Bound {
     /// Address from the configuration.
     configured: SocketAddr,
     /// Address actually bound, which differs for port 0.
     local: SocketAddr,
     /// The sockets, registered with the data-plane runtime.
-    listeners: Vec<TcpListener>,
+    opened: Opened,
 }
 
-/// Binds `addr` as `options` say and registers the sockets with the runtime of `handle`.
-pub(crate) fn bind(addr: SocketAddr, options: SocketOptions, handle: &Handle) -> io::Result<Bound> {
-    let first = open(addr, options)?;
-    let local = first.local_addr()?;
-    let mut sockets = vec![first];
-    // On the port the first one got, for port 0.
-    for _ in 1..options.copies {
-        sockets.push(open(local, options)?);
-    }
+/// The sockets of one address.
+enum Opened {
+    /// For TCP connections.
+    Tcp(Vec<TcpListener>),
+    /// For UDP datagrams.
+    Udp(Vec<DatagramSocket>),
+}
+
+/// Binds `addr` as `options` say, for what `transport` says, and registers the sockets with the
+/// runtime of `handle`.
+pub(crate) fn bind(
+    addr: SocketAddr,
+    transport: Transport,
+    options: SocketOptions,
+    handle: &Handle,
+) -> io::Result<Bound> {
     // Register with the data-plane runtime, not with the runtime applying the configuration.
     let _runtime = handle.enter();
-    let listeners = sockets
-        .into_iter()
-        .map(TcpListener::from_std)
-        .collect::<io::Result<_>>()?;
+    let (local, opened) = match transport {
+        Transport::Tcp => {
+            let open = |addr| open(addr, options);
+            let sockets = copies(
+                addr,
+                options.copies,
+                open,
+                std::net::TcpListener::local_addr,
+            )?;
+            let local = sockets[0].local_addr()?;
+            let sockets = sockets.into_iter().map(TcpListener::from_std);
+            (local, Opened::Tcp(sockets.collect::<io::Result<_>>()?))
+        }
+        Transport::Udp => {
+            let open = |addr| DatagramSocket::open(addr, options.copies > 1);
+            let sockets = copies(addr, options.copies, open, std::net::UdpSocket::local_addr)?;
+            let local = sockets[0].local_addr()?;
+            let sockets = sockets.into_iter().map(DatagramSocket::from_std);
+            (local, Opened::Udp(sockets.collect::<io::Result<_>>()?))
+        }
+    };
     Ok(Bound {
         configured: addr,
         local,
-        listeners,
+        opened,
     })
+}
+
+/// Opens `count` sockets on `addr`, at least one: the others on the port that the first one got,
+/// for port 0.
+fn copies<S>(
+    addr: SocketAddr,
+    count: usize,
+    open: impl Fn(SocketAddr) -> io::Result<S>,
+    local: impl Fn(&S) -> io::Result<SocketAddr>,
+) -> io::Result<Vec<S>> {
+    let first = open(addr)?;
+    let bound = local(&first)?;
+    let mut sockets = vec![first];
+    for _ in 1..count {
+        sockets.push(open(bound)?);
+    }
+    Ok(sockets)
 }
 
 /// Opens a non-blocking socket listening on `addr`. IPv6 sockets take IPv6 connections only, so
@@ -107,18 +179,30 @@ fn open(addr: SocketAddr, options: SocketOptions) -> io::Result<std::net::TcpLis
 }
 
 impl Bound {
-    /// Starts an accept loop per socket on `handle`. Connections go to `host` until the target
+    /// Starts a loop per socket on `handle`. What comes in goes to `host` until the target
     /// changes.
     pub(crate) fn start(self, owner: Name, host: Arc<Host>, handle: &Handle) -> Socket {
-        info!(listener = %owner, addr = %self.local, "listening");
         let target = Arc::new(ArcSwap::new(host));
         let stop = CancellationToken::new();
-        for listener in self.listeners {
-            handle.spawn(accept_loop(listener, target.clone(), stop.clone()));
-        }
+        let transport = match self.opened {
+            Opened::Tcp(listeners) => {
+                for listener in listeners {
+                    handle.spawn(accept_loop(listener, target.clone(), stop.clone()));
+                }
+                Transport::Tcp
+            }
+            Opened::Udp(sockets) => {
+                for socket in sockets {
+                    handle.spawn(receive_loop(socket, target.clone(), stop.clone()));
+                }
+                Transport::Udp
+            }
+        };
+        info!(listener = %owner, addr = %self.local, %transport, "listening");
         Socket {
             owner,
             configured: self.configured,
+            transport,
             local: self.local,
             target,
             stop,
@@ -126,25 +210,28 @@ impl Bound {
     }
 }
 
-/// The listening sockets of one address, whose connections go to the current host of its
+/// The listening sockets of one address, where what comes in goes to the current host of its
 /// listener.
 pub(crate) struct Socket {
     /// Listener the socket belongs to.
     pub(crate) owner: Name,
     /// Address from the configuration; port 0 asks for any free port.
     pub(crate) configured: SocketAddr,
+    /// What the sockets take.
+    pub(crate) transport: Transport,
     /// Address actually bound.
     pub(crate) local: SocketAddr,
     /// Host that new connections go to.
     pub(crate) target: Arc<ArcSwap<Host>>,
-    /// Stops the accept loops, which close the sockets.
+    /// Stops the loops, which close the sockets.
     stop: CancellationToken,
 }
 
 impl Socket {
-    /// Stops accepting and closes the sockets. Open connections are not affected.
+    /// Stops accepting and closes the sockets. Open connections are not affected; the flows of a
+    /// UDP socket get nothing more from their clients, and it closes with the last of them.
     pub(crate) fn close(&self) {
-        info!(listener = %self.owner, addr = %self.local, "stopped listening");
+        info!(listener = %self.owner, addr = %self.local, transport = %self.transport, "stopped listening");
         self.stop.cancel();
     }
 }
@@ -174,9 +261,9 @@ async fn accept_loop(listener: TcpListener, target: Arc<ArcSwap<Host>>, stop: Ca
     }
 }
 
-/// Handles a failed accept. Errors of a single connection are skipped. Others, such as running
-/// out of file descriptors, pause accepting briefly instead of retrying in a busy loop.
-async fn pause_after(error: io::Error) {
+/// Handles a failed accept or receive. Errors of a single connection are skipped. Others, such as
+/// running out of file descriptors, pause briefly instead of retrying in a busy loop.
+pub(crate) async fn pause_after(error: io::Error) {
     use io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted};
     if matches!(
         error.kind(),
@@ -184,7 +271,7 @@ async fn pause_after(error: io::Error) {
     ) {
         return;
     }
-    warn!(%error, "accept failed, pausing for 100 ms");
+    warn!(%error, "cannot take what comes in, pausing for 100 ms");
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 

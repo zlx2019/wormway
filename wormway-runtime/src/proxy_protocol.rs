@@ -45,49 +45,67 @@ pub(crate) enum HeaderError {
     Invalid(&'static str),
 }
 
+/// The part of the byte for family and protocol of version 2 that says TCP.
+const STREAM: u8 = 1;
+/// The part that says UDP.
+const DATAGRAM: u8 = 2;
+
 /// Returns the header of `version` that tells a server which TCP connection it gets: the one that
 /// `client` opened to `server`.
 pub fn proxy_header(version: ProxyProtocol, client: SocketAddr, server: SocketAddr) -> Vec<u8> {
-    let (client_ip, server_ip) = (client.ip().to_canonical(), server.ip().to_canonical());
-    let ports = (client.port(), server.port());
-    if let (IpAddr::V4(client), IpAddr::V4(server)) = (client_ip, server_ip) {
-        return match version {
-            ProxyProtocol::V1 => line_v1("TCP4", client_ip, server_ip, ports),
-            ProxyProtocol::V2 => header_v2(0x11, &client.octets(), &server.octets(), ports),
-        };
-    }
-    // Both addresses are of the same family: an IPv4 address next to an IPv6 one is mapped.
-    let mapped = |ip| match ip {
-        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
-        IpAddr::V6(ip) => ip,
-    };
-    let (client, server) = (mapped(client_ip), mapped(server_ip));
     match version {
-        ProxyProtocol::V1 => line_v1("TCP6", client.into(), server.into(), ports),
-        ProxyProtocol::V2 => header_v2(0x21, &client.octets(), &server.octets(), ports),
+        ProxyProtocol::V1 => {
+            let (client_ip, server_ip) = same_family(client.ip(), server.ip());
+            let family = if client_ip.is_ipv4() { "TCP4" } else { "TCP6" };
+            let (from, to) = (client.port(), server.port());
+            format!("PROXY {family} {client_ip} {server_ip} {from} {to}\r\n").into_bytes()
+        }
+        ProxyProtocol::V2 => header_v2(STREAM, client, server),
     }
 }
 
-/// Writes a header of version 1, with the ports of the client and of the server.
-fn line_v1(family: &str, client: IpAddr, server: IpAddr, ports: (u16, u16)) -> Vec<u8> {
-    format!(
-        "PROXY {family} {client} {server} {} {}\r\n",
-        ports.0, ports.1
-    )
-    .into_bytes()
+/// Returns the header, of version 2, for the start of every datagram that `client` sent to
+/// `server`.
+pub fn datagram_header(client: SocketAddr, server: SocketAddr) -> Vec<u8> {
+    header_v2(DATAGRAM, client, server)
 }
 
-/// Writes a header of version 2, with the ports of the client and of the server.
-fn header_v2(family: u8, client: &[u8], server: &[u8], ports: (u16, u16)) -> Vec<u8> {
-    let mut addresses = [client, server].concat();
-    addresses.extend(ports.0.to_be_bytes());
-    addresses.extend(ports.1.to_be_bytes());
+/// Writes a header of version 2 for `protocol`.
+fn header_v2(protocol: u8, client: SocketAddr, server: SocketAddr) -> Vec<u8> {
+    let (family, mut addresses) = match same_family(client.ip(), server.ip()) {
+        (IpAddr::V4(client), IpAddr::V4(server)) => {
+            (0x10, [client.octets(), server.octets()].concat())
+        }
+        (client, server) => {
+            let (client, server) = (mapped(client), mapped(server));
+            (0x20, [client.octets(), server.octets()].concat())
+        }
+    };
+    addresses.extend(client.port().to_be_bytes());
+    addresses.extend(server.port().to_be_bytes());
     let mut header = SIGNATURE_V2.to_vec();
-    header.extend([0x21, family]);
+    header.extend([0x21, family | protocol]);
     // 12 or 36 bytes.
     header.extend((addresses.len() as u16).to_be_bytes());
     header.extend(addresses);
     header
+}
+
+/// Returns `client` and `server` as addresses of the same family: both IPv4, or both IPv6 with an
+/// IPv4 address mapped.
+fn same_family(client: IpAddr, server: IpAddr) -> (IpAddr, IpAddr) {
+    match (client.to_canonical(), server.to_canonical()) {
+        (client, server) if client.is_ipv4() == server.is_ipv4() => (client, server),
+        (client, server) => (mapped(client).into(), mapped(server).into()),
+    }
+}
+
+/// Returns `ip` as an IPv6 address.
+fn mapped(ip: IpAddr) -> Ipv6Addr {
+    match ip {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    }
 }
 
 /// Reads the header at the start of `stream`, and not one byte more. Returns the address of the
@@ -368,6 +386,16 @@ mod tests {
                 let header = header(version, client, server);
                 assert_eq!(parse(&header), complete(header.len(), Some(told)));
             }
+        }
+        // Datagrams have the same header with another protocol.
+        for (client, server, family) in [
+            ("192.0.2.1:1", "198.51.100.1:53", 0x12),
+            ("[2001:db8::1]:1", "[2001:db8::2]:53", 0x22),
+        ] {
+            let mut expected = header(v2, client, server);
+            expected[13] = family;
+            let (client, server) = (client.parse().unwrap(), server.parse().unwrap());
+            assert_eq!(datagram_header(client, server), expected);
         }
     }
 

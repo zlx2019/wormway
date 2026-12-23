@@ -13,6 +13,7 @@ publish.workspace = true
 [dependencies]
 arc-swap.workspace = true
 metrics.workspace = true
+nix.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

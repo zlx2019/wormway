@@ -383,6 +383,48 @@ async fn checks_tcp_connections() {
     assert_eq!(tally(web, "/", 10).await["blue"], 10);
 }
 
+/// Checks can probe a port next to that of the target, over TCP and over HTTP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probes_another_port() {
+    let (blue, closed) = (upstream("blue").await, closed_port().await);
+    let admin = Checked::start("admin", 200).await;
+    let server = start(&format!(
+        r#"
+        [routes.open]
+        match = {{ paths = ["/open"] }}
+        upstream = "open"
+        [routes.shut]
+        match = {{ paths = ["/shut"] }}
+        upstream = "shut"
+        [routes.asked]
+        match = {{ paths = ["/asked"] }}
+        upstream = "asked"
+        [upstreams.open]
+        targets = ["{blue}"]
+        health_check = {{ kind = "tcp", port = {admin}, interval = "1h" }}
+        [upstreams.shut]
+        targets = ["{blue}"]
+        health_check = {{ kind = "tcp", port = {closed}, interval = "1h" }}
+        [upstreams.asked]
+        targets = ["{blue}"]
+        health_check = {{ kind = "http", port = {admin}, path = "/healthz", interval = "1h" }}
+        "#,
+        admin = admin.addr.port(),
+        closed = closed.port(),
+    ))
+    .await;
+    let web = addr(&server, "web").await;
+    for (path, status) in [("/open", 200), ("/asked", 200), ("/shut", 503)] {
+        assert_eq!(get(web, path).await.0, status, "{path}");
+    }
+    assert_eq!((admin.probes(), admin.requests()), (1, 0));
+    let probed_with = admin.probed_with.lock().expect("lock").clone();
+    assert!(
+        probed_with.starts_with(&admin.addr.to_string()),
+        "{probed_with}"
+    );
+}
+
 /// Requests that fail `max_fails` times take a target out for `fail_timeout`, after which it
 /// gets requests again; an upstream whose targets are all out keeps sending to them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

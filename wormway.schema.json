@@ -629,7 +629,7 @@
           ]
         },
         "host": {
-          "description": "`Host` header of the request of `\"http\"`, such as `\"api.internal\"`. Default: `tls.sni`\nif set, otherwise the host name of the target or its IP address; with the port of the\ntarget, unless it is 80, or 443 with TLS.",
+          "description": "`Host` header of the request of `\"http\"`, such as `\"api.internal\"`. Default: `tls.sni`\nif set, otherwise the host name of the target or its IP address; with the port that is\nprobed, unless it is 80, or 443 with TLS.",
           "type": [
             "string",
             "null"
@@ -655,6 +655,16 @@
           "description": "Path and query of the request of `\"http\"`. Default: `\"/\"`.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "port": {
+          "description": "Port to probe in place of that of the target, such as a port for administration, or a TCP\nport next to a service on UDP. Not for targets that are Unix sockets.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -957,6 +967,15 @@
           },
           "type": "array"
         },
+        "max_connections": {
+          "description": "The most connections open at once; more are closed right away. With protocol `udp`, the\nmost flows, one for each address and port that sends; datagrams of more are dropped.\nDefault: no limit, and 16384 with `udp`, where anyone can start flows from addresses that\nare not theirs.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "protocol": {
           "allOf": [
             {
@@ -1184,6 +1203,11 @@
           "const": "tls",
           "description": "TLS connections, passed on to an upstream without decrypting them. Routes name the\nlistener in `listeners`, and can go by the host name that clients ask for.",
           "type": "string"
+        },
+        {
+          "const": "udp",
+          "description": "UDP datagrams, passed on to an upstream, and its answers back. What comes from one\naddress and port belongs together, as a flow that ends once both sides are silent.\nRoutes name the listener in `listeners`.",
+          "type": "string"
         }
       ]
     },
@@ -1326,7 +1350,7 @@
     },
     "Route": {
       "additionalProperties": false,
-      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of\nseveral, or get a redirect, a fixed response or files. Exactly one of `upstream`, `split`,\n`redirect`, `respond` and `files` is set.\n\nOn listeners with protocol `tcp` or `tls`, which the route names in `listeners`, it takes whole\nconnections instead of requests, by their client address and, with TLS, by the host name that\nthe client asks for, and passes them on to `upstream` or `split`. Settings that need HTTP are\nfor HTTP listeners only.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more conditions on headers, parameters of the query and client addresses;\n6. the route name in alphabetical order.",
+      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of\nseveral, or get a redirect, a fixed response or files. Exactly one of `upstream`, `split`,\n`redirect`, `respond` and `files` is set.\n\nOn listeners with protocol `tcp`, `tls` or `udp`, which the route names in `listeners`, it takes\nwhole connections, or flows of datagrams, instead of requests, by their client address and,\nwith TLS, by the host name that the client asks for, and passes them on to `upstream` or\n`split`. Settings that need HTTP are for HTTP listeners only.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more conditions on headers, parameters of the query and client addresses;\n6. the route name in alphabetical order.",
       "properties": {
         "access": {
           "allOf": [
@@ -1449,7 +1473,7 @@
               "type": "null"
             }
           ],
-          "description": "Tell the upstream the address of the client with the PROXY protocol, `\"v1\"` or `\"v2\"`, at\nthe start of every connection. Only on routes of listeners with protocol `tcp` or `tls`;\nupstreams of HTTP routes learn it from `X-Forwarded-For`."
+          "description": "Tell the upstream the address of the client with the PROXY protocol, `\"v1\"` or `\"v2\"`, at\nthe start of every connection, or, with `\"v2\"`, of every datagram. Only on routes of\nlisteners with protocol `tcp`, `tls` or `udp`; upstreams of HTTP routes learn it from\n`X-Forwarded-For`."
         },
         "rate_limit": {
           "anyOf": [
@@ -1499,6 +1523,15 @@
             }
           ],
           "description": "Changes to the headers of the responses, whether they come from the upstream or from the\nroute. On a route with files, as with `add_header` of Nginx, only responses with status\n200, 206, 304 and the redirects of directories get them: a cache time set for the files\nmust not keep a 404 in browsers and caches."
+        },
+        "responses": {
+          "description": "How many datagrams the upstream answers each one of the client with, on listeners with\nprotocol `udp`, such as 1 for DNS: the flow then ends once they have come, instead of\nafter the idle time, and a target that sends none in that time counts as failed.\nDefault: unknown.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "rewrite": {
           "anyOf": [
@@ -1667,7 +1700,7 @@
       "description": "Time limits of a route, in place of those of its upstream.",
       "properties": {
         "idle": {
-          "description": "Longest silence of both sides of a connection that is passed on as it is, on routes of\nlisteners with protocol `tcp` or `tls`, in place of `read` and `write`. Default: `\"10m\"`.",
+          "description": "Longest silence of both sides of a connection that is passed on as it is, on routes of\nlisteners with protocol `tcp`, `tls` or `udp`, in place of `read` and `write`. Default:\n`\"10m\"`, and `\"2m\"` for the flows of `udp`.",
           "pattern": "^([0-9]+(ms|s|m|h|d))+$",
           "type": [
             "string",

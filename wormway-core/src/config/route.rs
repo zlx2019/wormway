@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use serde::de::value::MapAccessDeserializer;
@@ -19,10 +20,10 @@ use super::{
 /// several, or get a redirect, a fixed response or files. Exactly one of `upstream`, `split`,
 /// `redirect`, `respond` and `files` is set.
 ///
-/// On listeners with protocol `tcp` or `tls`, which the route names in `listeners`, it takes whole
-/// connections instead of requests, by their client address and, with TLS, by the host name that
-/// the client asks for, and passes them on to `upstream` or `split`. Settings that need HTTP are
-/// for HTTP listeners only.
+/// On listeners with protocol `tcp`, `tls` or `udp`, which the route names in `listeners`, it takes
+/// whole connections, or flows of datagrams, instead of requests, by their client address and,
+/// with TLS, by the host name that the client asks for, and passes them on to `upstream` or
+/// `split`. Settings that need HTTP are for HTTP listeners only.
 ///
 /// When several routes match a request, they are compared in this order, and the first
 /// difference decides:
@@ -107,10 +108,17 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intercept_errors: Option<bool>,
     /// Tell the upstream the address of the client with the PROXY protocol, `"v1"` or `"v2"`, at
-    /// the start of every connection. Only on routes of listeners with protocol `tcp` or `tls`;
-    /// upstreams of HTTP routes learn it from `X-Forwarded-For`.
+    /// the start of every connection, or, with `"v2"`, of every datagram. Only on routes of
+    /// listeners with protocol `tcp`, `tls` or `udp`; upstreams of HTTP routes learn it from
+    /// `X-Forwarded-For`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_protocol: Option<ProxyProtocol>,
+    /// How many datagrams the upstream answers each one of the client with, on listeners with
+    /// protocol `udp`, such as 1 for DNS: the flow then ends once they have come, instead of
+    /// after the idle time, and a target that sends none in that time counts as failed.
+    /// Default: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses: Option<NonZeroU32>,
     /// Time limits of the requests to the upstream, in place of those of the upstream, such as
     /// `{ read = "5m" }` for slow reports.
     #[serde(default, skip_serializing_if = "RouteTimeouts::is_default")]
@@ -186,6 +194,14 @@ impl Route {
             .iter()
             .filter_map(|name| config.listeners.get(name))
             .any(|listener| listener.protocol.passes_on())
+    }
+
+    /// Whether the route takes flows of datagrams, as its listeners in `config` do.
+    pub fn takes_datagrams(&self, config: &Config) -> bool {
+        self.listeners
+            .iter()
+            .filter_map(|name| config.listeners.get(name))
+            .any(|listener| listener.protocol.takes_datagrams())
     }
 
     /// Whether the route forwards requests to an upstream.

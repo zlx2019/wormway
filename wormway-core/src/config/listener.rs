@@ -36,6 +36,12 @@ pub struct Listener {
     /// the client in a header, use `access` of the routes instead.
     #[serde(default, skip_serializing_if = "AccessRules::is_empty")]
     pub access: AccessRules,
+    /// The most connections open at once; more are closed right away. With protocol `udp`, the
+    /// most flows, one for each address and port that sends; datagrams of more are dropped.
+    /// Default: no limit, and 16384 with `udp`, where anyone can start flows from addresses that
+    /// are not theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<NonZeroU32>,
     /// TLS termination. Without it the listener serves plain TCP.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<ListenerTls>,
@@ -45,9 +51,18 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// Default of `max_connections` with protocol `udp`.
+    pub const DEFAULT_MAX_FLOWS: NonZeroU32 = NonZeroU32::new(16384).expect("not zero");
+
     /// Whether the trusted proxies start their connections with a PROXY protocol header.
     pub fn proxy_protocol(&self) -> bool {
         self.proxy_protocol.unwrap_or(false)
+    }
+
+    /// Returns the most connections or flows open at once, if there is a limit.
+    pub fn max_connections(&self) -> Option<NonZeroU32> {
+        let implied = (self.protocol == Protocol::Udp).then_some(Self::DEFAULT_MAX_FLOWS);
+        self.max_connections.or(implied)
     }
 }
 
@@ -64,15 +79,25 @@ pub enum Protocol {
     /// TLS connections, passed on to an upstream without decrypting them. Routes name the
     /// listener in `listeners`, and can go by the host name that clients ask for.
     Tls,
+    /// UDP datagrams, passed on to an upstream, and its answers back. What comes from one
+    /// address and port belongs together, as a flow that ends once both sides are silent.
+    /// Routes name the listener in `listeners`.
+    Udp,
 }
 
 impl Protocol {
-    /// Whether connections are passed on to an upstream without looking into what they carry.
+    /// Whether connections, or flows of datagrams, are passed on to an upstream without looking
+    /// into what they carry.
     pub fn passes_on(self) -> bool {
         match self {
             Self::Http => false,
-            Self::Tcp | Self::Tls => true,
+            Self::Tcp | Self::Tls | Self::Udp => true,
         }
+    }
+
+    /// Whether the listener takes datagrams over UDP rather than TCP connections.
+    pub fn takes_datagrams(self) -> bool {
+        self == Self::Udp
     }
 }
 
@@ -83,6 +108,7 @@ impl fmt::Display for Protocol {
             Self::Http => "http",
             Self::Tcp => "tcp",
             Self::Tls => "tls",
+            Self::Udp => "udp",
         })
     }
 }

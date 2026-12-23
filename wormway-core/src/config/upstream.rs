@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -156,12 +157,16 @@ impl UpstreamTls {
 pub struct HealthCheck {
     /// How a target is probed.
     pub kind: HealthCheckKind,
+    /// Port to probe in place of that of the target, such as a port for administration, or a TCP
+    /// port next to a service on UDP. Not for targets that are Unix sockets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<NonZeroU16>,
     /// Path and query of the request of `"http"`. Default: `"/"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// `Host` header of the request of `"http"`, such as `"api.internal"`. Default: `tls.sni`
-    /// if set, otherwise the host name of the target or its IP address; with the port of the
-    /// target, unless it is 80, or 443 with TLS.
+    /// if set, otherwise the host name of the target or its IP address; with the port that is
+    /// probed, unless it is 80, or 443 with TLS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// Statuses that pass, for `"http"`. Default: 200 to 399.
@@ -378,18 +383,27 @@ pub struct RouteTimeouts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write: Option<Duration>,
     /// Longest silence of both sides of a connection that is passed on as it is, on routes of
-    /// listeners with protocol `tcp` or `tls`, in place of `read` and `write`. Default: `"10m"`.
+    /// listeners with protocol `tcp`, `tls` or `udp`, in place of `read` and `write`. Default:
+    /// `"10m"`, and `"2m"` for the flows of `udp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle: Option<Duration>,
 }
 
 impl RouteTimeouts {
-    /// Default of `idle`.
+    /// Default of `idle` for connections.
     pub const DEFAULT_IDLE: Duration = Duration::from_secs(600);
+    /// Default of `idle` for the flows of UDP: as long as address translation has to remember
+    /// them at least (RFC 4787).
+    pub const DEFAULT_IDLE_FLOW: Duration = Duration::from_secs(120);
 
-    /// Returns the longest silence of a connection that is passed on as it is.
-    pub fn idle(&self) -> Duration {
-        self.idle.unwrap_or(Self::DEFAULT_IDLE)
+    /// Returns the longest silence of a connection that is passed on as it is, or of a flow of
+    /// datagrams.
+    pub fn idle(&self, datagrams: bool) -> Duration {
+        self.idle.unwrap_or(if datagrams {
+            Self::DEFAULT_IDLE_FLOW
+        } else {
+            Self::DEFAULT_IDLE
+        })
     }
 
     /// Whether every setting is left out.
@@ -832,12 +846,13 @@ mod tests {
     fn reads_health_checks() {
         let text = r#"
             targets = ["10.0.0.1:80"]
-            health_check = { kind = "http", path = "/healthz", host = "api.internal", status = [200, 204], interval = "10s", timeout = "1s", healthy = 1, unhealthy = 5 }
+            health_check = { kind = "http", port = 9000, path = "/healthz", host = "api.internal", status = [200, 204], interval = "10s", timeout = "1s", healthy = 1, unhealthy = 5 }
             passive = { max_fails = 3, fail_timeout = "30s" }
         "#;
         let upstream: Upstream = toml::from_str(text).unwrap();
         let check = upstream.health_check.clone().unwrap();
         assert_eq!(check.kind, HealthCheckKind::Http);
+        assert_eq!(check.port.map(NonZeroU16::get), Some(9000));
         assert_eq!(check.path(), "/healthz");
         assert!(check.passes(204));
         assert!(!check.passes(301));
@@ -871,7 +886,8 @@ mod tests {
         let rejected = [
             "health_check = {}",
             "health_check = { kind = \"grpc\" }",
-            "health_check = { kind = \"tcp\", port = 8081 }",
+            "health_check = { kind = \"tcp\", port = 0 }",
+            "health_check = { kind = \"tcp\", ports = [8081] }",
             "passive = { max_fails = 1, window = \"1s\" }",
         ];
         for setting in rejected {

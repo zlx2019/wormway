@@ -750,3 +750,20 @@ async fn refuses_addresses_by_the_access_rules() {
     let mut client = Client::connect(web).await;
     assert_eq!(client.ask("hi").await.as_deref(), Some("3 false hi"));
 }
+
+/// Listeners have only so many connections at once; the ones beyond are closed right away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closes_connections_beyond_the_limit() {
+    let (server, _) = start(&format!("{WEB}max_connections = 1\n")).await;
+    let web = addr(&server, "web").await;
+    let mut first = Client::connect(web).await;
+    assert_eq!(first.ask("one").await.as_deref(), Some("1 false one"));
+    assert_eq!(Client::connect(web).await.ask("two").await, None);
+    drop(first);
+    // The place is free once the server has seen the client leave.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Client::connect(web).await.ask("three").await.is_none() {
+        assert!(Instant::now() < deadline, "the place is not given back");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
