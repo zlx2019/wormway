@@ -47,6 +47,10 @@ files = { root = "site", not_found = "/404.html" }
 match = { hosts = ["compressed"] }
 files = { root = "site" }
 compress = true
+[routes.asked]
+match = { hosts = ["asked"] }
+files = { root = "site" }
+rewrite = { path = "/assets/{query.file}" }
 [routes.static]
 match = { paths = ["/static"] }
 files = { root = "site/assets" }
@@ -343,7 +347,8 @@ async fn keeps_route_headers_to_files() {
 }
 
 /// Files under a segment that starts with `.` are never sent, except under `.well-known`; dot
-/// segments and escapes stay in the root; names too long or with a NUL byte name no file.
+/// segments and escapes stay in the root, and none come out of a new path that the route sets;
+/// names too long or with a NUL byte name no file.
 /// Symbolic links are followed, and FIFOs are not opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keeps_to_the_files_it_may_send() {
@@ -371,6 +376,10 @@ async fn keeps_to_the_files_it_may_send() {
     assert_eq!(get(web, "any", "/index.html%00.txt").await.status, 404);
     let long = format!("/{}", "a".repeat(300));
     assert_eq!(get(web, "any", &long).await.status, 404);
+
+    assert_eq!(get(web, "asked", "/?file=app.js").await.status, 200);
+    let above = get(web, "asked", "/?file=../index.html").await;
+    assert_eq!(above.status, 400);
 
     let shared = get(web, "any", "/linked/shared.txt").await;
     assert_eq!((shared.status, shared.text()), (200, "shared"));

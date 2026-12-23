@@ -10,7 +10,9 @@ use http::HeaderValue;
 use pingora::http::{CasedHeaderName, RequestHeader};
 use regex::bytes::Captures;
 use wormway_core::config::{CertField, Part, Placeholder, Rewrite, Template, TextRegex};
-use wormway_core::routing::{encode_path, normalize_path, raw_param, rewrite_path};
+use wormway_core::routing::{
+    encode_path, has_dot_segments, normalize_path, raw_param, rewrite_path,
+};
 use wormway_tls::ClientIdentity;
 
 use crate::client::Client;
@@ -184,8 +186,8 @@ impl PathRewrite {
     }
 
     /// Returns the path and the query to ask the upstream for in place of those of `request`,
-    /// encoded.
-    pub(crate) fn target(&self, request: &RequestHeader, facts: &Facts<'_>) -> Vec<u8> {
+    /// encoded, or `None` for a request that would lead out of the path that is set here.
+    pub(crate) fn target(&self, request: &RequestHeader, facts: &Facts<'_>) -> Option<Vec<u8>> {
         let query = request::query(request);
         let (mut target, own_query) = match self {
             Self::Prefix(rewrite) => {
@@ -195,10 +197,13 @@ impl PathRewrite {
             }
             Self::Path(template) => {
                 let mut target = facts.fill_url(template, request);
+                if strays(&target) {
+                    return None;
+                }
                 if target.last() == Some(&b'?') {
                     // The query of the request is not wanted.
                     target.pop();
-                    return target;
+                    return Some(target);
                 }
                 let own_query = target.contains(&b'?');
                 (target, own_query)
@@ -208,22 +213,34 @@ impl PathRewrite {
             target.push(if own_query { b'&' } else { b'?' });
             target.extend_from_slice(query);
         }
-        target
+        Some(target)
     }
 
-    /// Returns the path to look a file up by in place of that of `request`, decoded.
-    pub(crate) fn path(&self, request: &RequestHeader, facts: &Facts<'_>) -> Vec<u8> {
+    /// Returns the path to look a file up by in place of that of `request`, decoded, or `None` for
+    /// a request that would lead out of the path that is set here.
+    pub(crate) fn path(&self, request: &RequestHeader, facts: &Facts<'_>) -> Option<Vec<u8>> {
         match self {
             Self::Prefix(rewrite) => {
-                rewrite_path(&normalize_path(request.uri.path().as_bytes()), rewrite)
+                let path = normalize_path(request.uri.path().as_bytes());
+                Some(rewrite_path(&path, rewrite))
             }
             Self::Path(template) => {
                 let target = facts.fill_url(template, request);
-                let path = target.split(|&b| b == b'?').next().unwrap_or_default();
-                normalize_path(path).into_owned()
+                (!strays(&target)).then(|| normalize_path(path_of(&target)).into_owned())
             }
         }
     }
+}
+
+/// Whether a request has put something into the path of `target`, such as `..` from a header, that
+/// leads elsewhere.
+fn strays(target: &[u8]) -> bool {
+    has_dot_segments(path_of(target))
+}
+
+/// Returns the path of `target`, which may have a query.
+fn path_of(target: &[u8]) -> &[u8] {
+    target.split(|&b| b == b'?').next().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -375,9 +392,39 @@ mod tests {
             ] {
                 let rewrite = rewrite(strip, path);
                 let request = request(asked);
-                let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+                let text = |bytes: Option<Vec<u8>>| String::from_utf8(bytes.unwrap()).unwrap();
                 assert_eq!(text(rewrite.target(&request, facts)), target, "{path:?}");
                 assert_eq!(text(rewrite.path(&request, facts)), file, "{path:?}");
+            }
+        });
+    }
+
+    /// Nothing that a request holds leads out of a new path, and dots elsewhere are fine.
+    #[test]
+    fn keeps_to_the_new_path() {
+        with_facts(&["^/a(.*)$"], |facts| {
+            for (path, asked, strays) in [
+                ("/n/{1}", "/a../secret", true),
+                ("/n/{query.of}/x", "/a?of=..", true),
+                ("/n/{query.of}/x", "/a?of=%2e%2e%2fsecret", true),
+                ("/n{uri}", "/a/../../secret", true),
+                ("/n{1}", "/a../secret", false),
+                ("/n?of={query.of}", "/a?of=../secret", false),
+                ("/n{path}", "/a/../../secret", false),
+            ] {
+                let path = Some(path.to_owned());
+                let rewrite = PathRewrite::new(&Rewrite {
+                    path: path.clone(),
+                    ..Rewrite::default()
+                })
+                .unwrap();
+                let request = request(asked);
+                assert_eq!(
+                    rewrite.target(&request, facts).is_none(),
+                    strays,
+                    "{path:?}"
+                );
+                assert_eq!(rewrite.path(&request, facts).is_none(), strays, "{path:?}");
             }
         });
     }

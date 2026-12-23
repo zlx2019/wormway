@@ -1735,14 +1735,14 @@
           ]
         },
         "path": {
-          "description": "The new path, with placeholders, such as `\"/article.php?id={1}\"` for the first group of the\nregular expression that the path matched. The query of the request comes after the one\nwritten here, unless this ends with `?`.",
+          "description": "The new path, with placeholders, such as `\"/article.php?id={1}\"` for the first group of the\nregular expression that the path matched. The query of the request comes after the one\nwritten here, unless this ends with `?`. Requests that would put a segment `.` or `..` into\nit get 400.",
           "type": [
             "string",
             "null"
           ]
         },
         "strip_prefix": {
-          "description": "Removed from the start of the path when the path starts with it, such as `/v1`: `/v1/users`\nbecomes `/users`.",
+          "description": "Removed from the start of the path when the path is at or below it, such as `/v1`:\n`/v1/users` becomes `/users`, and `/v10` stays.",
           "type": [
             "string",
             "null"

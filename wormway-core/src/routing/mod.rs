@@ -16,7 +16,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-pub use path::{encode_path, is_hidden, normalize_path, rewrite_path};
+pub use path::{encode_path, has_dot_segments, is_hidden, normalize_path, rewrite_path};
 pub use query::{params, raw_param};
 use table::{HostKind, PathKind, PathTable, PathTableBuilder, Rank};
 

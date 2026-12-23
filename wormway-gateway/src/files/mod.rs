@@ -234,10 +234,13 @@ pub(crate) async fn serve(
             header: Some(("Allow", HeaderValue::from_static("GET, HEAD"))),
         }));
     }
-    let rewritten = route
-        .rewrite
-        .as_ref()
-        .map(|rewrite| rewrite.path(request, facts));
+    let rewritten = match &route.rewrite {
+        Some(rewrite) => match rewrite.path(request, facts) {
+            Some(path) => Some(path),
+            None => return Ok(Refusal::new(400)),
+        },
+        None => None,
+    };
     let ask = Ask::new(request, rewritten, files.precompressed);
     let server = files.clone();
     let found = tokio::task::spawn_blocking(move || lookup::find(&server, &ask))

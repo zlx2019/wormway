@@ -156,8 +156,8 @@ impl Files {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Rewrite {
-    /// Removed from the start of the path when the path starts with it, such as `/v1`: `/v1/users`
-    /// becomes `/users`.
+    /// Removed from the start of the path when the path is at or below it, such as `/v1`:
+    /// `/v1/users` becomes `/users`, and `/v10` stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strip_prefix: Option<String>,
     /// Added in front of the path, after `strip_prefix`, such as `/api`: `/users` becomes
@@ -166,7 +166,8 @@ pub struct Rewrite {
     pub add_prefix: Option<String>,
     /// The new path, with placeholders, such as `"/article.php?id={1}"` for the first group of the
     /// regular expression that the path matched. The query of the request comes after the one
-    /// written here, unless this ends with `?`.
+    /// written here, unless this ends with `?`. Requests that would put a segment `.` or `..` into
+    /// it get 400.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }

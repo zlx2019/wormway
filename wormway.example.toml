@@ -179,7 +179,8 @@ upstream = "app"
 priority = 0                             # default; higher wins over every other rule
 match = { hosts = ["app.example.com"], paths = ["/api/", { exact = "/health" }, { regex = "^/v[0-9]+/" }], methods = ["GET", "POST"], headers = { "X-Canary" = "1", "Authorization" = true, "User-Agent" = { regex = "(?i)mobile" } }, query = { debug = false }, client_ips = ["0.0.0.0/0", "::/0"] }
 upstream = "app"
-rewrite = { strip_prefix = "/api", add_prefix = "/v2" }      # /api/users goes upstream as /v2/users
+rewrite = { strip_prefix = "/api", add_prefix = "/v2" }      # /api/users goes upstream as /v2/users,
+                                         # and /apis stays: only whole segments go
 request_headers = { remove = ["X-Debug"], set = { "X-Env" = "prod" }, add = { "X-Via" = "wormway" } }
 response_headers = { set = { "Strict-Transport-Security" = "max-age=63072000" } }
 compress = true                          # gzip, br or zstd, the first the client accepts

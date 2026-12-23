@@ -283,7 +283,8 @@ export const en = {
     rewriteHint:
       "For requests passed on to an upstream, and for the files looked up: change the prefix, or set a new path.",
     stripPrefix: "Remove in front",
-    stripPrefixHint: "Such as /v1, so that /v1/users becomes /users.",
+    stripPrefixHint:
+      "Such as /v1, so that /v1/users becomes /users; /v10 stays.",
     addPrefix: "Add in front",
     newPath: "New path",
     newPathHint:

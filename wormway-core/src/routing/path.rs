@@ -96,7 +96,7 @@ fn resolve(path: &[u8]) -> Vec<u8> {
 }
 
 /// Returns the path that `rewrite` makes of `path`, a normalized path: `strip_prefix` removed
-/// if `path` starts with it, then `add_prefix` put in front, with one slash between the two. A
+/// if `path` is at or below it, then `add_prefix` put in front, with one slash between the two. A
 /// path stripped to nothing becomes `/`, or `add_prefix` as written. A path that does not start
 /// with `/`, such as `*`, stays as it is.
 pub fn rewrite_path(path: &[u8], rewrite: &Rewrite) -> Vec<u8> {
@@ -106,7 +106,7 @@ pub fn rewrite_path(path: &[u8], rewrite: &Rewrite) -> Vec<u8> {
     let rest = rewrite
         .strip_prefix
         .as_deref()
-        .and_then(|prefix| path.strip_prefix(prefix.as_bytes()))
+        .and_then(|prefix| below(path, prefix.as_bytes()))
         .unwrap_or(path);
     let prefix = rewrite.add_prefix.as_deref().unwrap_or_default().as_bytes();
     if rest.is_empty() {
@@ -126,6 +126,22 @@ pub fn rewrite_path(path: &[u8], rewrite: &Rewrite) -> Vec<u8> {
     rewritten.push(b'/');
     rewritten.extend_from_slice(rest);
     rewritten
+}
+
+/// Returns the rest of `path` behind `prefix`, if the prefix ends where a segment does. `/app` is
+/// none of `/apple`, and none of `/app../x`, whose rest would lead out of what comes in front.
+fn below<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let rest = path.strip_prefix(prefix)?;
+    let whole = prefix.ends_with(b"/") || rest.is_empty() || rest.starts_with(b"/");
+    whole.then_some(rest)
+}
+
+/// Whether `path`, encoded or not, has a segment `.` or `..`, with which it names something else
+/// than it seems to.
+pub fn has_dot_segments(path: &[u8]) -> bool {
+    decode(path)
+        .split(|&b| b == b'/')
+        .any(|segment| matches!(segment, b"." | b".."))
 }
 
 /// Whether `path`, a normalized path, has a segment that starts with `.`, other than
@@ -267,6 +283,10 @@ mod tests {
             ("/v1", Some("/v1"), Some("/api"), "/api"),
             ("/v1/", Some("/v1"), Some("/api"), "/api/"),
             ("/v2/users", Some("/v1"), Some("/api"), "/api/v2/users"),
+            // Only whole segments go.
+            ("/v10/users", Some("/v1"), None, "/v10/users"),
+            ("/v1../x", Some("/v1"), Some("/api"), "/api/v1../x"),
+            ("/v1../x", Some("/v1/"), None, "/v1../x"),
             ("/users", None, Some("/api"), "/api/users"),
             ("/", None, Some("/api"), "/api/"),
             ("/users", None, Some("/"), "/users"),
@@ -277,6 +297,17 @@ mod tests {
                 expected,
                 "{path} {strip:?} {add:?}"
             );
+        }
+    }
+
+    /// Dot segments are found however they are written, and dots elsewhere are none.
+    #[test]
+    fn finds_dot_segments() {
+        for path in ["/..", "/a/./b", "../a", "/a/%2e%2E/b", "/a%2f..%2fb", "."] {
+            assert!(has_dot_segments(path.as_bytes()), "{path}");
+        }
+        for path in ["", "/", "/a../b", "/.a/..b", "/...", "/a.b/%2e%2e%2e"] {
+            assert!(!has_dot_segments(path.as_bytes()), "{path}");
         }
     }
 

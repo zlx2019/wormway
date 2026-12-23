@@ -95,6 +95,8 @@ pub(crate) struct RequestContext {
     route: Option<Arc<CompiledRoute>>,
     /// The upstream that the request goes to, if its route forwards requests.
     upstream: Option<Arc<CompiledUpstream>>,
+    /// The path and the query to ask it for, if the route changes them.
+    target: Option<Vec<u8>>,
     /// ID of the request, sent to the upstream as `X-Request-Id`.
     request_id: RequestId,
     /// Targets the request went to, the current one last.
@@ -216,6 +218,7 @@ impl ProxyHttp for Proxy {
             snapshot: self.snapshot.load_full(),
             route: None,
             upstream: None,
+            target: None,
             request_id: RequestId::new(),
             tried: Vec::new(),
             next: None,
@@ -304,7 +307,16 @@ impl ProxyHttp for Proxy {
             return Ok(true);
         }
         match &route.handler {
-            Handler::Upstream(_) | Handler::Split(_) => return Ok(false),
+            Handler::Upstream(_) | Handler::Split(_) => {
+                let Some(rewrite) = &route.rewrite else {
+                    return Ok(false);
+                };
+                ctx.target = rewrite.target(session.req_header(), &self.facts(ctx));
+                if ctx.target.is_some() {
+                    return Ok(false);
+                }
+                self.answer_error(session, ctx, 400, Vec::new()).await?;
+            }
             Handler::Redirect(target) => {
                 let facts = self.facts(ctx);
                 match target.location(session.req_header(), &facts) {
@@ -636,8 +648,8 @@ impl ProxyHttp for Proxy {
                 }
             }
         }
-        if let Some(rewrite) = &route.rewrite {
-            upstream_request.set_raw_path(&rewrite.target(request, &facts))?;
+        if let Some(target) = &ctx.target {
+            upstream_request.set_raw_path(target)?;
         }
         route
             .request_headers

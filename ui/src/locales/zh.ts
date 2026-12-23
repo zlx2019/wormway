@@ -271,7 +271,7 @@ export const zh: Messages = {
     rewrite: "改写路径",
     rewriteHint: "用于转发到上游的请求和查找的文件：增删前缀，或换成新路径。",
     stripPrefix: "去掉前缀",
-    stripPrefixHint: "如 /v1，/v1/users 变成 /users。",
+    stripPrefixHint: "如 /v1，/v1/users 变成 /users；/v10 不变。",
     addPrefix: "加上前缀",
     newPath: "新路径",
     newPathHint:

@@ -201,7 +201,7 @@ async fn answers_with_fixed_responses() {
 }
 
 /// Rewrites change the normalized path and encode it again, and keep the query; other routes
-/// forward the path as sent.
+/// forward the path as sent. No request gets out of the path that a route sets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rewrites_paths_for_the_upstream() {
     let echo = echo_upstream().await;
@@ -212,6 +212,10 @@ async fn rewrites_paths_for_the_upstream() {
         match = {{ paths = ["/v1/"] }}
         upstream = "echo"
         rewrite = {{ strip_prefix = "/v1", add_prefix = "/api" }}
+        [routes.below]
+        match = {{ paths = [{{ regex = "^/below(.*)$" }}] }}
+        upstream = "echo"
+        rewrite = {{ path = "/public/{{1}}" }}
         [routes.plain]
         upstream = "plain"
         [upstreams.echo]
@@ -242,6 +246,9 @@ async fn rewrites_paths_for_the_upstream() {
         "GET /api/a%20b/c%3Fd"
     );
     assert_eq!(request_line("/v2//x").await, format!("plain {web} /v2//x"));
+    assert_eq!(request_line("/below-x").await, "GET /public/-x");
+    let outside = client().get(format!("http://{web}/below../x")).send().await;
+    assert_eq!(outside.expect("send").status(), StatusCode::BAD_REQUEST);
 }
 
 /// Groups of the regular expression that the path matched go into redirects, new paths and
