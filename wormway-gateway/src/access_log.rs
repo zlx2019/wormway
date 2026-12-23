@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,7 +115,11 @@ pub(crate) struct Record {
     /// When the request ended.
     pub(crate) time: SystemTime,
     /// Address of the client.
-    pub(crate) client: Option<SocketAddr>,
+    pub(crate) client_ip: Option<IpAddr>,
+    /// Port of the client, unless a header told its address.
+    pub(crate) client_port: Option<u16>,
+    /// The trusted proxy that sent the request for the client, if one did.
+    pub(crate) proxy_ip: Option<IpAddr>,
     /// The method.
     pub(crate) method: String,
     /// The host, from the `Host` header or the request target.
@@ -167,9 +171,13 @@ impl Record {
         object.string("time", Some(&at));
         object.string(
             "client_ip",
-            self.client.map(|client| client.ip().to_string()).as_deref(),
+            self.client_ip.map(|ip| ip.to_string()).as_deref(),
         );
-        object.number("client_port", self.client.map(|client| client.port()));
+        object.number("client_port", self.client_port);
+        object.string(
+            "proxy_ip",
+            self.proxy_ip.map(|ip| ip.to_string()).as_deref(),
+        );
         object.string("method", Some(&self.method));
         object.string("host", self.host.as_deref());
         object.string("uri", Some(&self.uri));
@@ -200,7 +208,7 @@ impl Record {
     /// the place of the user of Basic authentication. The time keeps the layout of Nginx, in the
     /// time zone of `time`.
     pub(crate) fn combined(&self, line: &mut String, time: &LogTime) {
-        let client = self.client.map(|client| client.ip().to_string());
+        let client = self.client_ip.map(|ip| ip.to_string());
         line.push_str(client.as_deref().unwrap_or("-"));
         line.push_str(" - ");
         push_escaped(line, self.consumer.as_deref().unwrap_or("-"));
@@ -504,7 +512,9 @@ mod tests {
     fn record() -> Record {
         Record {
             time: UNIX_EPOCH + Duration::from_millis(1_761_696_000_123),
-            client: Some("[::1]:52000".parse().unwrap()),
+            client_ip: Some("::1".parse().unwrap()),
+            client_port: Some(52000),
+            proxy_ip: Some("10.0.0.9".parse().unwrap()),
             method: "GET".to_owned(),
             host: Some("api.local".to_owned()),
             uri: "/v1/users?q=a b".to_owned(),
@@ -534,7 +544,7 @@ mod tests {
         record().json(&mut line, &LogTime::default());
         assert_eq!(
             line,
-            r#"{"time":"2025-10-29T00:00:00.123Z","client_ip":"::1","client_port":52000,"method":"GET","host":"api.local","uri":"/v1/users?q=a b","protocol":"HTTP/1.1","status":200,"request_bytes":0,"response_bytes":1234,"duration":0.001500,"listener":"web","route":"api","upstream":"app","target":"10.0.0.1:80","upstream_duration":0.001200,"consumer":"alice","request_id":"0123abcd","user_agent":"say \"hi\"\t\\ é","referer":null,"tls":"TLSv1.3","error":null}"#
+            r#"{"time":"2025-10-29T00:00:00.123Z","client_ip":"::1","client_port":52000,"proxy_ip":"10.0.0.9","method":"GET","host":"api.local","uri":"/v1/users?q=a b","protocol":"HTTP/1.1","status":200,"request_bytes":0,"response_bytes":1234,"duration":0.001500,"listener":"web","route":"api","upstream":"app","target":"10.0.0.1:80","upstream_duration":0.001200,"consumer":"alice","request_id":"0123abcd","user_agent":"say \"hi\"\t\\ é","referer":null,"tls":"TLSv1.3","error":null}"#
         );
     }
 

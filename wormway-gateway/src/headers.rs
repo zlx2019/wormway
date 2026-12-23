@@ -11,6 +11,8 @@ use pingora::http::{CasedHeaderName, RequestHeader, ResponseHeader};
 use rustls::crypto::SecureRandom;
 use wormway_core::config::{self, HeaderRules};
 
+use crate::client::Client;
+
 /// The header rules of a route, parsed once for every request.
 #[derive(Default)]
 pub(crate) struct HeaderEdits {
@@ -135,31 +137,36 @@ static X_REQUEST_ID: CasedHeaderName = CasedHeaderName::from_static("x-request-i
 /// How many headers [`set_forwarded`] adds at most.
 pub(crate) const FORWARDED_HEADERS: usize = 6;
 
-/// Sets the headers that tell the upstream about the client, replacing those the client sent,
-/// which nothing vouches for: `X-Forwarded-For` and `X-Real-IP` with the address of `client`,
-/// `X-Forwarded-Proto` with `https` if the listener has TLS, `X-Forwarded-Host` with the host
-/// the client asked for, `X-Request-Id` with `id`, and `X-Consumer` with `consumer`, the consumer
-/// that the authentication of the route found, if any.
+/// Sets the headers that tell the upstream about `client`, replacing those the client sent, which
+/// nothing vouches for: `X-Real-IP` with its address, `X-Forwarded-For` with its address and
+/// those of the trusted proxies after it, `X-Forwarded-Proto` with `https` if it used TLS, with the
+/// listener if `tls` and otherwise with a trusted proxy that says so, `X-Forwarded-Host` with the
+/// host it asked for, which a trusted proxy may tell, `X-Request-Id` with `id`, and `X-Consumer`
+/// with `consumer`, the consumer that the authentication of the route found, if any.
 pub(crate) fn set_forwarded(
     request: &mut RequestHeader,
-    client: Option<IpAddr>,
+    client: &Client,
     tls: bool,
     id: &RequestId,
     consumer: Option<&str>,
 ) -> pingora::Result<()> {
-    match client {
+    match client.ip {
         Some(ip) => {
-            // A client of a dual-stack socket shows up as an IPv4-mapped IPv6 address.
             let mut ipv4 = [0; 15];
             let ipv6;
-            let address = match ip.to_canonical() {
+            let address = match ip {
                 IpAddr::V4(ip) => ipv4_text(ip, &mut ipv4),
-                ip => {
+                IpAddr::V6(ip) => {
                     ipv6 = ip.to_string();
                     ipv6.as_bytes()
                 }
             };
-            request.insert_header(&X_FORWARDED_FOR, address)?;
+            match &client.proxy {
+                Some(proxy) => {
+                    request.insert_header(&X_FORWARDED_FOR, proxy.forwarded_for.as_bytes())?;
+                }
+                None => request.insert_header(&X_FORWARDED_FOR, address)?,
+            }
             request.insert_header(&X_REAL_IP, address)?;
         }
         None => {
@@ -167,20 +174,22 @@ pub(crate) fn set_forwarded(
             request.remove_header(X_REAL_IP.name());
         }
     }
-    let proto = if tls { "https" } else { "http" };
+    let proto = if client.tls(tls) { "https" } else { "http" };
     request.insert_header(&X_FORWARDED_PROTO, HeaderValue::from_static(proto))?;
-    // The Host header, or the authority of an HTTP/2 request that has none.
-    let host = match request.headers.get(http::header::HOST) {
-        Some(host) => Some(host.clone()),
-        None => request
-            .uri
-            .authority()
-            .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok()),
-    };
-    match host {
-        Some(host) => request.insert_header(&X_FORWARDED_HOST, host)?,
-        None => {
-            request.remove_header(X_FORWARDED_HOST.name());
+    if client.proxy.is_none() || !request.headers.contains_key(X_FORWARDED_HOST.name()) {
+        // The Host header, or the authority of an HTTP/2 request that has none.
+        let host = match request.headers.get(http::header::HOST) {
+            Some(host) => Some(host.clone()),
+            None => request
+                .uri
+                .authority()
+                .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok()),
+        };
+        match host {
+            Some(host) => request.insert_header(&X_FORWARDED_HOST, host)?,
+            None => {
+                request.remove_header(X_FORWARDED_HOST.name());
+            }
         }
     }
     match consumer {
@@ -262,6 +271,7 @@ pub(crate) fn random() -> &'static dyn SecureRandom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Proxied;
 
     /// Parses a name or a value of the configuration.
     fn parse<T: std::str::FromStr<Err: std::fmt::Debug>>(text: &str) -> T {
@@ -310,8 +320,12 @@ mod tests {
         request.insert_header("X-Request-Id", "chosen").unwrap();
         request.insert_header("X-Consumer", "mallory").unwrap();
         let id = RequestId::new();
-        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
-        set_forwarded(&mut request, Some(mapped), true, &id, Some("alice")).unwrap();
+        let client = |ip: &str| Client {
+            ip: Some(ip.parse().unwrap()),
+            ..Client::default()
+        };
+        let ipv4 = client("10.0.0.1");
+        set_forwarded(&mut request, &ipv4, true, &id, Some("alice")).unwrap();
         let value = |name: &str| request.headers[name].to_str().unwrap().to_owned();
         assert_eq!(value("x-forwarded-for"), "10.0.0.1");
         assert_eq!(value("x-real-ip"), "10.0.0.1");
@@ -320,13 +334,59 @@ mod tests {
         assert_eq!(value("x-request-id"), id.as_str());
         assert_eq!(value("x-consumer"), "alice");
 
-        set_forwarded(&mut request, Some(mapped), true, &id, None).unwrap();
+        set_forwarded(&mut request, &ipv4, true, &id, None).unwrap();
         assert!(!request.headers.contains_key("x-consumer"));
 
-        let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
-        set_forwarded(&mut request, Some(ipv6), true, &id, None).unwrap();
+        let ipv6 = client("2001:db8::1");
+        set_forwarded(&mut request, &ipv6, true, &id, None).unwrap();
         assert_eq!(request.headers["x-forwarded-for"], "2001:db8::1");
         assert_eq!(request.headers["x-real-ip"], "2001:db8::1");
+
+        set_forwarded(&mut request, &Client::default(), true, &id, None).unwrap();
+        assert!(!request.headers.contains_key("x-forwarded-for"));
+        assert!(!request.headers.contains_key("x-real-ip"));
+    }
+
+    /// What a trusted proxy tells about the client goes on to the upstream: the addresses it
+    /// came through, whether it used TLS and the host it asked for.
+    #[test]
+    fn keeps_what_trusted_proxies_tell() {
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        request.insert_header("Host", "internal").unwrap();
+        request
+            .insert_header("X-Forwarded-Host", "example.com")
+            .unwrap();
+        request
+            .insert_header("X-Forwarded-For", "6.6.6.6, 192.0.2.1")
+            .unwrap();
+        request.insert_header("X-Forwarded-Proto", "https").unwrap();
+        let mut client = Client {
+            ip: Some("192.0.2.1".parse().unwrap()),
+            port: None,
+            proxy: Some(Proxied {
+                ip: "10.0.0.9".parse().unwrap(),
+                forwarded_for: "192.0.2.1, 10.0.0.9".into(),
+                tls: Some(true),
+            }),
+        };
+        let id = RequestId::new();
+        set_forwarded(&mut request, &client, false, &id, None).unwrap();
+        let value = |request: &RequestHeader, name: &str| {
+            request.headers[name].to_str().unwrap().to_owned()
+        };
+        assert_eq!(value(&request, "x-forwarded-for"), "192.0.2.1, 10.0.0.9");
+        assert_eq!(value(&request, "x-real-ip"), "192.0.2.1");
+        assert_eq!(value(&request, "x-forwarded-proto"), "https");
+        assert_eq!(value(&request, "x-forwarded-host"), "example.com");
+
+        // A proxy that tells neither: what Wormway sees itself.
+        request.remove_header("x-forwarded-host");
+        if let Some(proxy) = &mut client.proxy {
+            proxy.tls = None;
+        }
+        set_forwarded(&mut request, &client, false, &id, None).unwrap();
+        assert_eq!(value(&request, "x-forwarded-proto"), "http");
+        assert_eq!(value(&request, "x-forwarded-host"), "internal");
     }
 
     /// IPv4 addresses come out as `Display` writes them.

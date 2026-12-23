@@ -117,6 +117,11 @@ export const zh: Messages = {
     secretKind: "机密的来源",
     env: "环境变量",
     file: "文件",
+    access: "按地址控制访问",
+    allow: "只允许",
+    allowHint: "每行一个 IP 地址或网段；留空为所有地址。",
+    deny: "拒绝",
+    denyHint: "即使在上面的列表里也会被拒绝。",
   },
   entity: {
     new: "新建",
@@ -230,6 +235,7 @@ export const zh: Messages = {
     compressHint:
       "对文本类响应用 gzip、Brotli 或 zstd 压缩，取客户端接受的第一种。",
     accessLog: "写入访问日志",
+    accessHint: "哪些客户端地址可以使用这条路由，其他地址返回 403。",
   },
   upstreams: {
     title: "上游",
@@ -316,6 +322,18 @@ export const zh: Messages = {
       "一个 HTTP/1.1 连接处理这么多请求后关闭；HTTP/2 不受限制。",
     h2c: "不加密的 HTTP/2（h2c）",
     h2cHint: "除 HTTP/1.1 外，也接受直接以 HTTP/2 开始的客户端。",
+    proxies: "前面有代理时",
+    proxiesHint:
+      "Wormway 前面有负载均衡或 CDN 时，从哪里得知真实客户端。它决定按客户端限流、访问控制、日志以及告诉上游的地址。",
+    trusted: "受信任的代理",
+    trustedHint:
+      "每行一个 IP 地址或网段。只有它们说的客户端地址才算数，其他地址一律当作客户端本身。",
+    clientIpHeader: "携带客户端地址的请求头",
+    clientIpHeaderHint: "如 CF-Connecting-IP；留空为 X-Forwarded-For。",
+    proxyProtocol: "PROXY protocol",
+    proxyProtocolHint:
+      "受信任的代理在每个连接开头发送 PROXY protocol 头（版本 1 或 2）。",
+    accessHint: "哪些地址可以连接，其他地址的连接会被关闭。",
   },
   certificates: {
     title: "证书",

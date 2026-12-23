@@ -5,6 +5,8 @@ use wormway_core::config::Name;
 
 /// Connections accepted, by listener.
 const CONNECTIONS_TOTAL: &str = "wormway_connections_total";
+/// Connections closed before their protocol started, by listener and reason.
+const CONNECTIONS_REFUSED_TOTAL: &str = "wormway_connections_refused_total";
 /// Connections open, by listener.
 const CONNECTIONS_ACTIVE: &str = "wormway_connections_active";
 /// Configuration changes, by result.
@@ -13,6 +15,10 @@ const CONFIG_APPLIES_TOTAL: &str = "wormway_config_applies_total";
 /// Registers the help text of every runtime metric.
 pub(crate) fn describe() {
     describe_counter!(CONNECTIONS_TOTAL, "Connections accepted, by listener.");
+    describe_counter!(
+        CONNECTIONS_REFUSED_TOTAL,
+        "Connections closed before their protocol started, by listener and reason (access: refused by the access rules, proxy_protocol: no valid PROXY protocol header)."
+    );
     describe_gauge!(CONNECTIONS_ACTIVE, "Connections open, by listener.");
     describe_counter!(
         CONFIG_APPLIES_TOTAL,
@@ -22,12 +28,30 @@ pub(crate) fn describe() {
 
 /// Handles to the connection metrics of one listener, looked up once instead of per
 /// connection.
-pub(crate) fn connections(listener: &Name) -> (Counter, Gauge) {
-    let label = listener.to_string();
-    (
-        counter!(CONNECTIONS_TOTAL, "listener" => label.clone()),
-        gauge!(CONNECTIONS_ACTIVE, "listener" => label),
-    )
+pub(crate) struct ConnectionMetrics {
+    /// Counts the connections accepted.
+    pub(crate) accepted: Counter,
+    /// Tracks the connections open.
+    pub(crate) active: Gauge,
+    /// Counts those refused by the access rules.
+    pub(crate) denied: Counter,
+    /// Counts those of trusted proxies without a valid PROXY protocol header.
+    pub(crate) unannounced: Counter,
+}
+
+impl ConnectionMetrics {
+    /// Looks up the metrics of `listener`.
+    pub(crate) fn new(listener: &Name) -> Self {
+        let label = || listener.to_string();
+        let refused =
+            |reason| counter!(CONNECTIONS_REFUSED_TOTAL, "listener" => label(), "reason" => reason);
+        Self {
+            accepted: counter!(CONNECTIONS_TOTAL, "listener" => label()),
+            active: gauge!(CONNECTIONS_ACTIVE, "listener" => label()),
+            denied: refused("access"),
+            unannounced: refused("proxy_protocol"),
+        }
+    }
 }
 
 /// Counts one configuration change that succeeded or failed.

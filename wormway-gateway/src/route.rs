@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use wormway_core::config::{
     Action, ByteSize, Issue, Name, Redirect, RedirectPart, Respond, Rewrite, Route, RouteTimeouts,
 };
+use wormway_core::net::AccessList;
 
 use crate::auth::{Authentication, Consumers};
 use crate::files::FileServer;
@@ -46,6 +47,8 @@ pub(crate) struct CompiledRoute {
     pub(crate) inflight: Arc<AtomicUsize>,
     /// The largest request body in bytes, if limited.
     pub(crate) max_body_size: Option<u64>,
+    /// Which client addresses may use the route.
+    pub(crate) access: AccessList,
     /// The authentication, if the route asks for one.
     pub(crate) auth: Option<Authentication>,
     /// The request metrics, one for each listener of the route.
@@ -132,6 +135,7 @@ impl CompiledRoute {
             concurrency_limit: route.concurrency_limit.map(|limit| limit as usize),
             inflight: running.map_or_else(Arc::default, |running| running.inflight.clone()),
             max_body_size: route.max_body_size.map(ByteSize::bytes),
+            access: route.access.list(),
             auth,
             metrics: listeners
                 .iter()

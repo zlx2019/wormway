@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Duration, Name};
+use super::{AccessRules, Duration, HeaderName, IpNet, Name};
 
 /// A set of addresses served with one protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,12 +18,36 @@ pub struct Listener {
     pub listen: Vec<SocketAddr>,
     /// Protocol served on these addresses.
     pub protocol: Protocol,
+    /// Networks of the proxies in front of Wormway, such as `["10.0.0.0/8"]` for the load balancers
+    /// of a cloud or the addresses of a CDN: what they tell about the client, in `http` headers
+    /// or with the PROXY protocol, is believed. Every other address is taken for the client
+    /// itself, whatever it tells. Default: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<IpNet>,
+    /// The trusted proxies start every connection with a header of the PROXY protocol, version 1
+    /// or 2, that tells the address of the client. A connection from one of them without the
+    /// header is closed; those from other addresses go without. Needs `trusted_proxies`.
+    /// Default: `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_protocol: Option<bool>,
+    /// Which addresses may connect; the connections of the others are closed. It goes by the
+    /// address that connects, or the one that the PROXY protocol tells. Behind proxies that tell
+    /// the client in a header, use `access` of the routes instead.
+    #[serde(default, skip_serializing_if = "AccessRules::is_empty")]
+    pub access: AccessRules,
     /// TLS termination. Without it the listener serves plain TCP.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<ListenerTls>,
     /// HTTP settings, for protocol `http`.
     #[serde(default, skip_serializing_if = "HttpSettings::is_default")]
     pub http: HttpSettings,
+}
+
+impl Listener {
+    /// Whether the trusted proxies start their connections with a PROXY protocol header.
+    pub fn proxy_protocol(&self) -> bool {
+        self.proxy_protocol.unwrap_or(false)
+    }
 }
 
 /// Protocol served by a listener.
@@ -100,6 +124,11 @@ pub struct HttpSettings {
     /// (ALPN). Default: `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub h2c: Option<bool>,
+    /// The header in which the trusted proxies tell the address of the client, such as
+    /// `CF-Connecting-IP`. In a list of addresses, as `X-Forwarded-For` holds, the client is the
+    /// last one that is not a trusted proxy. Default: `X-Forwarded-For`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip_header: Option<HeaderName>,
 }
 
 impl HttpSettings {
@@ -107,6 +136,8 @@ impl HttpSettings {
     pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(75);
     /// Default of `keepalive_requests`.
     pub const DEFAULT_KEEPALIVE_REQUESTS: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
+    /// Default of `client_ip_header`.
+    pub const DEFAULT_CLIENT_IP_HEADER: &str = "X-Forwarded-For";
 
     /// Returns the keep-alive timeout in effect.
     pub fn keepalive_timeout(&self) -> Duration {
@@ -123,6 +154,13 @@ impl HttpSettings {
     /// Whether HTTP/2 without TLS is accepted.
     pub fn h2c(&self) -> bool {
         self.h2c.unwrap_or(false)
+    }
+
+    /// Returns the name of the header that tells the address of the client.
+    pub fn client_ip_header(&self) -> &str {
+        self.client_ip_header
+            .as_ref()
+            .map_or(Self::DEFAULT_CLIENT_IP_HEADER, HeaderName::as_str)
     }
 
     /// Whether every setting is left out.

@@ -54,6 +54,20 @@ protocol = "http"
 # requests; h2c accepts HTTP/2 without TLS.
 http = { keepalive_timeout = "75s", keepalive_requests = 1000, h2c = false }
 
+# Behind a load balancer or a CDN, trusted_proxies tells whom to believe about the address of the
+# client; everyone else is taken for the client. It counts for rate limits, access rules, logs
+# and what upstreams are told. The proxies tell it in client_ip_header, a list or one address,
+# or with proxy_protocol at the start of every connection, version 1 or 2; both work together.
+# access lets only some addresses connect (of a proxy that tells the client in a header, that is
+# the proxy: use access of the routes then); deny wins over allow.
+[listeners.behind-lb]
+listen = ["0.0.0.0:8081"]
+protocol = "http"
+trusted_proxies = ["10.0.0.0/8", "2001:db8::/32"]
+proxy_protocol = true                    # default false
+http = { client_ip_header = "X-Forwarded-For" }   # default; or CF-Connecting-IP and the like
+access = { deny = ["10.0.0.13"] }        # default: every address may connect
+
 [listeners.websecure]
 listen = ["0.0.0.0:8443"]
 protocol = "http"
@@ -72,7 +86,8 @@ match = { hosts = ["app.example.com", "*.app.example.com"], paths = ["/"] }
 upstream = "app"
 
 # Requests sent upstream carry X-Forwarded-For, X-Forwarded-Proto, X-Forwarded-Host, X-Real-IP
-# and X-Request-Id, replacing what the client sent; request_headers run after them.
+# and X-Request-Id, replacing what the client sent, though not what trusted proxies tell;
+# request_headers run after them.
 [routes.app-api]
 priority = 0                             # default; higher wins over every other rule
 match = { hosts = ["app.example.com"], paths = ["/api/", { exact = "/health" }, { regex = "^/v[0-9]+/" }], methods = ["GET", "POST"], headers = { "X-Canary" = "1", "Authorization" = true } }
@@ -94,6 +109,7 @@ max_body_size = "10MiB"                  # B, KiB, MiB or GiB; larger bodies get
 # consumers that `consumers` leaves out, 403. The upstream learns the consumer from X-Consumer,
 # which Wormway removes from what clients send.
 auth = { api_key = true, jwt = "main", basic = true, consumers = ["alice", "billing"] }
+access = { allow = ["192.168.0.0/16", "10.0.0.0/8"] }        # other client addresses get 403
 
 # Instead of an upstream, a route can answer with a redirect, where {host} and {uri} come from
 # the request (status 301, 302, 303, 307 or 308, default 302), or with a fixed response.

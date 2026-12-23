@@ -163,7 +163,11 @@ async fn accept_loop(listener: TcpListener, target: Arc<ArcSwap<Host>>, stop: Ca
                 if let Err(error) = stream.set_nodelay(true) {
                     warn!(%error, %peer, "cannot disable Nagle's algorithm");
                 }
-                target.load().spawn(Connection { stream, peer });
+                target.load().spawn(Connection {
+                    stream,
+                    peer,
+                    proxy: None,
+                });
             }
             Err(error) => pause_after(error).await,
         }

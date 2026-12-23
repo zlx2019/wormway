@@ -346,7 +346,7 @@ impl Server {
                 listener: name.clone(),
                 source,
             })?;
-        Ok(Host::new(name.clone(), service))
+        Ok(Host::new(name.clone(), listener, service))
     }
 
     /// Switches the running listeners over to `plan`. Everything that can fail happened in

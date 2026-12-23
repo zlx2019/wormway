@@ -361,6 +361,26 @@ export function Group({
   )
 }
 
+/** Which addresses a listener or a route lets through, with `hint` telling whose. */
+export function AccessSettings({ hint }: { hint: string }) {
+  const { t } = useTranslation()
+  return (
+    <Group title={t("form.access")} hint={hint}>
+      <LinesSetting
+        path="access.allow"
+        label={t("form.allow")}
+        hint={t("form.allowHint")}
+        placeholder={"192.168.0.0/16\n2001:db8::/32"}
+      />
+      <LinesSetting
+        path="access.deny"
+        label={t("form.deny")}
+        hint={t("form.denyHint")}
+      />
+    </Group>
+  )
+}
+
 /**
  * Settings that the entity has only when they are switched on, such as a rate limit:
  * switching on puts `initial` at `path`, switching off removes it.

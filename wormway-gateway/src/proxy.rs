@@ -2,7 +2,7 @@
 //! the request to the upstream of the route or answers it, with the changes the route asks for.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,6 +20,7 @@ use wormway_core::routing::{self, Request, RequestHeaders};
 use wormway_tls::Challenges;
 
 use crate::access_log::{AccessLog, Record};
+use crate::client::{Client, Clients};
 use crate::compress;
 use crate::files;
 use crate::headers::{self, HeaderEdits, RequestId};
@@ -45,6 +46,8 @@ pub(crate) struct Proxy {
     keepalive: Option<u64>,
     /// Whether the listener has TLS, for `X-Forwarded-Proto`.
     tls: bool,
+    /// Tells the clients behind the trusted proxies.
+    clients: Clients,
     /// Where the line of each request goes, if the access log is on.
     access_log: Option<AccessLog>,
     /// The answers to the HTTP-01 challenges of ACME in progress.
@@ -57,6 +60,8 @@ pub(crate) struct Proxy {
 pub(crate) struct RequestContext {
     /// When the request header had arrived.
     started: Instant,
+    /// Who sent the request.
+    client: Client,
     /// When the first target was picked.
     upstream_started: Option<Instant>,
     /// When the attempt at the current target started, for the passive health checks.
@@ -95,13 +100,15 @@ pub(crate) struct RequestContext {
 }
 
 impl Proxy {
-    /// Creates the application of `listener`, which has TLS if `tls`, writing a line for every
-    /// request to `access_log` if set, and answering the HTTP-01 challenges of `challenges`.
+    /// Creates the application of `listener`, which has TLS if `tls` and the clients that
+    /// `clients` tells, writing a line for every request to `access_log` if set, and answering
+    /// the HTTP-01 challenges of `challenges`.
     pub(crate) fn new(
         listener: Name,
         snapshot: Arc<ArcSwap<GatewaySnapshot>>,
         keepalive: Option<u64>,
         tls: bool,
+        clients: Clients,
         access_log: Option<AccessLog>,
         challenges: Challenges,
     ) -> Self {
@@ -111,6 +118,7 @@ impl Proxy {
             snapshot,
             keepalive,
             tls,
+            clients,
             access_log,
             challenges,
         }
@@ -141,6 +149,7 @@ impl ProxyHttp for Proxy {
     fn new_ctx(&self) -> RequestContext {
         RequestContext {
             started: Instant::now(),
+            client: Client::default(),
             upstream_started: None,
             attempt_started: None,
             upstream_duration: None,
@@ -161,8 +170,8 @@ impl ProxyHttp for Proxy {
         }
     }
 
-    /// Applies the keep-alive timeout of the listener and finds the route of the request, unless
-    /// it asks for the answer to an HTTP-01 challenge in progress, which comes before every
+    /// Applies the keep-alive timeout of the listener, tells who sent the request and finds its
+    /// route, unless it asks for the answer to an HTTP-01 challenge in progress, which comes before every
     /// route. The route decides on compression, which has to be on before the compression
     /// module reads the request headers, right after this.
     async fn early_request_filter(
@@ -176,6 +185,7 @@ impl ProxyHttp for Proxy {
             session.set_keepalive(self.keepalive);
         }
         let request = session.req_header();
+        ctx.client = self.clients.identify(peer(session), request);
         if request.method == Method::GET
             && let Some(token) = request.uri.path().strip_prefix(CHALLENGE_PATH)
         {
@@ -270,7 +280,7 @@ impl ProxyHttp for Proxy {
             Some(target) => target,
             None => upstream
                 .runtime
-                .select(&selection_key(session, upstream), |_| true)
+                .select(&selection_key(session, ctx, upstream), |_| true)
                 .ok_or_else(|| Error::explain(HTTPStatus(503), "no target available"))?,
         };
         ctx.inflight = upstream.runtime.track(&target);
@@ -473,14 +483,10 @@ impl ProxyHttp for Proxy {
     /// the route asks.
     async fn upstream_request_filter(
         &self,
-        session: &mut Session,
+        _session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut RequestContext,
     ) -> pingora::Result<()> {
-        let client = session
-            .client_addr()
-            .and_then(|addr| addr.as_inet())
-            .map(|addr| addr.ip());
         let consumer = ctx.consumer.as_deref();
         // Room for every header added below at once, rather than growing the maps for some.
         let added = ctx
@@ -490,7 +496,7 @@ impl ProxyHttp for Proxy {
         upstream_request.reserve(headers::FORWARDED_HEADERS + added)?;
         headers::set_forwarded(
             upstream_request,
-            client,
+            &ctx.client,
             self.tls,
             &ctx.request_id,
             consumer,
@@ -623,10 +629,9 @@ impl Proxy {
             .map(|ssl| ssl.version.replace('_', "."));
         Record {
             time: SystemTime::now(),
-            client: session
-                .client_addr()
-                .and_then(|addr| addr.as_inet())
-                .copied(),
+            client_ip: ctx.client.ip,
+            client_port: ctx.client.port,
+            proxy_ip: ctx.client.proxy.as_ref().map(|proxy| proxy.ip),
             method: request.method.as_str().to_owned(),
             host,
             uri: String::from_utf8_lossy(request_target(request)).into_owned(),
@@ -743,8 +748,10 @@ async fn respond(
     Ok(())
 }
 
-/// Why the limits or the authentication of a route turn a request away.
+/// Why the access rules, the limits or the authentication of a route turn a request away.
 enum Rejection {
+    /// The route does not let the address of the client through: 403.
+    Refused,
     /// The route has as many requests in progress as it allows: 503.
     Busy,
     /// The request body is larger than the route allows: 413.
@@ -766,13 +773,14 @@ impl Rejection {
             Self::TooLarge => 413,
             Self::Limited(_) => 429,
             Self::Unauthenticated(_) => 401,
-            Self::Forbidden => 403,
+            Self::Refused | Self::Forbidden => 403,
         }
     }
 
     /// Returns the reason, for the logs.
     fn reason(&self) -> &'static str {
         match self {
+            Self::Refused => "address not allowed",
             Self::Busy => "concurrency limit reached",
             Self::TooLarge => "request body larger than max_body_size",
             Self::Limited(_) => "rate limit reached",
@@ -782,8 +790,8 @@ impl Rejection {
     }
 }
 
-/// Checks the limits and the authentication of `route` for the request, in this order: the
-/// requests in progress, the length of the body, the rate unless it counts by consumer, the
+/// Checks the access rules, the limits and the authentication of `route` for the request, in this
+/// order: the address of the client, the requests in progress, the length of the body, the rate unless it counts by consumer, the
 /// credentials, the consumers that the route lets through, and the rate by consumer. Returns
 /// why the request is turned away, if it is.
 async fn admit(
@@ -791,6 +799,9 @@ async fn admit(
     ctx: &mut RequestContext,
     route: &CompiledRoute,
 ) -> Option<Rejection> {
+    if !route.access.is_open() && !ctx.client.ip.is_some_and(|ip| route.access.admits(ip)) {
+        return Some(Rejection::Refused);
+    }
     if let Some(limit) = route.concurrency_limit {
         ctx.admitted = Inflight::within(&route.inflight, limit);
         if ctx.admitted.is_none() {
@@ -806,7 +817,7 @@ async fn admit(
         .rate_limit
         .as_ref()
         .is_some_and(|limiter| *limiter.key() == RateLimitKey::Consumer);
-    if !by_consumer && let Some(rejection) = limit_rate(session, route, None) {
+    if !by_consumer && let Some(rejection) = limit_rate(session, &ctx.client, route, None) {
         return Some(rejection);
     }
     if let Some(auth) = &route.auth {
@@ -821,21 +832,26 @@ async fn admit(
         }
     }
     if by_consumer {
-        return limit_rate(session, route, ctx.consumer.as_deref());
+        return limit_rate(session, &ctx.client, route, ctx.consumer.as_deref());
     }
     None
 }
 
-/// Counts the request against the rate limit of `route`, if it has one, with `consumer` as the
-/// consumer of the request. Returns the rejection when its key has used up its requests.
+/// Counts the request of `client` against the rate limit of `route`, if it has one, with
+/// `consumer` as the consumer of the request. Returns the rejection when its key has used up its
+/// requests.
 fn limit_rate(
     session: &Session,
+    client: &Client,
     route: &CompiledRoute,
     consumer: Option<&str>,
 ) -> Option<Rejection> {
     let limiter = route.rate_limit.as_ref()?;
     let wait = limiter
-        .check(&rate_key(session, limiter.key(), consumer), Instant::now())
+        .check(
+            &rate_key(session, client, limiter.key(), consumer),
+            Instant::now(),
+        )
         .err()?;
     telemetry::rate_limited(&route.name);
     Some(Rejection::Limited(wait))
@@ -862,7 +878,7 @@ async fn turn_away(
                 response.append_header("WWW-Authenticate", challenge.clone())?;
             }
         }
-        Rejection::Busy | Rejection::TooLarge | Rejection::Forbidden => {}
+        Rejection::Refused | Rejection::Busy | Rejection::TooLarge | Rejection::Forbidden => {}
     }
     // The header changes of a route with files are for its files.
     if !matches!(route.handler, Handler::Files(_)) {
@@ -875,7 +891,12 @@ async fn turn_away(
 
 /// Returns what the rate limit counts the request by: the client IP address, the value of a
 /// header, `consumer`, or the client IP address when the request has no such value.
-fn rate_key<'a>(session: &'a Session, key: &RateLimitKey, consumer: Option<&'a str>) -> Key<'a> {
+fn rate_key<'a>(
+    session: &'a Session,
+    client: &Client,
+    key: &RateLimitKey,
+    consumer: Option<&'a str>,
+) -> Key<'a> {
     let value = match key {
         RateLimitKey::Route => return Key::Route,
         RateLimitKey::Header(name) => session
@@ -889,7 +910,7 @@ fn rate_key<'a>(session: &'a Session, key: &RateLimitKey, consumer: Option<&'a s
     match value {
         Some(value) => Key::Value(value),
         // Without an IP address, as over a Unix socket, the requests count together.
-        None => client_ip(session).map_or(Key::Route, Key::Ip),
+        None => client.ip.map_or(Key::Route, Key::Ip),
     }
 }
 
@@ -981,7 +1002,7 @@ fn pick_another(session: &Session, ctx: &mut RequestContext, upstream: &Compiled
     let tried = &ctx.tried;
     let next = upstream
         .runtime
-        .select(&selection_key(session, upstream), |target| {
+        .select(&selection_key(session, ctx, upstream), |target| {
             !tried.iter().any(|seen| seen.addr == target.addr)
         });
     let Some(next) = next else {
@@ -1008,7 +1029,7 @@ fn dropped(e: &Error) -> bool {
 
 /// Returns what consistent hashing hashes for a request to `upstream`: its key, or the client
 /// IP address when the request does not have the key. Empty for other ways of balancing.
-fn selection_key(session: &Session, upstream: &CompiledUpstream) -> Vec<u8> {
+fn selection_key(session: &Session, ctx: &RequestContext, upstream: &CompiledUpstream) -> Vec<u8> {
     let Some(key) = upstream.hash_key() else {
         return Vec::new();
     };
@@ -1024,19 +1045,20 @@ fn selection_key(session: &Session, upstream: &CompiledUpstream) -> Vec<u8> {
     };
     match found {
         Some(key) => key.to_vec(),
-        None => client_ip(session).map_or_else(Vec::new, |ip| match ip {
+        None => ctx.client.ip.map_or_else(Vec::new, |ip| match ip {
             IpAddr::V4(ip) => ip.octets().to_vec(),
             IpAddr::V6(ip) => ip.octets().to_vec(),
         }),
     }
 }
 
-/// Returns the IP address of the client, IPv4 addresses mapped to IPv6 as IPv4.
-fn client_ip(session: &Session) -> Option<IpAddr> {
+/// Returns the address that the connection of a request comes from: that of the client, or of a
+/// proxy in front.
+fn peer(session: &Session) -> Option<SocketAddr> {
     session
         .client_addr()
         .and_then(|addr| addr.as_inet())
-        .map(|addr| addr.ip().to_canonical())
+        .copied()
 }
 
 /// Returns the value of cookie `name` in `headers`, as sent.

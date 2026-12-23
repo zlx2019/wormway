@@ -40,6 +40,29 @@
       },
       "type": "object"
     },
+    "AccessRules": {
+      "additionalProperties": false,
+      "description": "Rules on addresses, such as\n`{ allow = [\"192.168.0.0/16\"], deny = [\"192.168.0.13\"] }`: an address in `deny` is refused,\nand with `allow` so is every address that is not in it.",
+      "properties": {
+        "allow": {
+          "description": "The only addresses let through. Without it, every address that `deny` does not hold.",
+          "items": {
+            "pattern": "^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "deny": {
+          "description": "Addresses that are refused, whatever `allow` says.",
+          "items": {
+            "pattern": "^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "AcmeCertificate": {
       "additionalProperties": false,
       "description": "A certificate that Wormway gets through ACME.",
@@ -519,6 +542,14 @@
       "additionalProperties": false,
       "description": "HTTP settings of a listener. Settings left out follow the defaults of the running Wormway.",
       "properties": {
+        "client_ip_header": {
+          "description": "The header in which the trusted proxies tell the address of the client, such as\n`CF-Connecting-IP`. In a list of addresses, as `X-Forwarded-For` holds, the client is the\nlast one that is not a trusted proxy. Default: `X-Forwarded-For`.",
+          "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "h2c": {
           "description": "Accept HTTP/2 without TLS from clients that start with it (prior knowledge), next to\nHTTP/1.1. Only for listeners without TLS: those agree on HTTP/2 during the handshake\n(ALPN). Default: `false`.",
           "type": [
@@ -672,6 +703,14 @@
       "additionalProperties": false,
       "description": "A set of addresses served with one protocol.",
       "properties": {
+        "access": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AccessRules"
+            }
+          ],
+          "description": "Which addresses may connect; the connections of the others are closed. It goes by the\naddress that connects, or the one that the PROXY protocol tells. Behind proxies that tell\nthe client in a header, use `access` of the routes instead."
+        },
         "http": {
           "allOf": [
             {
@@ -695,6 +734,13 @@
           ],
           "description": "Protocol served on these addresses."
         },
+        "proxy_protocol": {
+          "description": "The trusted proxies start every connection with a header of the PROXY protocol, version 1\nor 2, that tells the address of the client. A connection from one of them without the\nheader is closed; those from other addresses go without. Needs `trusted_proxies`.\nDefault: `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "tls": {
           "anyOf": [
             {
@@ -705,6 +751,14 @@
             }
           ],
           "description": "TLS termination. Without it the listener serves plain TCP."
+        },
+        "trusted_proxies": {
+          "description": "Networks of the proxies in front of Wormway, such as `[\"10.0.0.0/8\"]` for the load balancers\nof a cloud or the addresses of a CDN: what they tell about the client, in `http` headers\nor with the PROXY protocol, is believed. Every other address is taken for the client\nitself, whatever it tells. Default: none.",
+          "items": {
+            "pattern": "^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$",
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -1011,6 +1065,14 @@
       "additionalProperties": false,
       "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or get a redirect,\na fixed response or files. Exactly one of `upstream`, `redirect`, `respond` and `files` is\nset.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more header conditions;\n6. the route name in alphabetical order.",
       "properties": {
+        "access": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AccessRules"
+            }
+          ],
+          "description": "Which client addresses may use the route; requests of the others get 403."
+        },
         "access_log": {
           "description": "Write the requests of the route to the access log, when `log.access` turns it on.\nDefault: `true`.",
           "type": [

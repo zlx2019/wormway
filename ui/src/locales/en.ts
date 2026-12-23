@@ -118,6 +118,11 @@ export const en = {
     secretKind: "Where the secret is",
     env: "Environment variable",
     file: "File",
+    access: "Access by address",
+    allow: "Allow only",
+    allowHint: "One IP address or network per line. Every address when empty.",
+    deny: "Refuse",
+    denyHint: "Refused even if they are in the list above.",
   },
   entity: {
     new: "New",
@@ -242,6 +247,7 @@ export const en = {
     compressHint:
       "Text-like answers with gzip, Brotli or zstd, the first that the client accepts.",
     accessLog: "Write requests to the access log",
+    accessHint: "Which client addresses may use the route; the others get 403.",
   },
   upstreams: {
     title: "Upstreams",
@@ -335,6 +341,19 @@ export const en = {
       "An HTTP/1.1 connection closes after this many requests; HTTP/2 has no such limit.",
     h2c: "HTTP/2 without TLS (h2c)",
     h2cHint: "Takes HTTP/2 from clients that start with it, besides HTTP/1.1.",
+    proxies: "Behind proxies",
+    proxiesHint:
+      "When a load balancer or a CDN is in front of Wormway: how to learn who the client is. It decides rate limits by client, the access rules, the logs and what upstreams are told.",
+    trusted: "Trusted proxies",
+    trustedHint:
+      "One IP address or network per line. Only these are believed about the address of the client; anyone else is taken for the client.",
+    clientIpHeader: "Header with the client address",
+    clientIpHeaderHint: "Such as CF-Connecting-IP. X-Forwarded-For when empty.",
+    proxyProtocol: "PROXY protocol",
+    proxyProtocolHint:
+      "The trusted proxies start every connection with a PROXY protocol header, version 1 or 2.",
+    accessHint:
+      "Which addresses may connect; the connections of the others are closed.",
   },
   certificates: {
     title: "Certificates",

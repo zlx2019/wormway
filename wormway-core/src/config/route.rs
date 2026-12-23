@@ -10,8 +10,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::http::is_header_value;
 use super::{
-    Action, ByteSize, Files, HeaderName, HeaderRules, Method, Name, RateLimit, Redirect, Respond,
-    Rewrite, RouteAuth, RouteTimeouts,
+    AccessRules, Action, ByteSize, Files, HeaderName, HeaderRules, Method, Name, RateLimit,
+    Redirect, Respond, Rewrite, RouteAuth, RouteTimeouts,
 };
 
 /// A rule of the HTTP listeners: the requests it matches go to its upstream, or get a redirect,
@@ -95,6 +95,9 @@ pub struct Route {
     /// it, any size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_body_size: Option<ByteSize>,
+    /// Which client addresses may use the route; requests of the others get 403.
+    #[serde(default, skip_serializing_if = "AccessRules::is_empty")]
+    pub access: AccessRules,
     /// Who may use the route: requests must show the credentials of a consumer, such as
     /// `{ api_key = true, jwt = "main" }`, or get 401.
     #[serde(default, skip_serializing_if = "Option::is_none")]

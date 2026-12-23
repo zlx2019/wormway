@@ -187,7 +187,8 @@ fn check_jwt(config: &Config, issues: &mut Vec<Issue>) {
     }
 }
 
-/// Each listener has an address, and its TLS settings name existing certificates.
+/// Each listener has an address, says whom it trusts if it reads client addresses from proxies,
+/// and its TLS settings name existing certificates.
 fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
     for (name, listener) in &config.listeners {
         if listener.listen.is_empty() {
@@ -195,6 +196,18 @@ fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
                 format!("listeners.{name}.listen"),
                 "must list at least one address",
             ));
+        }
+        if listener.trusted_proxies.is_empty() {
+            // Otherwise anyone who can connect could claim any address.
+            let needs = "needs trusted_proxies, the networks of the proxies to believe";
+            if listener.proxy_protocol() {
+                let at = format!("listeners.{name}.proxy_protocol");
+                issues.push(Issue::new(at, needs));
+            }
+            if listener.http.client_ip_header.is_some() {
+                let at = format!("listeners.{name}.http.client_ip_header");
+                issues.push(Issue::new(at, needs));
+            }
         }
         let Some(tls) = &listener.tls else { continue };
         if listener.http.h2c() {
@@ -813,6 +826,38 @@ mod tests {
         assert_eq!(
             issues[3].message,
             "127.0.0.1:9872 overlaps admin.listen (127.0.0.1:9872)"
+        );
+    }
+
+    /// Settings that read client addresses from proxies need to know which proxies to trust.
+    #[test]
+    fn needs_trusted_proxies() {
+        let config = parse(
+            r#"
+            version = 1
+            [listeners.a]
+            listen = ["127.0.0.1:81"]
+            protocol = "http"
+            proxy_protocol = true
+            http = { client_ip_header = "CF-Connecting-IP" }
+            [listeners.b]
+            listen = ["127.0.0.1:82"]
+            protocol = "http"
+            trusted_proxies = ["10.0.0.0/8"]
+            proxy_protocol = true
+            http = { client_ip_header = "CF-Connecting-IP" }
+            [listeners.c]
+            listen = ["127.0.0.1:83"]
+            protocol = "http"
+            proxy_protocol = false
+            "#,
+        );
+        assert_eq!(
+            paths(&errors(&config)),
+            [
+                "listeners.a.proxy_protocol",
+                "listeners.a.http.client_ip_header",
+            ]
         );
     }
 

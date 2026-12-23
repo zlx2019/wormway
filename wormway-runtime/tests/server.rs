@@ -15,7 +15,8 @@ use wormway_runtime::{
     Shutdown, Staged,
 };
 
-/// Answers every line with `<generation> <draining> <line>`. It ignores the shutdown signal, so
+/// Answers every line with `<generation> <draining> <line>`, and the line `who` with the address
+/// of the client and that of the proxy that told it. It ignores the shutdown signal, so
 /// connections only end when the client leaves or the shutdown timeout closes them.
 struct Echo {
     /// Number of the service in creation order, starting at 1.
@@ -26,10 +27,17 @@ impl Service for Echo {
     /// Echoes lines until the client closes the connection.
     fn serve(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> BoxFuture<'static> {
         Box::pin(async move {
+            let proxy = conn
+                .proxy
+                .map_or("-".to_owned(), |proxy| proxy.ip().to_string());
+            let who = format!("{} {proxy}\n", conn.peer);
             let (read, mut write) = conn.stream.into_split();
             let mut lines = BufReader::new(read).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let reply = format!("{} {} {line}\n", self.generation, *shutdown.borrow());
+                let reply = match line.as_str() {
+                    "who" => who.clone(),
+                    line => format!("{} {} {line}\n", self.generation, *shutdown.borrow()),
+                };
                 if write.write_all(reply.as_bytes()).await.is_err() {
                     break;
                 }
@@ -190,6 +198,11 @@ impl Client {
             lines: BufReader::new(read).lines(),
             write,
         }
+    }
+
+    /// Sends `bytes` as they are.
+    async fn send(&mut self, bytes: &[u8]) {
+        self.write.write_all(bytes).await.expect("write");
     }
 
     /// Sends `line` and returns the reply, or `None` if the server closed the connection.
@@ -627,4 +640,113 @@ async fn reapplies_the_newest_configuration() {
             "commit api,web",
         ]
     );
+}
+
+/// The connections of trusted proxies tell the client in a PROXY protocol header, of either
+/// version, or speak for the proxy itself; without a header they are closed. The access rules
+/// go by the client that is told.
+#[tokio::test]
+async fn reads_client_addresses_from_trusted_proxies() {
+    let (server, _) = start(
+        r#"
+        [listeners.web]
+        listen = ["127.0.0.1:0"]
+        protocol = "http"
+        trusted_proxies = ["127.0.0.1"]
+        proxy_protocol = true
+        access = { deny = ["192.0.2.66"] }
+        "#,
+    )
+    .await;
+    let web = addr(&server, "web").await;
+    let mut client = Client::connect(web).await;
+    client
+        .send(b"PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n")
+        .await;
+    assert_eq!(
+        client.ask("who").await.as_deref(),
+        Some("192.0.2.1:56324 127.0.0.1")
+    );
+    assert_eq!(client.ask("hi").await.as_deref(), Some("1 false hi"));
+
+    let mut client = Client::connect(web).await;
+    let mut header = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c".to_vec();
+    header.extend([192, 0, 2, 2, 198, 51, 100, 1, 0x10, 0x00, 0x01, 0xBB]);
+    client.send(&header).await;
+    assert_eq!(
+        client.ask("who").await.as_deref(),
+        Some("192.0.2.2:4096 127.0.0.1")
+    );
+
+    // A health check of the proxy itself.
+    let mut client = Client::connect(web).await;
+    client.send(b"\r\n\r\n\0\r\nQUIT\n\x20\x00\0\0").await;
+    let who = client.ask("who").await.expect("answer");
+    assert!(
+        who.starts_with("127.0.0.1:") && who.ends_with(" -"),
+        "{who}"
+    );
+
+    let mut client = Client::connect(web).await;
+    assert_eq!(client.ask("no header").await, None);
+    let mut client = Client::connect(web).await;
+    client
+        .send(b"PROXY TCP4 192.0.2.66 198.51.100.1 56324 443\r\n")
+        .await;
+    assert_eq!(client.ask("refused").await, None);
+}
+
+/// Addresses that are not trusted go without a header, and one they send is part of the
+/// connection: it changes nothing about who they are.
+#[tokio::test]
+async fn takes_other_addresses_for_the_client() {
+    let (server, _) = start(
+        r#"
+        [listeners.web]
+        listen = ["127.0.0.1:0"]
+        protocol = "http"
+        trusted_proxies = ["10.0.0.0/8"]
+        proxy_protocol = true
+        "#,
+    )
+    .await;
+    let mut client = Client::connect(addr(&server, "web").await).await;
+    let answer = client
+        .ask("PROXY TCP4 192.0.2.1 198.51.100.1 56324 443")
+        .await;
+    assert_eq!(
+        answer.as_deref(),
+        Some("1 false PROXY TCP4 192.0.2.1 198.51.100.1 56324 443")
+    );
+    let who = client.ask("who").await.expect("answer");
+    assert!(
+        who.starts_with("127.0.0.1:") && who.ends_with(" -"),
+        "{who}"
+    );
+}
+
+/// Connections from addresses that the rules refuse are closed, and a change of the rules takes
+/// effect on the next connection.
+#[tokio::test]
+async fn refuses_addresses_by_the_access_rules() {
+    let port = free_port();
+    let listener = |rules: &str| {
+        format!(
+            "[listeners.web]\nlisten = [\"127.0.0.1:{port}\"]\nprotocol = \"http\"\naccess = {rules}\n"
+        )
+    };
+    let (server, _) = start(&listener("{ deny = [\"127.0.0.0/8\"] }")).await;
+    let web = addr(&server, "web").await;
+    assert_eq!(Client::connect(web).await.ask("hi").await, None);
+    server
+        .apply(parse(&listener("{ allow = [\"10.0.0.0/8\"] }")))
+        .await
+        .expect("apply");
+    assert_eq!(Client::connect(web).await.ask("hi").await, None);
+    server
+        .apply(parse(&listener("{ allow = [\"127.0.0.1\"] }")))
+        .await
+        .expect("apply");
+    let mut client = Client::connect(web).await;
+    assert_eq!(client.ask("hi").await.as_deref(), Some("3 false hi"));
 }

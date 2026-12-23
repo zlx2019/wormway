@@ -21,6 +21,7 @@ use wormway_runtime::{BoxError, BoxFuture, Connection, Service, ServiceFactory, 
 use wormway_tls::Certificates;
 
 use crate::access_log::AccessLog;
+use crate::client::Clients;
 use crate::proxy::Proxy;
 use crate::snapshot::GatewaySnapshot;
 
@@ -81,6 +82,7 @@ impl ServiceFactory for HttpListeners {
             self.snapshot.clone(),
             keepalive.http1,
             listener.tls.is_some(),
+            Clients::new(listener)?,
             self.access_log.clone(),
             self.certificates.challenges().clone(),
         );
@@ -271,6 +273,7 @@ mod tests {
         let mut stream = l4_stream(Connection {
             stream: server,
             peer,
+            proxy: None,
         });
         stream.write_all(b"head").await.unwrap();
         stream.write_all(b"body").await.unwrap();

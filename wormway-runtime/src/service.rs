@@ -31,8 +31,11 @@ pub type Shutdown = watch::Receiver<bool>;
 pub struct Connection {
     /// The TCP stream.
     pub stream: TcpStream,
-    /// Address of the client.
+    /// Address of the client: the one that connected, or the one that the PROXY protocol header
+    /// of a trusted proxy told.
     pub peer: SocketAddr,
+    /// Address of the trusted proxy that connected, if it told another address for the client.
+    pub proxy: Option<SocketAddr>,
 }
 
 /// Serves the connections of one listener.

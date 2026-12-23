@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next"
 
 import {
+  AccessSettings,
   Group,
   LinesSetting,
   NumberSetting,
@@ -72,6 +73,26 @@ export function ListenerForm() {
           implied="default"
         />
       </Section>
+      <Group title={t("listeners.proxies")} hint={t("listeners.proxiesHint")}>
+        <LinesSetting
+          path="trusted_proxies"
+          label={t("listeners.trusted")}
+          hint={t("listeners.trustedHint")}
+          placeholder={"10.0.0.0/8\n2001:db8::1"}
+        />
+        <TextSetting
+          path="http.client_ip_header"
+          label={t("listeners.clientIpHeader")}
+          hint={t("listeners.clientIpHeaderHint")}
+          placeholder="X-Forwarded-For"
+        />
+        <SwitchSetting
+          path="proxy_protocol"
+          label={t("listeners.proxyProtocol")}
+          hint={t("listeners.proxyProtocolHint")}
+        />
+      </Group>
+      <AccessSettings hint={t("listeners.accessHint")} />
       <Group title="HTTP">
         <TextSetting
           path="http.keepalive_timeout"

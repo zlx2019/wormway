@@ -13,6 +13,7 @@
 
 mod access_log;
 mod auth;
+mod client;
 mod compress;
 mod files;
 mod headers;

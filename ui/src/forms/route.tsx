@@ -3,6 +3,7 @@ import { useEffect, useId, useState } from "react"
 import { useTranslation } from "react-i18next"
 
 import {
+  AccessSettings,
   Choice,
   Group,
   LinesSetting,
@@ -67,6 +68,7 @@ export function RouteForm() {
         <HeadersSetting />
       </Group>
       <ActionSetting />
+      <AccessSettings hint={t("routes.accessHint")} />
       <Section
         path="auth"
         title={t("routes.auth")}

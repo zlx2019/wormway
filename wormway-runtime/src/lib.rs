@@ -1,6 +1,7 @@
 //! The Wormway runtime: owns the listeners, hands each accepted connection to the service of its
 //! protocol, switches to new configurations without dropping connections, and drains them on
-//! shutdown.
+//! shutdown. Listeners behind proxies learn the addresses of clients through the PROXY protocol,
+//! and access rules decide which addresses may connect, whatever the protocol.
 //!
 //! Protocols plug in through [`ServiceFactory`], and state shared by their services, such as a
 //! routing table, through [`Engine`]; [`Server`] runs the listeners of a configuration and
@@ -11,6 +12,7 @@
 mod engine;
 mod health;
 mod host;
+mod proxy_protocol;
 mod server;
 mod service;
 mod snapshot;

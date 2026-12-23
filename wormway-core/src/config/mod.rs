@@ -9,6 +9,7 @@
 //! structure and stops at the first error, which carries a line and column. Validation checks
 //! the rules that span fields and reports every problem, each with the path of its setting.
 
+mod access;
 mod action;
 mod auth;
 mod certificate;
@@ -30,6 +31,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::net::{InvalidIpNet, IpNet};
+pub use access::AccessRules;
 pub use action::{Action, Files, HeaderRules, Redirect, RedirectPart, Respond, Rewrite};
 pub use auth::{
     ApiKeyAuth, ApiKeyHash, Consumer, InvalidApiKeyHash, InvalidPasswordHash, Jwt, JwtAlgorithm,
@@ -473,6 +476,43 @@ mod tests {
         .unwrap();
         let text = toml::to_string(&config).unwrap();
         assert_eq!(Config::from_toml(&text).unwrap(), config);
+    }
+
+    /// Trusted proxies, the PROXY protocol, the header of the client address and the access
+    /// rules are read and written back; a network with host bits points at itself.
+    #[test]
+    fn reads_client_address_settings() {
+        let text = r#"
+            version = 1
+            [listeners.web]
+            listen = ["127.0.0.1:8080"]
+            protocol = "http"
+            trusted_proxies = ["10.0.0.0/8", "2001:db8::1"]
+            proxy_protocol = true
+            access = { deny = ["10.0.0.13"] }
+            http = { client_ip_header = "CF-Connecting-IP" }
+            [routes.office]
+            access = { allow = ["192.168.0.0/16"] }
+            respond = { status = 204 }
+            "#;
+        let config = Config::from_toml(text).unwrap();
+        let web = &config.listeners["web"];
+        assert!(web.proxy_protocol());
+        assert_eq!(web.http.client_ip_header(), "CF-Connecting-IP");
+        assert!(!web.access.list().admits("10.0.0.13".parse().unwrap()));
+        let office = config.routes["office"].access.list();
+        assert!(office.admits("192.168.7.7".parse().unwrap()));
+        assert!(!office.admits("10.0.0.1".parse().unwrap()));
+        let written = toml::to_string(&config).unwrap();
+        assert_eq!(Config::from_toml(&written).unwrap(), config);
+
+        let plain = HttpSettings::default();
+        assert_eq!(plain.client_ip_header(), "X-Forwarded-For");
+        let error = parse_error(
+            "version = 1\n[listeners.web]\nlisten = []\nprotocol = \"http\"\ntrusted_proxies = [\"10.0.0.1/8\"]\n",
+        );
+        assert_eq!(error.position, at(5, 19));
+        assert!(error.message.contains("write \"10.0.0.0/8\""), "{error}");
     }
 
     /// The version is required, and other versions are rejected where they are written.
