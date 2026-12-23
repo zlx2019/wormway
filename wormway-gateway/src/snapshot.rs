@@ -1,11 +1,11 @@
 //! Snapshots of the routes and upstreams, and the engine that compiles one from each
 //! configuration.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use wormway_core::config::{Config, HealthCheckKind, Issue, Name, Protocol, Route, Upstream};
+use wormway_core::config::{Config, HealthCheckKind, Issue, Name, Route, Upstream};
 use wormway_core::routing::{Request, Router};
 use wormway_runtime::{BoxFuture, Engine, HealthReport, Staged, UpstreamReport};
 use wormway_tls::Certificates;
@@ -27,7 +27,7 @@ const MAX_TARGETS: usize = u16::MAX as usize;
 /// new configuration compiles a new snapshot.
 #[derive(Default)]
 pub(crate) struct GatewaySnapshot {
-    /// The router of each HTTP listener.
+    /// The router of each listener.
     routers: HashMap<Name, Router<Arc<CompiledRoute>>>,
     /// The error pages of each HTTP listener.
     error_pages: HashMap<Name, ErrorPages>,
@@ -90,10 +90,21 @@ impl GatewaySnapshot {
     ) -> Result<Self, Vec<Issue>> {
         let mut issues = Vec::new();
         let consumers = Consumers::load(config, certificates.base(), self.checks.clone()).await;
+        // The upstreams of routes that pass connections on, which go there without Pingora.
+        let passed_on: HashSet<&Name> = config
+            .routes
+            .values()
+            .filter(|route| route.passes_on(config))
+            .flat_map(Route::upstreams)
+            .collect();
         let mut upstreams = BTreeMap::new();
         for (name, settings) in &config.upstreams {
             let tls = match &settings.tls {
-                Some(tls) => PeerTls::load(name, tls, certificates).await.map(Some),
+                Some(tls) => {
+                    let passes_on = passed_on.contains(name);
+                    let loaded = PeerTls::load(name, tls, certificates, passes_on).await;
+                    loaded.map(Some)
+                }
                 None => Ok(None),
             };
             let connect = match tls {
@@ -128,12 +139,6 @@ impl GatewaySnapshot {
             }
         };
 
-        let http_listeners: Vec<&Name> = config
-            .listeners
-            .iter()
-            .filter(|(_, listener)| listener.protocol == Protocol::Http)
-            .map(|(name, _)| name)
-            .collect();
         let mut files = files::load(config, certificates.base()).await;
         let (error_pages, mut route_pages) = match error_pages(config, certificates).await {
             Ok(pages) => pages,
@@ -171,12 +176,14 @@ impl GatewaySnapshot {
                 error_pages: route_pages.remove(name).unwrap_or_default(),
             };
             let running = self.routes.get(name).map(|running| &**running);
-            let listeners: Vec<&Name> = http_listeners
+            let listeners: Vec<&Name> = config
+                .listeners
                 .iter()
-                .copied()
-                .filter(|listener| on_listener(route, listener))
+                .filter(|(name, listener)| route.is_on(name, listener))
+                .map(|(name, _)| name)
                 .collect();
-            let compiled = CompiledRoute::new(name, route, &listeners, &shared, running, loaded);
+            let listeners = (listeners.as_slice(), route.passes_on(config));
+            let compiled = CompiledRoute::new(name, route, listeners, &shared, running, loaded);
             match compiled {
                 Ok(compiled) => routes.push((route, Arc::new(compiled))),
                 Err(issue) => issues.push(issue),
@@ -185,14 +192,15 @@ impl GatewaySnapshot {
         if !issues.is_empty() {
             return Err(issues);
         }
-        let routers = http_listeners
-            .into_iter()
-            .map(|listener| {
+        let routers = config
+            .listeners
+            .iter()
+            .map(|(name, listener)| {
                 let own = routes
                     .iter()
-                    .filter(|(route, _)| on_listener(route, listener));
+                    .filter(|(route, _)| route.is_on(name, listener));
                 let router = Router::new(own.map(|(route, compiled)| (*route, compiled.clone())));
-                (listener.clone(), router)
+                (name.clone(), router)
             })
             .collect();
         let routes = routes
@@ -301,12 +309,6 @@ async fn error_pages(
     } else {
         Err(issues)
     }
-}
-
-/// Whether `route` sees the requests of HTTP listener `listener`: those of every HTTP listener
-/// unless it names some.
-fn on_listener(route: &Route, listener: &Name) -> bool {
-    route.listeners.is_empty() || route.listeners.contains(listener)
 }
 
 /// Returns the problems with the targets of upstream `name`, which come with the index of

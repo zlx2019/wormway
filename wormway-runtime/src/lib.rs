@@ -22,15 +22,18 @@ mod service;
 mod snapshot;
 mod socket;
 mod stats;
+mod stream;
 mod telemetry;
 mod tls;
 
 pub use access_log::{AccessLog, Endpoint, Record};
 pub use engine::{Engine, Staged};
 pub use health::{HealthReport, TargetReport, TargetState, UpstreamReport};
+pub use proxy_protocol::proxy_header;
 pub use relay::{Counted, Direction, End, Meter, Pass, relay};
 pub use server::{ApplyError, Prepared, Server};
 pub use service::{BoxError, BoxFuture, Connection, Service, ServiceFactory, Services, Shutdown};
 pub use snapshot::Snapshot;
 pub use stats::{PeriodReport, SeriesReport, StatsReport, TrafficReport};
+pub use stream::{Duplex, Stream, keep_alive};
 pub use tls::{AcmeCertificateReport, AcmeReport, CertificateReport, TlsReport};

@@ -7,12 +7,14 @@
 //! applied again, without touching the listeners or their connections. Certificates that the
 //! configuration gets through ACME are installed as they are issued, and the [`Challenges`]
 //! hold the answers to the HTTP-01 challenges meanwhile. Listeners can ask clients for
-//! certificates as well, whose [`ClientIdentity`] tells who they are.
+//! certificates as well, whose [`ClientIdentity`] tells who they are. [`client_config`] is for
+//! the other side, connections to servers.
 //!
 //! Signatures and key exchange use aws-lc-rs, with post-quantum key exchange first, whatever
 //! the process-wide default of rustls is.
 
 mod challenge;
+mod client;
 mod client_auth;
 mod engine;
 mod load;
@@ -33,6 +35,7 @@ use wormway_runtime::{CertificateReport, Services, TlsReport};
 use x509_parser::extensions::ParsedExtension;
 
 pub use crate::challenge::Challenges;
+pub use crate::client::{ClientSettings, client_config};
 pub use crate::client_auth::ClientIdentity;
 use crate::client_auth::ListenerVerifier;
 use crate::engine::Loader;

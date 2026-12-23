@@ -11,19 +11,21 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use pingora::ErrorType;
 use pingora::connectors::l4::BindTo;
 use pingora::lb::discovery::ServiceDiscovery;
 use pingora::lb::selection::{BackendIter, BackendSelection, Consistent, Random, RoundRobin};
 use pingora::lb::{Backend, Backends, Extensions, LoadBalancer};
+use pingora::protocols::l4::ext;
 use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
 use pingora::protocols::tls::ALPN;
 use pingora::upstreams::peer::HttpPeer;
+use pingora::{Error, ErrorType};
+use tokio::io::AsyncWriteExt;
 use wormway_core::config::{
     Balance, HashKey, Name, RouteTimeouts, Target, TargetAddress, Timeouts, Upstream,
     UpstreamProtocol,
 };
-use wormway_runtime::{Endpoint, TargetReport, TargetState, UpstreamReport};
+use wormway_runtime::{Endpoint, Stream, TargetReport, TargetState, UpstreamReport, keep_alive};
 
 use crate::health::{UpstreamHealth, Watch};
 use crate::stats::Window;
@@ -137,6 +139,22 @@ impl CompiledUpstream {
         options.idle_timeout = Some(self.timeouts.idle().get());
         Ok(peer)
     }
+
+    /// Opens a connection to `target` for one that is passed on, within the time limit of the
+    /// upstream: with `header` ahead of everything, also of a TLS handshake, then `first`, what
+    /// the client has sent already.
+    pub(crate) async fn open(
+        &self,
+        target: &Backend,
+        header: &[u8],
+        first: &[u8],
+    ) -> pingora::Result<Stream> {
+        let limit = self.timeouts.connect().get();
+        match tokio::time::timeout(limit, self.connect.open(target, header, first)).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::new_up(ErrorType::ConnectTimedout)),
+        }
+    }
 }
 
 /// How requests and health checks reach the targets of an upstream: the protocol, TLS and the
@@ -187,10 +205,7 @@ impl Connect {
             PeerAddr::Inet(address) => HttpPeer::new(*address, false, sni)?,
             PeerAddr::Unix(address) => {
                 let path = address.as_pathname().and_then(|path| path.to_str());
-                let path = path.ok_or_else(|| {
-                    pingora::Error::explain(ErrorType::SocketError, "a Unix socket without a path")
-                })?;
-                HttpPeer::new_uds(path, false, sni)?
+                HttpPeer::new_uds(path.ok_or_else(no_path)?, false, sni)?
             }
         };
         if let Some(tls) = &self.tls {
@@ -198,11 +213,7 @@ impl Connect {
         }
         peer.group_key = self.group_key;
         if let PeerAddr::Inet(address) = &target.addr {
-            peer.options.bind_to = self.source(address).map(|source| {
-                let mut bind = BindTo::default();
-                bind.addr = Some(SocketAddr::new(source, 0));
-                bind
-            });
+            peer.options.bind_to = self.bind_to(address);
         }
         // HTTP/2 only: over TLS through ALPN, without TLS from the first byte.
         if matches!(self.protocol, UpstreamProtocol::H2 | UpstreamProtocol::H2c) {
@@ -210,6 +221,49 @@ impl Connect {
             peer.options.max_h2_streams = H2_STREAMS;
         }
         Ok(peer)
+    }
+
+    /// Opens a connection to `target` that starts with `header`, then with a TLS handshake if
+    /// the targets are reached over TLS, then with `first`.
+    async fn open(&self, target: &Backend, header: &[u8], first: &[u8]) -> pingora::Result<Stream> {
+        let mut stream = match &target.addr {
+            PeerAddr::Inet(address) => {
+                let stream = ext::connect(address, self.bind_to(address).as_ref()).await;
+                let stream = stream.map_err(Error::into_up)?;
+                // Neither is needed for the connection to work.
+                let _ = stream.set_nodelay(true);
+                let _ = keep_alive(&stream);
+                Stream::from(stream)
+            }
+            PeerAddr::Unix(address) => {
+                let path = address.as_pathname().ok_or_else(no_path)?;
+                let stream = ext::connect_uds(path).await.map_err(Error::into_up)?;
+                Stream::from(stream)
+            }
+        };
+        match &self.tls {
+            Some(tls) => {
+                send(&mut stream, header).await?;
+                let mut stream = tls.handshake(target, stream).await?;
+                send(&mut stream, first).await?;
+                Ok(stream)
+            }
+            // Together, so that they leave in one packet.
+            None => {
+                match (header, first) {
+                    ([], only) | (only, []) => send(&mut stream, only).await?,
+                    _ => send(&mut stream, &[header, first].concat()).await?,
+                }
+                Ok(stream)
+            }
+        }
+    }
+
+    /// Returns where to connect to `target` from, if the upstream says so.
+    fn bind_to(&self, target: &SocketAddr) -> Option<BindTo> {
+        let mut bind = BindTo::default();
+        bind.addr = Some(SocketAddr::new(self.source(target)?, 0));
+        Some(bind)
     }
 
     /// Returns the next address to connect to `target` from, among those of its family.
@@ -235,6 +289,25 @@ impl Connect {
     pub(crate) fn sni(&self) -> Option<&str> {
         self.tls.as_ref().and_then(PeerTls::name)
     }
+}
+
+/// The error for a Unix socket without a path, which resolved targets do not have.
+fn no_path() -> Box<Error> {
+    Error::explain(ErrorType::SocketError, "a Unix socket without a path")
+}
+
+/// Sends `bytes`, if there are any, to a target.
+async fn send(stream: &mut Stream, bytes: &[u8]) -> pingora::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let sent = async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    };
+    sent.await.map_err(|error| {
+        Error::because(ErrorType::WriteError, "the start of a connection", error).into_up()
+    })
 }
 
 /// The load balancer of an upstream and the targets it balances over.

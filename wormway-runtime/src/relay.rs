@@ -53,9 +53,10 @@ pub trait Meter: Send + Sync {
     /// has to be quick.
     fn count(&self, direction: Direction, bytes: usize) -> Pass;
 
-    /// Returns the most bytes to read at once, fewer for connections that are slowed down, so
-    /// that they flow rather than come in bursts.
-    fn piece(&self) -> usize {
+    /// Returns the most bytes to read at once for `direction`, fewer where connections are slowed
+    /// down, so that they flow rather than come in bursts.
+    fn piece(&self, direction: Direction) -> usize {
+        let _ = direction;
         usize::MAX
     }
 }
@@ -311,7 +312,10 @@ impl Pipe {
                 }
                 self.pause = None;
             }
-            let most = self.chunk.min(meter.piece()).clamp(1, scratch.len());
+            let most = self
+                .chunk
+                .min(meter.piece(self.direction))
+                .clamp(1, scratch.len());
             let mut buffer = ReadBuf::new(&mut scratch[..most]);
             if Pin::new(&mut *reader)
                 .poll_read(cx, &mut buffer)
@@ -497,7 +501,7 @@ mod tests {
         }
 
         /// Ten bytes at once.
-        fn piece(&self) -> usize {
+        fn piece(&self, _: Direction) -> usize {
             10
         }
     }

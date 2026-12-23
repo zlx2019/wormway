@@ -46,6 +46,13 @@ impl Pace {
         due.checked_sub(now.saturating_duration_since(started))
             .filter(|wait| !wait.is_zero())
     }
+
+    /// Counts `count` bytes that are sent right away, at `now`, and returns how long to wait
+    /// before any more are.
+    pub(crate) fn pause(&mut self, count: usize, now: Instant) -> Option<Duration> {
+        self.wait(count, now);
+        self.wait(0, now)
+    }
 }
 
 #[cfg(test)]
@@ -84,5 +91,19 @@ mod tests {
         assert_eq!(pace.wait(400, now), None);
         assert_eq!(pace.wait(100, now), Some(Duration::from_millis(200)));
         assert_eq!(pace.piece(), 1024);
+    }
+
+    /// Pieces that are sent right away are followed by a pause that makes up for them.
+    #[test]
+    fn pauses_after_pieces() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut always = pace("1000B", None);
+        assert_eq!(always.pause(500, at(0)), Some(Duration::from_millis(500)));
+        assert_eq!(always.pause(100, at(500)), Some(Duration::from_millis(100)));
+        assert_eq!(always.pause(100, at(5000)), None);
+        let mut later = pace("1000B", Some("1000B"));
+        assert_eq!(later.pause(1000, at(0)), None);
+        assert_eq!(later.pause(200, at(0)), Some(Duration::from_millis(200)));
     }
 }

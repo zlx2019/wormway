@@ -85,6 +85,18 @@ protocol = "http"
 # about it, and {client_cert} is the certificate itself.
 tls = { certificates = ["example"], unknown_sni = "default", client_auth = { ca = "certs/clients.pem", optional = true } }
 
+# Protocol "tcp" passes connections on to an upstream as they are, and "tls" passes TLS on without
+# decrypting it, by the host name that clients ask for (SNI). With tls, a "tcp" listener ends TLS
+# itself, and the upstream gets what the connection carries; alpn lists the application protocols
+# to agree on then, such as ["h2"]. trusted_proxies, proxy_protocol and access work here too.
+[listeners.postgres]
+listen = ["127.0.0.1:5432"]
+protocol = "tcp"
+
+[listeners.sni]
+listen = ["0.0.0.0:9443"]
+protocol = "tls"
+
 # Requests go to the matching route with the highest priority; among equal ones, the most
 # specific: exact host, then wildcard host, then any host; then exact path, then regex, then the
 # longest prefix; then a route with methods; then the one with more conditions on headers, the
@@ -193,6 +205,29 @@ response_headers = { set = { "Cache-Control" = "no-cache" } }
 match = { hosts = ["shop.example.com"] }
 split = [{ upstream = "payments", weight = 5 }, { upstream = "app", weight = 95 }]
 split_key = { cookie = "session" }       # default: every request on its own
+
+# Routes that name "tcp" or "tls" listeners take whole connections, by client_ips and, with TLS,
+# by hosts, and pass them on to upstream or split. Of the settings above, access, rate_limit,
+# concurrency_limit, bandwidth_limit and access_log work here too. Connections that a route turns
+# away are closed.
+[routes.postgres]
+listeners = ["postgres"]
+upstream = "postgres"
+proxy_protocol = "v2"                    # default: none; tells the upstream the address of the
+                                         # client, as "v1" (text) or "v2" (binary)
+timeouts = { idle = "10m" }              # default; how long both sides may be silent
+concurrency_limit = { requests = 50, key = "client_ip" }
+
+[routes.mail]
+listeners = ["sni"]
+match = { hosts = ["mail.example.com"] }
+upstream = "mail"
+
+[upstreams.postgres]
+targets = ["10.0.0.5:5432", { address = "10.0.0.6:5432", backup = true }]
+
+[upstreams.mail]
+targets = ["10.0.0.7:993"]
 
 # Targets are IP addresses or host names with a port, or Unix sockets, such as
 # "unix:/run/app.sock". Host names are resolved on every change and every 30 seconds after; each of

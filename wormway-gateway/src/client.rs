@@ -116,6 +116,14 @@ impl Clients {
     }
 }
 
+/// Returns the bytes of `ip`, by which clients are told apart.
+pub(crate) fn ip_key(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    }
+}
+
 /// Parses an entry of a list of addresses: an address, in quotes or brackets or with a port as
 /// some proxies write it. IPv4 addresses mapped to IPv6 come out as IPv4.
 fn address(entry: &[u8]) -> Option<IpAddr> {

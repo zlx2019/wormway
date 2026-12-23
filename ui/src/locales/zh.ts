@@ -156,9 +156,29 @@ export const zh: Messages = {
     description: "请求去往哪里：每条路由接收满足其条件的请求。",
     new: "新建路由",
     listeners: "监听器",
-    listenersHint: "路由接收哪些 HTTP 监听器的请求；不选则为全部 HTTP 监听器。",
+    listenersHint:
+      "路由从哪些监听器接收请求；不选则为全部 HTTP 监听器。TCP 与 TLS 监听器必须选上，路由在它们上面接收的是整条连接。",
     priority: "优先级",
     priorityHint: "多条路由都匹配时，优先级高的先用；默认 0。",
+    connectionMatchHint:
+      "连接要满足所有设置了的条件；一个都不设则接收所有连接。",
+    sniHint:
+      "客户端用 TLS 请求的主机名，每行一个，如 example.com，或 *.example.com 匹配前面的一级；留空为任意主机名。没有 TLS 的 TCP 监听器得不到主机名。",
+    proxyProtocol: "PROXY 协议",
+    proxyProtocolHint:
+      "在每条连接的开头把客户端地址告诉上游。上游必须也启用这个协议。",
+    proxyNone: "不告诉",
+    proxyV1: "版本 1（文本）",
+    proxyV2: "版本 2（二进制）",
+    idle: "空闲超时",
+    idleHint: "两边都没有数据多久之后关闭连接。",
+    connectionAccessHint:
+      "哪些客户端地址可以使用这条路由；其余的连接会被关闭。",
+    connectionRateHint: "每个周期内超出数量的连接会被直接关闭。",
+    connectionBandwidthHint: "上游发来的数据最快以多大速度发给每个客户端。",
+    connections: "同时的连接数",
+    connectionsHint:
+      "整条路由或每个客户端最多同时有多少连接；超出的会被直接关闭。",
     match: "匹配条件",
     matchHint: "请求要满足所有设置了的条件；一个都不设则接收所有请求。",
     hosts: "Host",
@@ -384,6 +404,16 @@ export const zh: Messages = {
     protocol: "协议",
     tls: "TLS",
     tlsHint: "用所选的证书提供 HTTPS；HTTP/2 在握手时协商。",
+    tlsEndHint: "用所选的证书在这里终结 TLS，上游收到解密后的内容。",
+    alpn: "应用层协议",
+    alpnHint:
+      "每行一个，例如监听器后面是 gRPC 服务时写 h2：握手时协商的协议（ALPN）。留空则不协商。",
+    tlsPassed: "TLS（透传）",
+    protocolHints: {
+      http: "HTTP/1.1 与 HTTP/2，每个请求按路由处理。",
+      tcp: "任意协议的连接，由选了这个监听器的路由转发。",
+      tls: "TLS 连接，不解密，由选了这个监听器的路由转发，例如按客户端请求的主机名。",
+    },
     certificates: "证书",
     certificatesHint: "按顺序：每次握手使用第一张覆盖客户端所发主机名的证书。",
     unknownSni: "未知主机名",

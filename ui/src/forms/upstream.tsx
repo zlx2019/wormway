@@ -299,17 +299,20 @@ function HashKeySetting() {
 }
 
 /** What a request is told apart by, set at `path`: the client IP address unless set, the URI, a
- * header or a cookie. With `none`, a first choice so named leaves the setting out instead. */
+ * header or a cookie. With `none`, a first choice so named leaves the setting out instead. With
+ * `onlyClient`, there is nothing but the client to go by. */
 export function KeySetting({
   path,
   label,
   hint,
   none,
+  onlyClient = false,
 }: {
   path: string
   label: string
   hint?: string
   none?: string
+  onlyClient?: boolean
 }) {
   const { t } = useTranslation()
   const id = useId()
@@ -329,7 +332,10 @@ export function KeySetting({
     { value: "uri", label: t("upstreams.hashUri") },
     { value: "header", label: t("upstreams.hashHeader") },
     { value: "cookie", label: t("upstreams.hashCookie") },
-  ]
+  ].filter(
+    ({ value }) =>
+      !onlyClient || value === "" || value === "client_ip" || value === kind
+  )
   return (
     <Field data-invalid={messages.length > 0}>
       <FieldLabel htmlFor={id}>{label}</FieldLabel>

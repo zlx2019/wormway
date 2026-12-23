@@ -19,7 +19,7 @@ import {
   useDraft,
   useSetting,
 } from "@/components/draft"
-import { useNames } from "@/components/entity"
+import { useEntities, useNames } from "@/components/entity"
 import { Button } from "@/components/ui/button"
 import {
   Field,
@@ -35,12 +35,24 @@ import { KeySetting } from "@/forms/upstream"
 import type { Json, JsonObject } from "@/lib/api"
 import { isObject, without } from "@/lib/draft"
 
-/** The form of a route. Its time limits are in its JSON. */
+/** Whether the route is on listeners that pass whole connections on, where there is no HTTP to go
+ * by or to change. */
+function usePassesOn(): boolean {
+  const { draft } = useDraft()
+  const listeners = useEntities("listeners")
+  const chosen = Array.isArray(draft.listeners) ? draft.listeners : []
+  return chosen.some((name) => {
+    const protocol = listeners[String(name)]?.protocol
+    return protocol !== undefined && protocol !== "http"
+  })
+}
+
+/** The form of a route, with the settings that fit its listeners. The time limits of requests
+ * are in its JSON. */
 export function RouteForm() {
   const { t } = useTranslation()
   const listeners = useNames("listeners")
-  const jwt = useNames("jwt")
-  const upstreams = useNames("upstreams")
+  const passesOn = usePassesOn()
   return (
     <FieldGroup>
       <NamesSetting
@@ -55,6 +67,69 @@ export function RouteForm() {
         hint={t("routes.priorityHint")}
         placeholder="0"
       />
+      {passesOn ? <ConnectionSettings /> : <RequestSettings />}
+      <SwitchSetting
+        path="access_log"
+        label={t("routes.accessLog")}
+        fallback={true}
+      />
+    </FieldGroup>
+  )
+}
+
+/** The settings of a route that passes connections on. */
+function ConnectionSettings() {
+  const { t } = useTranslation()
+  return (
+    <>
+      <Group title={t("routes.match")} hint={t("routes.connectionMatchHint")}>
+        <LinesSetting
+          path="match.hosts"
+          label={t("routes.hosts")}
+          hint={t("routes.sniHint")}
+          placeholder={"example.com\n*.example.com"}
+        />
+        <LinesSetting
+          path="match.client_ips"
+          label={t("routes.clientIps")}
+          hint={t("routes.clientIpsHint")}
+          placeholder="10.0.0.0/8"
+        />
+      </Group>
+      <ActionSetting passesOn={true} />
+      <SelectSetting
+        path="proxy_protocol"
+        label={t("routes.proxyProtocol")}
+        hint={t("routes.proxyProtocolHint")}
+        options={[
+          { value: "v1", label: t("routes.proxyV1") },
+          { value: "v2", label: t("routes.proxyV2") },
+        ]}
+        fallback={t("routes.proxyNone")}
+      />
+      <TextSetting
+        path="timeouts.idle"
+        label={t("routes.idle")}
+        hint={t("routes.idleHint")}
+        placeholder="10m"
+      />
+      <AccessSettings hint={t("routes.connectionAccessHint")} />
+      <RateLimitSettings passesOn={true} />
+      <BandwidthSettings hint={t("routes.connectionBandwidthHint")} />
+      <Group title={t("routes.limits")}>
+        <ConcurrencySetting passesOn={true} />
+      </Group>
+    </>
+  )
+}
+
+/** The settings of a route for the requests of HTTP listeners. */
+function RequestSettings() {
+  const { t } = useTranslation()
+  const jwt = useNames("jwt")
+  const upstreams = useNames("upstreams")
+  return (
+    <>
       <Group title={t("routes.match")} hint={t("routes.matchHint")}>
         <LinesSetting
           path="match.hosts"
@@ -88,7 +163,7 @@ export function RouteForm() {
           placeholder="10.0.0.0/8"
         />
       </Group>
-      <ActionSetting />
+      <ActionSetting passesOn={false} />
       <Section
         path="rewrite"
         title={t("routes.rewrite")}
@@ -185,53 +260,10 @@ export function RouteForm() {
           hint={t("routes.consumersHint")}
         />
       </Section>
-      <Section
-        path="rate_limit"
-        title={t("routes.rateLimit")}
-        hint={t("routes.rateLimitHint")}
-        initial={{ requests: 100, per: "1s" }}
-      >
-        <NumberSetting
-          path="rate_limit.requests"
-          label={t("routes.requests")}
-        />
-        <TextSetting
-          path="rate_limit.per"
-          label={t("routes.per")}
-          placeholder="1s"
-        />
-        <NumberSetting
-          path="rate_limit.burst"
-          label={t("routes.burst")}
-          hint={t("routes.burstHint")}
-        />
-        <RateKeySetting />
-        <SwitchSetting
-          path="rate_limit.headers"
-          label={t("routes.rateHeaders")}
-          hint={t("routes.rateHeadersHint")}
-        />
-      </Section>
-      <Section
-        path="bandwidth_limit"
-        title={t("routes.bandwidth")}
-        hint={t("routes.bandwidthHint")}
-        initial={{ rate: "1MiB" }}
-      >
-        <TextSetting
-          path="bandwidth_limit.rate"
-          label={t("routes.bandwidthRate")}
-          placeholder="1MiB"
-        />
-        <TextSetting
-          path="bandwidth_limit.after"
-          label={t("routes.bandwidthAfter")}
-          hint={t("routes.bandwidthAfterHint")}
-          placeholder="10MiB"
-        />
-      </Section>
+      <RateLimitSettings passesOn={false} />
+      <BandwidthSettings hint={t("routes.bandwidthHint")} />
       <Group title={t("routes.limits")}>
-        <ConcurrencySetting />
+        <ConcurrencySetting passesOn={false} />
         <TextSetting
           path="max_body_size"
           label={t("routes.maxBody")}
@@ -255,12 +287,65 @@ export function RouteForm() {
         label={t("routes.compress")}
         hint={t("routes.compressHint")}
       />
-      <SwitchSetting
-        path="access_log"
-        label={t("routes.accessLog")}
-        fallback={true}
+    </>
+  )
+}
+
+/** How many requests, or connections if the route passes those on, may come per period. */
+function RateLimitSettings({ passesOn }: { passesOn: boolean }) {
+  const { t } = useTranslation()
+  return (
+    <Section
+      path="rate_limit"
+      title={t("routes.rateLimit")}
+      hint={t(passesOn ? "routes.connectionRateHint" : "routes.rateLimitHint")}
+      initial={{ requests: 100, per: "1s" }}
+    >
+      <NumberSetting path="rate_limit.requests" label={t("routes.requests")} />
+      <TextSetting
+        path="rate_limit.per"
+        label={t("routes.per")}
+        placeholder="1s"
       />
-    </FieldGroup>
+      <NumberSetting
+        path="rate_limit.burst"
+        label={t("routes.burst")}
+        hint={t("routes.burstHint")}
+      />
+      <RateKeySetting passesOn={passesOn} />
+      {!passesOn && (
+        <SwitchSetting
+          path="rate_limit.headers"
+          label={t("routes.rateHeaders")}
+          hint={t("routes.rateHeadersHint")}
+        />
+      )}
+    </Section>
+  )
+}
+
+/** How fast clients are sent what comes from the upstream. */
+function BandwidthSettings({ hint }: { hint: string }) {
+  const { t } = useTranslation()
+  return (
+    <Section
+      path="bandwidth_limit"
+      title={t("routes.bandwidth")}
+      hint={hint}
+      initial={{ rate: "1MiB" }}
+    >
+      <TextSetting
+        path="bandwidth_limit.rate"
+        label={t("routes.bandwidthRate")}
+        placeholder="1MiB"
+      />
+      <TextSetting
+        path="bandwidth_limit.after"
+        label={t("routes.bandwidthAfter")}
+        hint={t("routes.bandwidthAfterHint")}
+        placeholder="10MiB"
+      />
+    </Section>
   )
 }
 
@@ -510,9 +595,9 @@ function ConditionsSetting({
   )
 }
 
-/** What the route does: pass requests on to an upstream, redirect them, answer them, or
- * answer them with files. */
-function ActionSetting() {
+/** What the route does: pass requests on to an upstream or to one of several, redirect them,
+ * answer them, or answer them with files. Connections can only be passed on. */
+function ActionSetting({ passesOn }: { passesOn: boolean }) {
   const { t } = useTranslation()
   const upstreams = useNames("upstreams")
   const { draft, update } = useDraft()
@@ -560,9 +645,13 @@ function ActionSetting() {
         options={[
           { value: "upstream", label: t("routes.toUpstream") },
           { value: "split", label: t("routes.toSplit") },
-          { value: "redirect", label: t("routes.redirect") },
-          { value: "respond", label: t("routes.respond") },
-          { value: "files", label: t("routes.files") },
+          ...(passesOn
+            ? []
+            : [
+                { value: "redirect", label: t("routes.redirect") },
+                { value: "respond", label: t("routes.respond") },
+                { value: "files", label: t("routes.files") },
+              ]),
         ]}
         onChange={choose}
       />
@@ -622,6 +711,7 @@ function ActionSetting() {
             label={t("routes.splitKey")}
             hint={t("routes.splitKeyHint")}
             none={t("routes.splitKeyNone")}
+            onlyClient={passesOn}
           />
         </>
       )}
@@ -736,16 +826,18 @@ function ApiKeySetting() {
 }
 
 /** What a limit counts by: the client IP address, a header, the consumer, or nothing, so that the
- * whole route counts together. */
+ * whole route counts together. Connections that are passed on have no headers and no consumer. */
 function LimitKeyInput({
   id,
   value,
   disabled,
+  passesOn,
   onChange,
 }: {
   id?: string
   value: Json
   disabled: boolean
+  passesOn: boolean
   onChange: (next: Json) => void
 }) {
   const { t } = useTranslation()
@@ -757,7 +849,10 @@ function LimitKeyInput({
     { value: "header", label: t("routes.keyHeader") },
     { value: "consumer", label: t("routes.keyConsumer") },
     { value: "route", label: t("routes.keyRoute") },
-  ]
+  ].filter(
+    ({ value }) =>
+      !passesOn || value === "client_ip" || value === "route" || value === kind
+  )
   return (
     <>
       <NativeSelect
@@ -792,7 +887,7 @@ function LimitKeyInput({
 }
 
 /** What the rate limit counts by: the client IP address unless set. */
-function RateKeySetting() {
+function RateKeySetting({ passesOn }: { passesOn: boolean }) {
   const { t } = useTranslation()
   const id = useId()
   const { value, set, messages, readOnly } = useSetting("rate_limit.key")
@@ -804,6 +899,7 @@ function RateKeySetting() {
           id={id}
           value={value ?? "client_ip"}
           disabled={readOnly}
+          passesOn={passesOn}
           onChange={(next) => set(next === "client_ip" ? undefined : next)}
         />
       </div>
@@ -812,8 +908,9 @@ function RateKeySetting() {
   )
 }
 
-/** The requests in progress at once: a number for the whole route, or a table with a key. */
-function ConcurrencySetting() {
+/** The requests or connections in progress at once: a number for the whole route, or a table with
+ * a key. */
+function ConcurrencySetting({ passesOn }: { passesOn: boolean }) {
   const { t } = useTranslation()
   const id = useId()
   const { value, set, messages, readOnly } = useSetting("concurrency_limit")
@@ -828,7 +925,9 @@ function ConcurrencySetting() {
     )
   return (
     <Field data-invalid={messages.length > 0}>
-      <FieldLabel htmlFor={id}>{t("routes.concurrency")}</FieldLabel>
+      <FieldLabel htmlFor={id}>
+        {t(passesOn ? "routes.connections" : "routes.concurrency")}
+      </FieldLabel>
       <div className="flex gap-2">
         <Input
           id={id}
@@ -848,10 +947,13 @@ function ConcurrencySetting() {
         <LimitKeyInput
           value={key}
           disabled={readOnly || requests === undefined}
+          passesOn={passesOn}
           onChange={(next) => write(requests, next)}
         />
       </div>
-      <FieldDescription>{t("routes.concurrencyHint")}</FieldDescription>
+      <FieldDescription>
+        {t(passesOn ? "routes.connectionsHint" : "routes.concurrencyHint")}
+      </FieldDescription>
       <FieldError errors={messages.map((message) => ({ message }))} />
     </Field>
   )

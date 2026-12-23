@@ -3,8 +3,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,7 +22,7 @@ use wormway_runtime::{AccessLog, Record};
 use wormway_tls::{Challenges, ClientIdentity};
 
 use crate::auth::{Authentication, Refusal};
-use crate::client::{Client, Clients};
+use crate::client::{Client, Clients, ip_key};
 use crate::compress;
 use crate::errors::{self, Page};
 use crate::files;
@@ -31,7 +30,7 @@ use crate::headers::{self, HeaderEdits, RequestId};
 use crate::limit::{self, Key, Pace, Place};
 use crate::probe::describe;
 use crate::request::{self, Headers};
-use crate::route::{CompiledRoute, FixedResponse, Handler, RedirectTarget};
+use crate::route::{CompiledRoute, FixedResponse, Handler, RedirectTarget, stable_hash};
 use crate::snapshot::GatewaySnapshot;
 use crate::stats;
 use crate::telemetry::{self, RequestMetrics};
@@ -1362,18 +1361,8 @@ fn key_value(request: &RequestHeader, client: &Client, key: &HashKey) -> Vec<u8>
     };
     match found {
         Some(key) => key.to_vec(),
-        None => client.ip.map_or_else(Vec::new, |ip| match ip {
-            IpAddr::V4(ip) => ip.octets().to_vec(),
-            IpAddr::V6(ip) => ip.octets().to_vec(),
-        }),
+        None => client.ip.map(ip_key).unwrap_or_default(),
     }
-}
-
-/// Hashes `key` the same way every time, also after a restart.
-fn stable_hash(key: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// Returns who the client is by the certificate that it showed the listener, if it showed one.

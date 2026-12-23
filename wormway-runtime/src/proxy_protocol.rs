@@ -1,5 +1,6 @@
 //! The PROXY protocol, versions 1 and 2: the header with which a proxy in front starts a
-//! connection to tell the address of its client.
+//! connection to tell the address of its client. Listeners read it, and services that pass
+//! connections on can write it.
 //!
 //! The specification is at <https://www.haproxy.org/download/3.0/doc/proxy-protocol.txt>.
 
@@ -9,6 +10,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+use wormway_core::config::ProxyProtocol;
 
 /// How long a proxy may take to send the header.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,6 +43,51 @@ pub(crate) enum HeaderError {
     /// The connection starts with something else, or with a broken header.
     #[error("{0}")]
     Invalid(&'static str),
+}
+
+/// Returns the header of `version` that tells a server which TCP connection it gets: the one that
+/// `client` opened to `server`.
+pub fn proxy_header(version: ProxyProtocol, client: SocketAddr, server: SocketAddr) -> Vec<u8> {
+    let (client_ip, server_ip) = (client.ip().to_canonical(), server.ip().to_canonical());
+    let ports = (client.port(), server.port());
+    if let (IpAddr::V4(client), IpAddr::V4(server)) = (client_ip, server_ip) {
+        return match version {
+            ProxyProtocol::V1 => line_v1("TCP4", client_ip, server_ip, ports),
+            ProxyProtocol::V2 => header_v2(0x11, &client.octets(), &server.octets(), ports),
+        };
+    }
+    // Both addresses are of the same family: an IPv4 address next to an IPv6 one is mapped.
+    let mapped = |ip| match ip {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    };
+    let (client, server) = (mapped(client_ip), mapped(server_ip));
+    match version {
+        ProxyProtocol::V1 => line_v1("TCP6", client.into(), server.into(), ports),
+        ProxyProtocol::V2 => header_v2(0x21, &client.octets(), &server.octets(), ports),
+    }
+}
+
+/// Writes a header of version 1, with the ports of the client and of the server.
+fn line_v1(family: &str, client: IpAddr, server: IpAddr, ports: (u16, u16)) -> Vec<u8> {
+    format!(
+        "PROXY {family} {client} {server} {} {}\r\n",
+        ports.0, ports.1
+    )
+    .into_bytes()
+}
+
+/// Writes a header of version 2, with the ports of the client and of the server.
+fn header_v2(family: u8, client: &[u8], server: &[u8], ports: (u16, u16)) -> Vec<u8> {
+    let mut addresses = [client, server].concat();
+    addresses.extend(ports.0.to_be_bytes());
+    addresses.extend(ports.1.to_be_bytes());
+    let mut header = SIGNATURE_V2.to_vec();
+    header.extend([0x21, family]);
+    // 12 or 36 bytes.
+    header.extend((addresses.len() as u16).to_be_bytes());
+    header.extend(addresses);
+    header
 }
 
 /// Reads the header at the start of `stream`, and not one byte more. Returns the address of the
@@ -294,6 +341,34 @@ mod tests {
         assert!(parse(&v2(0x21, 0x11, &[0; MAX_LEN])).is_err());
         let longest = v2(0x21, 0x11, &[0; MAX_LEN - FIXED_LEN_V2]);
         assert_eq!(parse(&longest), complete(MAX_LEN, Some("0.0.0.0:0")));
+    }
+
+    /// Headers written come out as they are read, over IPv4 and IPv6, and with one of each.
+    #[test]
+    fn writes_headers() {
+        let header = |version, client: &str, server: &str| {
+            proxy_header(version, client.parse().unwrap(), server.parse().unwrap())
+        };
+        let (v1, v2) = (ProxyProtocol::V1, ProxyProtocol::V2);
+        assert_eq!(
+            header(v1, "192.0.2.1:56324", "198.51.100.1:443"),
+            b"PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n"
+        );
+        assert_eq!(
+            header(v1, "192.0.2.1:56324", "[2001:db8::2]:443"),
+            b"PROXY TCP6 ::ffff:192.0.2.1 2001:db8::2 56324 443\r\n"
+        );
+        for version in [v1, v2] {
+            for (client, server, told) in [
+                ("192.0.2.1:1", "198.51.100.1:443", "192.0.2.1:1"),
+                ("[::ffff:192.0.2.1]:1", "198.51.100.1:443", "192.0.2.1:1"),
+                ("[2001:db8::1]:1", "[2001:db8::2]:443", "[2001:db8::1]:1"),
+                ("192.0.2.1:1", "[2001:db8::2]:443", "[::ffff:192.0.2.1]:1"),
+            ] {
+                let header = header(version, client, server);
+                assert_eq!(parse(&header), complete(header.len(), Some(told)));
+            }
+        }
     }
 
     /// The header is taken from the socket however it arrives, and what follows stays there.

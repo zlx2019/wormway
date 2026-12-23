@@ -63,6 +63,8 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 rust-embed = "8.13.0"
 # aws-lc-rs with post-quantum key exchange first; Pingora also compiles in ring.
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
+# The authorities that the system trusts, for TLS to servers: hyper-rustls brings it in already.
+rustls-native-certs = "0.8.5"
 rustls-pki-types = "1.15.1"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }

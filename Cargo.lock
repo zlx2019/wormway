@@ -4702,6 +4702,7 @@ dependencies = [
  "arc-swap",
  "rcgen",
  "rustls",
+ "rustls-native-certs 0.8.5",
  "rustls-pki-types",
  "sha2 0.10.9",
  "tempfile",

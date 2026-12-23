@@ -8,9 +8,12 @@ use pingora::lb::Backend;
 use pingora::protocols::tls::CaType;
 use pingora::upstreams::peer::{HttpPeer, Scheme};
 use pingora::utils::tls::{CertKey, WrappedX509, parse_x509};
-use rustls::pki_types::CertificateDer;
+use pingora::{Error, ErrorType};
+use rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::TlsConnector;
 use wormway_core::config::{Issue, Name, UpstreamTls};
-use wormway_tls::Certificates;
+use wormway_runtime::Stream;
+use wormway_tls::{Certificates, ClientCertificate, ClientSettings, client_config};
 
 use crate::upstream::TargetHost;
 
@@ -25,6 +28,9 @@ pub(crate) struct PeerTls {
     ca: Option<Arc<CaType>>,
     /// Certificate presented to targets that ask for one.
     client: Option<Arc<CertKey>>,
+    /// Makes the handshakes of connections that are passed on, without Pingora; `None` for
+    /// upstreams of HTTP routes only.
+    connector: Option<TlsConnector>,
     /// Keeps connections made with different trust apart: Pingora's connection pool tells
     /// connections apart by address, name and client certificate serial, but not by authority.
     group_key: u64,
@@ -32,11 +38,13 @@ pub(crate) struct PeerTls {
 
 impl PeerTls {
     /// Reads the files of `settings`, the TLS settings of upstream `name`, with paths relative
-    /// to the configuration file of `certificates`.
+    /// to the configuration file of `certificates`. If `passes_on`, connections can be passed
+    /// on to the upstream as well.
     pub(crate) async fn load(
         name: &Name,
         settings: &UpstreamTls,
         certificates: &Certificates,
+        passes_on: bool,
     ) -> Result<Self, Vec<Issue>> {
         let at = format!("upstreams.{name}.tls");
         let (files, certificates) = (settings.clone(), certificates.clone());
@@ -52,20 +60,29 @@ impl PeerTls {
                     .map(Some),
                 _ => Ok(None),
             };
-            (ca, client)
+            let connector = match (&ca, &client) {
+                (Ok(ca), Ok(client)) if passes_on => {
+                    connector(ca.as_deref(), client.as_ref(), files.verify())
+                        .map(Some)
+                        .map_err(|problem| Issue::new(&at, problem))
+                }
+                _ => Ok(None),
+            };
+            (ca, client, connector)
         });
-        let (ca, client) = read.await.map_err(|error| {
+        let (ca, client, connector) = read.await.map_err(|error| {
             vec![Issue::new(
                 format!("upstreams.{name}.tls"),
                 format!("cannot read the files: {error}"),
             )]
         })?;
-        let issues: Vec<Issue> = [ca.as_ref().err(), client.as_ref().err()]
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
-        let (Ok(ca), Ok(client)) = (ca, client) else {
+        let problems = [
+            ca.as_ref().err(),
+            client.as_ref().err(),
+            connector.as_ref().err(),
+        ];
+        let issues: Vec<Issue> = problems.into_iter().flatten().cloned().collect();
+        let (Ok(ca), Ok(client), Ok(connector)) = (ca, client, connector) else {
             return Err(issues);
         };
         let group_key = group_key(ca.as_deref(), client.as_ref().map(|client| &*client.chain));
@@ -77,8 +94,30 @@ impl PeerTls {
                 let chain = client.chain.iter().map(|cert| cert.to_vec()).collect();
                 Arc::new(CertKey::new(chain, client.key.secret_der().to_vec()))
             }),
+            connector,
             group_key,
         })
+    }
+
+    /// Makes the TLS handshake with `target` over `stream`, for a connection that is passed on.
+    pub(crate) async fn handshake(
+        &self,
+        target: &Backend,
+        stream: Stream,
+    ) -> pingora::Result<Stream> {
+        let internal = |problem| Error::explain(ErrorType::InternalError, problem);
+        let Some(connector) = &self.connector else {
+            return Err(internal("the upstream was not set up for connections"));
+        };
+        let name = ServerName::try_from(self.sni(target))
+            .map_err(|_| internal("the target has no name to check its certificate against"))?;
+        match connector.connect(name, stream).await {
+            Ok(stream) => Ok(Stream::boxed(stream)),
+            Err(error) => {
+                let what = "TLS handshake with the target";
+                Err(Error::because(ErrorType::TLSHandshakeFailure, what, error).into_up())
+            }
+        }
     }
 
     /// Returns the configured name that every target is sent, if any.
@@ -116,6 +155,26 @@ impl PeerTls {
     pub(crate) fn group_key(&self) -> u64 {
         self.group_key
     }
+}
+
+/// Returns what makes the handshakes with targets whose certificates come from `ca`, or from
+/// the authorities of the system, unless they are not to be checked, and shows them `client`.
+/// It may read files, so call it on the blocking pool.
+fn connector(
+    ca: Option<&[CertificateDer<'static>]>,
+    client: Option<&ClientCertificate>,
+    verify: bool,
+) -> Result<TlsConnector, String> {
+    let config = client_config(ClientSettings {
+        authorities: ca.map(<[_]>::to_vec),
+        certificate: client.map(|client| ClientCertificate {
+            chain: client.chain.clone(),
+            key: client.key.clone_key(),
+        }),
+        unchecked: !verify,
+        alpn: Vec::new(),
+    })?;
+    Ok(TlsConnector::from(config))
 }
 
 /// Returns the key that keeps connections made with authorities `ca` and client certificate

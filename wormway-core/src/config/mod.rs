@@ -55,8 +55,8 @@ pub use listener::{ClientAuth, HttpSettings, Listener, ListenerTls, Protocol, Un
 pub use log_line::{AccessLogFormat, InvalidLogFormat, LogField, LogLine};
 pub use name::{InvalidName, Name};
 pub use route::{
-    HostPattern, InvalidHostPattern, InvalidRegex, PathPattern, Route, RouteMatch, TextRegex,
-    ValueCondition,
+    HostPattern, InvalidHostPattern, InvalidRegex, PathPattern, ProxyProtocol, Route, RouteMatch,
+    TextRegex, ValueCondition,
 };
 pub use secret::Secret;
 pub use settings::{

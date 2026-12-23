@@ -162,10 +162,31 @@ export const en = {
     new: "New route",
     listeners: "Listeners",
     listenersHint:
-      "The HTTP listeners whose requests the route sees; every HTTP listener when none is chosen.",
+      "Where the route takes requests from: every HTTP listener when none is chosen. On TCP and TLS listeners, which have to be chosen, it takes whole connections instead.",
     priority: "Priority",
     priorityHint:
       "When several routes match, a higher priority comes first; 0 by default.",
+    connectionMatchHint:
+      "A connection must meet every condition that is set; without any, the route takes every connection.",
+    sniHint:
+      "The host name that the client asks for with TLS, one per line, such as example.com, or *.example.com for one label in front; any when empty. TCP listeners without TLS learn none.",
+    proxyProtocol: "PROXY protocol",
+    proxyProtocolHint:
+      "Tells the upstream the address of the client at the start of every connection. The upstream has to expect it.",
+    proxyNone: "Do not tell",
+    proxyV1: "Version 1 (text)",
+    proxyV2: "Version 2 (binary)",
+    idle: "Idle time limit",
+    idleHint: "How long both sides may be silent before the connection closes.",
+    connectionAccessHint:
+      "Which client addresses may use the route; the connections of the others are closed.",
+    connectionRateHint:
+      "More connections than this per period are closed right away.",
+    connectionBandwidthHint:
+      "How fast each client is sent what comes from the upstream at most.",
+    connections: "Connections at once",
+    connectionsHint:
+      "The most connections at once, of the whole route or of each client; more are closed right away.",
     match: "Conditions",
     matchHint:
       "A request must meet every condition that is set; without any, the route takes every request.",
@@ -405,9 +426,20 @@ export const en = {
     listenHint:
       "One per line, an IP address with a port, such as 0.0.0.0:443 or [::]:443.",
     protocol: "Protocol",
+    tlsPassed: "TLS, passed on",
+    protocolHints: {
+      http: "HTTP/1.1 and HTTP/2; each request goes by the routes.",
+      tcp: "Connections of any protocol, passed on by routes that choose this listener.",
+      tls: "TLS connections, passed on without decrypting them by routes that choose this listener, such as by the host name that clients ask for.",
+    },
     tls: "TLS",
     tlsHint:
       "Serves HTTPS with the certificates chosen; HTTP/2 is agreed on in the handshake.",
+    tlsEndHint:
+      "Ends TLS here with the certificates chosen; the upstream gets what the connection carries.",
+    alpn: "Application protocols",
+    alpnHint:
+      "One per line, such as h2 for a gRPC server behind the listener: what to agree on in the handshake (ALPN). None when empty.",
     certificates: "Certificates",
     certificatesHint:
       "In order: each handshake gets the first one whose names cover the host name that the client sends.",

@@ -1,15 +1,18 @@
-//! The HTTP gateway of Wormway: serves the listeners with protocol `http` through Pingora and
-//! routes their requests to upstreams.
+//! The gateway of Wormway: serves the listeners with protocol `http` through Pingora and routes
+//! their requests to upstreams, and passes the connections of those with protocol `tcp` or `tls`
+//! on to upstreams by the same kind of routes.
 //!
-//! [`Gateway::register`] adds four parts to the [`Services`] of the runtime: the service factory of
-//! protocol `http`, which gives every listener its own Pingora proxy, an engine that compiles the
-//! routes and upstreams of each configuration into a snapshot shared by all listeners, the report
-//! of the health of the upstreams, and the report of the traffic of the last minute, by route and
-//! by upstream. Every request takes the snapshot in effect when it starts and keeps it until it
-//! ends. Listeners with TLS present the certificates of [`Certificates`] and agree on HTTP/2 or
-//! HTTP/1.1 during the handshake. With an [`AccessLog`], every request gets a line in it. Requests
-//! and their attempts at targets are counted in the metrics of the process-wide recorder of the
-//! `metrics` crate. Pingora types do not appear in the public API.
+//! [`Gateway::register`] adds four parts to the [`Services`] of the runtime: the service factories
+//! of these protocols, of which that of `http` gives every listener its own Pingora proxy, an
+//! engine that compiles the routes and upstreams of each configuration into a snapshot shared by
+//! all listeners, the report of the health of the upstreams, and the report of the traffic of the
+//! last minute, by route and by upstream. Every request takes the snapshot in effect when it
+//! starts and keeps it until it ends; a connection that is passed on keeps its route and its
+//! upstream. Listeners with TLS present the certificates of [`Certificates`], and HTTP listeners
+//! agree on HTTP/2 or HTTP/1.1 during the handshake. With an [`AccessLog`], every request and
+//! every connection that is passed on gets a line in it. They and their attempts at targets are
+//! counted in the metrics of the process-wide recorder of the `metrics` crate. Pingora types do
+//! not appear in the public API.
 
 mod auth;
 mod client;
@@ -28,6 +31,7 @@ mod request;
 mod route;
 mod snapshot;
 mod stats;
+mod tcp;
 mod telemetry;
 mod template;
 mod upstream;
@@ -44,8 +48,9 @@ use wormway_tls::Certificates;
 
 use crate::listener::HttpListeners;
 use crate::snapshot::{GatewaySnapshot, Report, Routing};
+use crate::tcp::TcpListeners;
 
-/// The HTTP gateway.
+/// The gateway.
 pub struct Gateway {
     /// Routes and upstreams in effect, shared by the listeners and the engine.
     snapshot: Arc<ArcSwap<GatewaySnapshot>>,
@@ -53,7 +58,7 @@ pub struct Gateway {
     conf: ServerConf,
     /// Certificates of the listeners with TLS.
     certificates: Certificates,
-    /// Where the line of each request goes, if the access log is on.
+    /// Where the line of each request and connection goes, if the access log is on.
     access_log: Option<AccessLog>,
 }
 
@@ -74,7 +79,8 @@ impl Gateway {
         }
     }
 
-    /// Writes a line for every request to `access_log`.
+    /// Writes a line for every request, and for every connection that is passed on, to
+    /// `access_log`.
     pub fn with_access_log(mut self, access_log: AccessLog) -> Self {
         self.access_log = Some(access_log);
         self
@@ -88,22 +94,29 @@ impl Gateway {
         self
     }
 
-    /// Registers the gateway with `services`: the service factory of protocol `http`, the
-    /// engine of its routes and upstreams, and the reports of the health of the upstreams and of
-    /// the traffic. The engine of the certificates is registered on its own, see
+    /// Registers the gateway with `services`: the service factories of its protocols, the engine
+    /// of its routes and upstreams, and the reports of the health of the upstreams and of the
+    /// traffic. The engine of the certificates is registered on its own, see
     /// [`Certificates::register`].
     pub fn register(self, services: &mut Services) {
         let routing = Routing::new(self.snapshot.clone(), self.certificates.clone());
         let report = Report(self.snapshot.clone());
         let traffic = stats::Report(self.snapshot.clone());
         telemetry::describe();
-        let listeners = HttpListeners::new(
+        let tcp = TcpListeners::new(
+            self.snapshot.clone(),
+            self.certificates.clone(),
+            self.access_log.clone(),
+        );
+        services.register(Protocol::Tcp, tcp.clone());
+        services.register(Protocol::Tls, tcp);
+        let http = HttpListeners::new(
             self.snapshot,
             Arc::new(self.conf),
             self.certificates,
             self.access_log,
         );
-        services.register(Protocol::Http, listeners);
+        services.register(Protocol::Http, http);
         services.add_engine(routing);
         services.set_health_report(report);
         services.set_stats_report(traffic);

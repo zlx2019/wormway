@@ -86,8 +86,8 @@ function paths(route: JsonObject): string {
     .join(", ")
 }
 
-/** Shows what `route` does: the upstream it passes requests to, where it redirects them, the
- * status it answers with, or the directory of its files. */
+/** Shows what `route` does: the upstream it passes requests to, or several with their weights,
+ * where it redirects them, the status it answers with, or the directory of its files. */
 function action(route: JsonObject, t: TFunction): string {
   if (isObject(route.redirect)) {
     return `${t("routes.redirect")} ${String(route.redirect.to)}`
@@ -97,6 +97,11 @@ function action(route: JsonObject, t: TFunction): string {
   }
   if (isObject(route.files)) {
     return `${t("routes.files")} ${String(route.files.root)}`
+  }
+  if (Array.isArray(route.split)) {
+    const parts = route.split.filter(isObject)
+    const shares = parts.map((part) => `${part.upstream} ${part.weight}`)
+    return `→ ${shares.join(", ")}`
   }
   return typeof route.upstream === "string" ? `→ ${route.upstream}` : "—"
 }

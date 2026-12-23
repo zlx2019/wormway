@@ -58,6 +58,22 @@ impl Listener {
 pub enum Protocol {
     /// HTTP/1.1 and HTTP/2, served by the gateway.
     Http,
+    /// TCP connections, passed on to an upstream as they are; with `tls`, what they carry is
+    /// decrypted first. Routes name the listener in `listeners`.
+    Tcp,
+    /// TLS connections, passed on to an upstream without decrypting them. Routes name the
+    /// listener in `listeners`, and can go by the host name that clients ask for.
+    Tls,
+}
+
+impl Protocol {
+    /// Whether connections are passed on to an upstream without looking into what they carry.
+    pub fn passes_on(self) -> bool {
+        match self {
+            Self::Http => false,
+            Self::Tcp | Self::Tls => true,
+        }
+    }
 }
 
 impl fmt::Display for Protocol {
@@ -65,6 +81,8 @@ impl fmt::Display for Protocol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Http => "http",
+            Self::Tcp => "tcp",
+            Self::Tls => "tls",
         })
     }
 }
@@ -85,6 +103,11 @@ pub struct ListenerTls {
     /// Without it, clients are not asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_auth: Option<ClientAuth>,
+    /// Application protocols to agree on with clients (ALPN), such as `["h2"]` for a gRPC server
+    /// behind the listener, in order of preference. Only with protocol `tcp`: HTTP listeners
+    /// agree on HTTP/2 or HTTP/1.1. Default: none, whatever the client offers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alpn: Vec<String>,
 }
 
 /// The certificates that a listener asks of clients. Every connection takes a full handshake
@@ -220,7 +243,7 @@ impl HttpSettings {
     }
 
     /// Whether every setting is left out.
-    fn is_default(&self) -> bool {
+    pub(super) fn is_default(&self) -> bool {
         *self == Self::default()
     }
 }

@@ -1,4 +1,4 @@
-//! Routes: which requests of the HTTP listeners go to which upstream.
+//! Routes: which requests, or connections, of the listeners go to which upstream.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -10,14 +10,19 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    AccessRules, Action, BandwidthLimit, ByteSize, ConcurrencyLimit, ErrorPages, Files, HashKey,
-    HeaderName, HeaderRules, IpNet, Method, Name, RateLimit, Redirect, Respond, Rewrite, RouteAuth,
-    RouteTimeouts, SplitPart,
+    AccessRules, Action, BandwidthLimit, ByteSize, ConcurrencyLimit, Config, ErrorPages, Files,
+    HashKey, HeaderName, HeaderRules, IpNet, Listener, Method, Name, Protocol, RateLimit, Redirect,
+    Respond, Rewrite, RouteAuth, RouteTimeouts, SplitPart,
 };
 
 /// A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of
 /// several, or get a redirect, a fixed response or files. Exactly one of `upstream`, `split`,
 /// `redirect`, `respond` and `files` is set.
+///
+/// On listeners with protocol `tcp` or `tls`, which the route names in `listeners`, it takes whole
+/// connections instead of requests, by their client address and, with TLS, by the host name that
+/// the client asks for, and passes them on to `upstream` or `split`. Settings that need HTTP are
+/// for HTTP listeners only.
 ///
 /// When several routes match a request, they are compared in this order, and the first
 /// difference decides:
@@ -33,7 +38,8 @@ use super::{
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Route {
-    /// HTTP listeners whose requests the route sees. Without it, every HTTP listener.
+    /// Listeners whose requests, or connections, the route sees: either HTTP listeners, or those
+    /// that pass connections on. Without it, every HTTP listener.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Name>,
     /// Precedence over the other routes that match a request: higher first. Default: 0.
@@ -100,6 +106,11 @@ pub struct Route {
     /// Default: `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intercept_errors: Option<bool>,
+    /// Tell the upstream the address of the client with the PROXY protocol, `"v1"` or `"v2"`, at
+    /// the start of every connection. Only on routes of listeners with protocol `tcp` or `tls`;
+    /// upstreams of HTTP routes learn it from `X-Forwarded-For`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_protocol: Option<ProxyProtocol>,
     /// Time limits of the requests to the upstream, in place of those of the upstream, such as
     /// `{ read = "5m" }` for slow reports.
     #[serde(default, skip_serializing_if = "RouteTimeouts::is_default")]
@@ -129,6 +140,17 @@ pub struct Route {
     pub auth: Option<RouteAuth>,
 }
 
+/// Version of the PROXY protocol that an upstream is told the address of the client with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProtocol {
+    /// Version 1, a line of text.
+    V1,
+    /// Version 2, binary.
+    V2,
+}
+
 impl Route {
     /// Returns what the route does, or `None` unless exactly one of `upstream`, `split`,
     /// `redirect`, `respond` and `files` is set, which validation rules out.
@@ -147,9 +169,34 @@ impl Route {
         set.next().is_none().then_some(action)
     }
 
+    /// Whether the route is on listener `name` with the settings `listener`: one that it names,
+    /// or any HTTP listener if it names none.
+    pub fn is_on(&self, name: &Name, listener: &Listener) -> bool {
+        if self.listeners.is_empty() {
+            listener.protocol == Protocol::Http
+        } else {
+            self.listeners.contains(name)
+        }
+    }
+
+    /// Whether the route takes whole connections instead of requests, as its listeners in
+    /// `config` do.
+    pub fn passes_on(&self, config: &Config) -> bool {
+        self.listeners
+            .iter()
+            .filter_map(|name| config.listeners.get(name))
+            .any(|listener| listener.protocol.passes_on())
+    }
+
     /// Whether the route forwards requests to an upstream.
     pub fn forwards(&self) -> bool {
         self.upstream.is_some() || !self.split.is_empty()
+    }
+
+    /// Returns the upstreams that the route forwards requests to.
+    pub fn upstreams(&self) -> impl Iterator<Item = &Name> {
+        let split = self.split.iter().map(|part| &part.upstream);
+        self.upstream.iter().chain(split)
     }
 
     /// Whether responses are compressed.
@@ -657,6 +704,50 @@ pub struct InvalidHostPattern(pub String);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A route that names no listener is on every HTTP listener and on no other; one that names
+    /// listeners is on those, and takes connections if they pass them on.
+    #[test]
+    fn is_on_its_listeners() {
+        let config = Config::from_toml(
+            r#"
+            version = 1
+            [listeners.web]
+            listen = ["127.0.0.1:80"]
+            protocol = "http"
+            [listeners.db]
+            listen = ["127.0.0.1:5432"]
+            protocol = "tcp"
+            [listeners.sni]
+            listen = ["127.0.0.1:443"]
+            protocol = "tls"
+            [routes.db]
+            listeners = ["db"]
+            split = [{ upstream = "a", weight = 1 }, { upstream = "b", weight = 2 }]
+            [routes.web]
+            upstream = "a"
+            [upstreams.a]
+            targets = ["127.0.0.1:1"]
+            [upstreams.b]
+            targets = ["127.0.0.1:2"]
+            "#,
+        )
+        .unwrap();
+        let on = |route: &Route| -> Vec<&str> {
+            let on = config
+                .listeners
+                .iter()
+                .filter(|(name, listener)| route.is_on(name, listener));
+            on.map(|(name, _)| name.as_str()).collect()
+        };
+        let route = |name: &str| &config.routes[name];
+        assert_eq!(on(route("web")), ["web"]);
+        assert_eq!(on(route("db")), ["db"]);
+        assert!(!route("web").passes_on(&config));
+        assert!(route("db").passes_on(&config));
+        let upstreams: Vec<&str> = route("db").upstreams().map(Name::as_str).collect();
+        assert_eq!(upstreams, ["a", "b"]);
+    }
 
     /// Host names, IPv4 addresses and wildcards are accepted and lowercased.
     #[test]

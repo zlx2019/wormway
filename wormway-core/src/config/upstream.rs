@@ -377,9 +377,21 @@ pub struct RouteTimeouts {
     /// the upstream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write: Option<Duration>,
+    /// Longest silence of both sides of a connection that is passed on as it is, on routes of
+    /// listeners with protocol `tcp` or `tls`, in place of `read` and `write`. Default: `"10m"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<Duration>,
 }
 
 impl RouteTimeouts {
+    /// Default of `idle`.
+    pub const DEFAULT_IDLE: Duration = Duration::from_secs(600);
+
+    /// Returns the longest silence of a connection that is passed on as it is.
+    pub fn idle(&self) -> Duration {
+        self.idle.unwrap_or(Self::DEFAULT_IDLE)
+    }
+
     /// Whether every setting is left out.
     pub fn is_default(&self) -> bool {
         *self == Self::default()

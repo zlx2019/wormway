@@ -1,5 +1,7 @@
 //! Rules that span fields. Each check appends to a list, so one run reports every problem.
 
+mod passed_on;
+
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -248,6 +250,7 @@ fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
                 issues.push(Issue::new(at, needs));
             }
         }
+        passed_on::check_listener(name, listener, issues);
         let Some(tls) = &listener.tls else { continue };
         if listener.http.h2c() {
             issues.push(Issue::new(
@@ -333,6 +336,7 @@ fn check_routes(config: &Config, issues: &mut Vec<Issue>) {
                 ));
             }
         }
+        passed_on::check_route(config, name, route, issues);
         check_action(config, name, route, issues);
         check_modifiers(name, route, issues);
         check_limits(name, route, issues);
@@ -364,14 +368,12 @@ fn check_auth(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Issu
         ));
     }
     if auth.certificate() {
-        let on_route =
-            |listener: &Name| route.listeners.is_empty() || route.listeners.contains(listener);
         for (listener, settings) in &config.listeners {
             let asks = settings
                 .tls
                 .as_ref()
                 .is_some_and(|tls| tls.client_auth.is_some());
-            if on_route(listener) && !asks {
+            if route.is_on(listener, settings) && !asks {
                 issues.push(Issue::new(
                     format!("{at}.certificate"),
                     format!("listener \"{listener}\" does not ask for certificates: set its tls.client_auth, or leave it out of listeners"),
@@ -697,6 +699,7 @@ fn check_modifiers(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
         [
             ("read", route.timeouts.read),
             ("write", route.timeouts.write),
+            ("idle", route.timeouts.idle),
         ],
         issues,
     );

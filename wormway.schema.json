@@ -1002,6 +1002,13 @@
       "additionalProperties": false,
       "description": "TLS settings of a listener.",
       "properties": {
+        "alpn": {
+          "description": "Application protocols to agree on with clients (ALPN), such as `[\"h2\"]` for a gRPC server\nbehind the listener, in order of preference. Only with protocol `tcp`: HTTP listeners\nagree on HTTP/2 or HTTP/1.1. Default: none, whatever the client offers.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "certificates": {
           "description": "Names of the certificates the listener can present. The host name the client sends (SNI)\npicks the certificate whose names cover it; when several do, the one listed first.",
           "items": {
@@ -1167,6 +1174,31 @@
           "const": "http",
           "description": "HTTP/1.1 and HTTP/2, served by the gateway.",
           "type": "string"
+        },
+        {
+          "const": "tcp",
+          "description": "TCP connections, passed on to an upstream as they are; with `tls`, what they carry is\ndecrypted first. Routes name the listener in `listeners`.",
+          "type": "string"
+        },
+        {
+          "const": "tls",
+          "description": "TLS connections, passed on to an upstream without decrypting them. Routes name the\nlistener in `listeners`, and can go by the host name that clients ask for.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProxyProtocol": {
+      "description": "Version of the PROXY protocol that an upstream is told the address of the client with.",
+      "oneOf": [
+        {
+          "const": "v1",
+          "description": "Version 1, a line of text.",
+          "type": "string"
+        },
+        {
+          "const": "v2",
+          "description": "Version 2, binary.",
+          "type": "string"
         }
       ]
     },
@@ -1294,7 +1326,7 @@
     },
     "Route": {
       "additionalProperties": false,
-      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of\nseveral, or get a redirect, a fixed response or files. Exactly one of `upstream`, `split`,\n`redirect`, `respond` and `files` is set.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more conditions on headers, parameters of the query and client addresses;\n6. the route name in alphabetical order.",
+      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of\nseveral, or get a redirect, a fixed response or files. Exactly one of `upstream`, `split`,\n`redirect`, `respond` and `files` is set.\n\nOn listeners with protocol `tcp` or `tls`, which the route names in `listeners`, it takes whole\nconnections instead of requests, by their client address and, with TLS, by the host name that\nthe client asks for, and passes them on to `upstream` or `split`. Settings that need HTTP are\nfor HTTP listeners only.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more conditions on headers, parameters of the query and client addresses;\n6. the route name in alphabetical order.",
       "properties": {
         "access": {
           "allOf": [
@@ -1380,7 +1412,7 @@
           ]
         },
         "listeners": {
-          "description": "HTTP listeners whose requests the route sees. Without it, every HTTP listener.",
+          "description": "Listeners whose requests, or connections, the route sees: either HTTP listeners, or those\nthat pass connections on. Without it, every HTTP listener.",
           "items": {
             "pattern": "^[a-z0-9_-]{1,64}$",
             "type": "string"
@@ -1407,6 +1439,17 @@
           "description": "Precedence over the other routes that match a request: higher first. Default: 0.",
           "format": "int32",
           "type": "integer"
+        },
+        "proxy_protocol": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProxyProtocol"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Tell the upstream the address of the client with the PROXY protocol, `\"v1\"` or `\"v2\"`, at\nthe start of every connection. Only on routes of listeners with protocol `tcp` or `tls`;\nupstreams of HTTP routes learn it from `X-Forwarded-For`."
         },
         "rate_limit": {
           "anyOf": [
@@ -1623,6 +1666,14 @@
       "additionalProperties": false,
       "description": "Time limits of a route, in place of those of its upstream.",
       "properties": {
+        "idle": {
+          "description": "Longest silence of both sides of a connection that is passed on as it is, on routes of\nlisteners with protocol `tcp` or `tls`, in place of `read` and `write`. Default: `\"10m\"`.",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "read": {
           "description": "Longest wait for the next data from the upstream. Default: `read` of the upstream.",
           "pattern": "^([0-9]+(ms|s|m|h|d))+$",

@@ -81,13 +81,18 @@ export interface Column {
 /** Segment of the path of a new entity: no name has it, as names do not take `~`. */
 export const NEW = "~new"
 
-/** The names of the entities of `table`, in order. */
-export function useNames(table: Table): string[] {
+/** The entities of `table` by name; none until they are loaded. */
+export function useEntities(table: Table): Record<string, JsonObject> {
   const entities = useQuery({
     queryKey: ["entities", table],
     queryFn: () => api.entities(table),
   })
-  return Object.keys(entities.data ?? {}).sort()
+  return entities.data ?? {}
+}
+
+/** The names of the entities of `table`, in order. */
+export function useNames(table: Table): string[] {
+  return Object.keys(useEntities(table)).sort()
 }
 
 /** Whether the dynamic settings can only be looked at: they come from the file, or the status

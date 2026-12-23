@@ -2,14 +2,16 @@
 //! way.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::HeaderValue;
 use pingora::http::RequestHeader;
 use wormway_core::config::{
-    Action, BandwidthLimit, ByteSize, HashKey, Issue, Name, Placeholder, Redirect, Respond, Route,
-    RouteTimeouts, SplitPart, Template, TextRegex,
+    Action, BandwidthLimit, ByteSize, HashKey, Issue, Name, Placeholder, ProxyProtocol, Redirect,
+    Respond, Route, RouteTimeouts, SplitPart, Template, TextRegex,
 };
 use wormway_core::net::AccessList;
 
@@ -22,7 +24,7 @@ use crate::headers::HeaderEdits;
 use crate::limit::{ConcurrencyLimiter, RateLimiter};
 use crate::request;
 use crate::stats::Window;
-use crate::telemetry::RequestMetrics;
+use crate::telemetry::{ConnectionMetrics, RequestMetrics};
 use crate::template::{Facts, PathRewrite};
 use crate::upstream::CompiledUpstream;
 
@@ -65,8 +67,29 @@ pub(crate) struct CompiledRoute {
     pub(crate) access: AccessList,
     /// The authentication, if the route asks for one.
     pub(crate) auth: Option<Authentication>,
-    /// The request metrics, one for each listener of the route.
+    /// The request metrics, one for each HTTP listener of the route.
     metrics: Box<[RequestMetrics]>,
+    /// How connections are passed on, for a route that takes those instead of requests.
+    pub(crate) passed_on: Option<PassedOn>,
+}
+
+/// How a route passes connections on.
+pub(crate) struct PassedOn {
+    /// The longest silence of both sides.
+    pub(crate) idle: Duration,
+    /// How the upstream is told the address of the client, if it is.
+    pub(crate) proxy_protocol: Option<ProxyProtocol>,
+    /// The connection metrics, one for each listener of the route.
+    metrics: Box<[ConnectionMetrics]>,
+}
+
+impl PassedOn {
+    /// Returns the connection metrics of the route on `listener`, if the route is on it.
+    pub(crate) fn metrics(&self, listener: &Name) -> Option<&ConnectionMetrics> {
+        self.metrics
+            .iter()
+            .find(|metrics| metrics.listener() == listener)
+    }
 }
 
 /// What the routes of a configuration share.
@@ -103,15 +126,15 @@ pub(crate) enum Handler {
 }
 
 impl CompiledRoute {
-    /// Compiles route `name` of `listeners`, with what it takes of what the routes share and
-    /// what was `loaded` for it from the file system. It keeps the traffic and the requests in
-    /// progress of `running`, the route of the same name in effect, and its rate limit if the
-    /// settings are the same. The route passed validation, so this fails only if the validation
-    /// rules miss a case.
+    /// Compiles route `name` of `listeners`, which pass connections on if `passes_on`, with what
+    /// it takes of what the routes share and what was `loaded` for it from the file system. It
+    /// keeps the traffic and the requests in progress of `running`, the route of the same name in
+    /// effect, and its rate limit if the settings are the same. The route passed validation, so
+    /// this fails only if the validation rules miss a case.
     pub(crate) fn new(
         name: &Name,
         route: &Route,
-        listeners: &[&Name],
+        (listeners, passes_on): (&[&Name], bool),
         shared: &Shared<'_>,
         running: Option<&CompiledRoute>,
         loaded: Loaded,
@@ -180,6 +203,14 @@ impl CompiledRoute {
             }
             None => None,
         };
+        let listeners = || listeners.iter().map(|listener| (*listener).clone());
+        let (requests, connections) = if passes_on {
+            let metrics = |listener| ConnectionMetrics::new(listener, Some(name.clone()));
+            (Box::default(), Some(listeners().map(metrics).collect()))
+        } else {
+            let metrics = |listener| RequestMetrics::new(listener, Some(name.clone()));
+            (listeners().map(metrics).collect(), None)
+        };
         Ok(Self {
             name: name.clone(),
             handler,
@@ -202,10 +233,12 @@ impl CompiledRoute {
             max_body_size: route.max_body_size.map(ByteSize::bytes),
             access: route.access.list(),
             auth,
-            metrics: listeners
-                .iter()
-                .map(|listener| RequestMetrics::new((*listener).clone(), Some(name.clone())))
-                .collect(),
+            metrics: requests,
+            passed_on: connections.map(|metrics| PassedOn {
+                idle: route.timeouts.idle().get(),
+                proxy_protocol: route.proxy_protocol,
+                metrics,
+            }),
         })
     }
 
@@ -266,6 +299,14 @@ impl Split {
             None
         })
     }
+}
+
+/// Hashes `key`, which keeps requests on the same side of a split, the same way every time, also
+/// after a restart.
+pub(crate) fn stable_hash(key: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Where a redirect sends the client, and with which status.
