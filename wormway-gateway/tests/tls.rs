@@ -24,8 +24,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use wormway_core::config::{AccessLogFormat, AccessLogSettings, ConfigError};
 use wormway_core::time::LogTime;
-use wormway_gateway::AccessLog;
-use wormway_runtime::ApplyError;
+use wormway_runtime::{AccessLog, ApplyError};
 
 use crate::common::{addr, parse, serve, start, start_logged, upstream};
 

@@ -19,9 +19,9 @@ use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorSource, ErrorType, HTTPStatus, RetryType};
 use wormway_core::config::{HashKey, LimitKey, Listener, Name};
 use wormway_core::routing::{self, Request};
+use wormway_runtime::{AccessLog, Record};
 use wormway_tls::{Challenges, ClientIdentity};
 
-use crate::access_log::{AccessLog, Record};
 use crate::auth::{Authentication, Refusal};
 use crate::client::{Client, Clients};
 use crate::compress;
@@ -36,7 +36,7 @@ use crate::snapshot::GatewaySnapshot;
 use crate::stats;
 use crate::telemetry::{self, RequestMetrics};
 use crate::template::Facts;
-use crate::upstream::{CompiledUpstream, Inflight, Picked};
+use crate::upstream::{CompiledUpstream, Inflight, Picked, endpoint};
 
 /// The header that sets cookies.
 static SET_COOKIE: CasedHeaderName = CasedHeaderName::from_static("set-cookie", "Set-Cookie");
@@ -968,13 +968,13 @@ impl Proxy {
             client_ip: ctx.client.ip,
             client_port: ctx.client.port,
             proxy_ip: ctx.client.proxy.as_ref().map(|proxy| proxy.ip),
-            method: request.method.as_str().to_owned(),
+            method: Some(request.method.as_str().to_owned()),
             host,
-            uri: String::from_utf8_lossy(request::target(request)).into_owned(),
+            uri: Some(String::from_utf8_lossy(request::target(request)).into_owned()),
             protocol: protocol(request.version),
             status,
-            request_bytes: session.body_bytes_read(),
-            response_bytes: session.body_bytes_sent(),
+            request_bytes: session.body_bytes_read() as u64,
+            response_bytes: session.body_bytes_sent() as u64,
             duration: ctx.started.elapsed(),
             listener: self.listener.clone(),
             route: ctx.route.as_ref().map(|route| route.name.clone()),
@@ -982,16 +982,19 @@ impl Proxy {
                 .upstream
                 .as_ref()
                 .map(|upstream| upstream.name().clone()),
-            target: ctx.tried.last().map(|target| target.addr.clone()),
+            target: ctx.tried.last().map(|target| endpoint(&target.addr)),
             upstream_duration: ctx.upstream_duration,
             consumer: ctx.consumer.clone(),
-            request_id: ctx.request_id.as_str().to_owned(),
+            request_id: Some(ctx.request_id.as_str().to_owned()),
             user_agent: header("user-agent"),
             referer: header("referer"),
             tls,
-            request_headers: access_log.request_headers(&request.headers),
-            response_headers: access_log
-                .response_headers(session.response_written().map(|response| &response.headers)),
+            request_headers: access_log
+                .request_headers(|name| Some(request.headers.get(name)?.as_bytes())),
+            response_headers: access_log.response_headers(|name| {
+                let response = session.response_written()?;
+                Some(response.headers.get(name)?.as_bytes())
+            }),
             error: match &ctx.turned_away {
                 Some(reason) => Some(reason.clone().into_owned()),
                 None => error.map(describe),

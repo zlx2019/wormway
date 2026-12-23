@@ -13,8 +13,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use wormway_core::config::{AccessLogFormat, AccessLogSettings};
 use wormway_core::time::LogTime;
-use wormway_gateway::AccessLog;
-use wormway_runtime::Server;
+use wormway_runtime::{AccessLog, Server};
 
 use crate::common::{addr, start_logged, upstream};
 

@@ -21,10 +21,11 @@ use pingora::server::configuration::ServerConf;
 use tokio::io::AsyncReadExt;
 use tracing::debug;
 use wormway_core::config::{Listener, Name};
-use wormway_runtime::{BoxError, BoxFuture, Connection, Service, ServiceFactory, Shutdown};
+use wormway_runtime::{
+    AccessLog, BoxError, BoxFuture, Connection, Service, ServiceFactory, Shutdown,
+};
 use wormway_tls::{Certificates, ClientIdentity};
 
-use crate::access_log::AccessLog;
 use crate::proxy::Proxy;
 use crate::snapshot::GatewaySnapshot;
 

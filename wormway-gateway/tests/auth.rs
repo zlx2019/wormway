@@ -17,7 +17,7 @@ use base64::engine::general_purpose::STANDARD;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use wormway_core::config::{AccessLogFormat, AccessLogSettings};
 use wormway_core::time::LogTime;
-use wormway_gateway::AccessLog;
+use wormway_runtime::AccessLog;
 
 use crate::common::{addr, serve, start_logged};
 

@@ -23,7 +23,7 @@ use wormway_core::config::{
     Balance, HashKey, Name, RouteTimeouts, Target, TargetAddress, Timeouts, Upstream,
     UpstreamProtocol,
 };
-use wormway_runtime::{TargetReport, TargetState, UpstreamReport};
+use wormway_runtime::{Endpoint, TargetReport, TargetState, UpstreamReport};
 
 use crate::health::{UpstreamHealth, Watch};
 use crate::stats::Window;
@@ -414,7 +414,7 @@ impl UpstreamRuntime {
                     None => (TargetState::Healthy, None, None),
                 };
                 TargetReport {
-                    address: display(&target.addr),
+                    address: endpoint(&target.addr).to_string(),
                     host: target
                         .ext
                         .get::<TargetHost>()
@@ -529,14 +529,13 @@ impl Tier {
     }
 }
 
-/// Writes the address of a target the way the configuration does.
-pub(crate) fn display(address: &PeerAddr) -> String {
+/// Returns the address of a target as the reports and the logs have it.
+pub(crate) fn endpoint(address: &PeerAddr) -> Endpoint {
     match address {
-        PeerAddr::Inet(address) => address.to_string(),
-        PeerAddr::Unix(address) => match address.as_pathname() {
-            Some(path) => format!("unix:{}", path.display()),
-            None => "unix:".to_owned(),
-        },
+        PeerAddr::Inet(address) => Endpoint::Ip(*address),
+        PeerAddr::Unix(address) => {
+            Endpoint::Unix(address.as_pathname().map(Into::into).unwrap_or_default())
+        }
     }
 }
 
@@ -928,7 +927,7 @@ mod tests {
 
     /// The address of `target`.
     fn address(target: &Backend) -> String {
-        display(&target.addr)
+        endpoint(&target.addr).to_string()
     }
 
     /// The address of the target that `upstream` picks for a request without a key.

@@ -11,7 +11,6 @@
 //! and their attempts at targets are counted in the metrics of the process-wide recorder of the
 //! `metrics` crate. Pingora types do not appear in the public API.
 
-mod access_log;
 mod auth;
 mod client;
 mod compress;
@@ -40,10 +39,9 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use pingora::server::configuration::ServerConf;
 use wormway_core::config::Protocol;
-use wormway_runtime::Services;
+use wormway_runtime::{AccessLog, Services};
 use wormway_tls::Certificates;
 
-pub use crate::access_log::AccessLog;
 use crate::listener::HttpListeners;
 use crate::snapshot::{GatewaySnapshot, Report, Routing};
 

@@ -7,12 +7,16 @@
 //! routing table, through [`Engine`]; [`Server`] runs the listeners of a configuration and
 //! applies new ones. A [`HealthReport`] tells how the targets of the upstreams are doing, a
 //! [`TlsReport`] which certificates are in effect, an [`AcmeReport`] how ACME is getting its
-//! certificates, and a [`StatsReport`] how much traffic there was in the last minute.
+//! certificates, and a [`StatsReport`] how much traffic there was in the last minute. Services
+//! that pass connections on as they are do so with [`relay()`], and all of them write what they
+//! did to the [`AccessLog`].
 
+mod access_log;
 mod engine;
 mod health;
 mod host;
 mod proxy_protocol;
+mod relay;
 mod server;
 mod service;
 mod snapshot;
@@ -21,8 +25,10 @@ mod stats;
 mod telemetry;
 mod tls;
 
+pub use access_log::{AccessLog, Endpoint, Record};
 pub use engine::{Engine, Staged};
 pub use health::{HealthReport, TargetReport, TargetState, UpstreamReport};
+pub use relay::{Counted, Direction, End, Meter, Pass, relay};
 pub use server::{ApplyError, Prepared, Server};
 pub use service::{BoxError, BoxFuture, Connection, Service, ServiceFactory, Services, Shutdown};
 pub use snapshot::Snapshot;

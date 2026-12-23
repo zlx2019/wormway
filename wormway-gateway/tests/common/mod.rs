@@ -7,8 +7,8 @@ use axum::extract::Request;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use wormway_core::config::Config;
-use wormway_gateway::{AccessLog, Gateway};
-use wormway_runtime::{Server, Services};
+use wormway_gateway::Gateway;
+use wormway_runtime::{AccessLog, Server, Services};
 use wormway_tls::Certificates;
 
 /// Starts an upstream that answers `<name> <host> <path>` to every request.

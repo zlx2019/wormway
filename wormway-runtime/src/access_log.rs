@@ -1,25 +1,21 @@
-//! The access log: one line per request, as JSON, in the combined log format or in one of its
-//! own, written by a thread of its own so that requests never wait for the output. Under load the thread writes
+//! The access log: one line per request or connection, as JSON, in the combined log format or in
+//! one of its own, written by a thread of its own so that requests never wait for the output. Under load the thread writes
 //! the lines in batches, so that requests do not wake it for each line.
 
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant, SystemTime};
 
-use pingora::http::HMap;
-use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
 use wormway_core::config::{
     AccessLogFormat, AccessLogSettings, HeaderName, LogField, LogLine, Name, Part,
 };
 use wormway_core::time::{Fraction, LogTime};
-
-use crate::upstream::display;
 
 /// Lines that may wait for the writer; more are dropped and counted.
 const QUEUE: usize = 8192;
@@ -85,13 +81,16 @@ impl LoggedHeaders {
     }
 }
 
-/// Returns the first value of each of `names` in `headers`.
-fn values(names: &[HeaderName], headers: Option<&HMap>) -> Box<[Option<String>]> {
-    let value = |name: &HeaderName| {
-        let value = headers?.get(name.as_str())?;
-        Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
+/// Returns what `value` finds for each of `names`.
+fn values<'a>(
+    names: &[HeaderName],
+    value: impl Fn(&str) -> Option<&'a [u8]>,
+) -> Box<[Option<String>]> {
+    let text = |name: &HeaderName| {
+        let value = value(name.as_str())?;
+        Some(String::from_utf8_lossy(value).into_owned())
     };
-    names.iter().map(value).collect()
+    names.iter().map(text).collect()
 }
 
 /// What the writer takes from the queue.
@@ -136,14 +135,22 @@ impl AccessLog {
         })
     }
 
-    /// Returns the values that lines hold of the header of a request.
-    pub(crate) fn request_headers(&self, headers: &HMap) -> Box<[Option<String>]> {
-        values(&self.headers.request, Some(headers))
+    /// Returns the headers of a request that lines hold, for [`Record::request_headers`]:
+    /// `value` finds the first value of a header by its name.
+    pub fn request_headers<'a>(
+        &self,
+        value: impl Fn(&str) -> Option<&'a [u8]>,
+    ) -> Box<[Option<String>]> {
+        values(&self.headers.request, value)
     }
 
-    /// Returns the values that lines hold of the header of a response, if there was one.
-    pub(crate) fn response_headers(&self, headers: Option<&HMap>) -> Box<[Option<String>]> {
-        values(&self.headers.response, headers)
+    /// Returns the headers of a response that lines hold, for [`Record::response_headers`]:
+    /// `value` finds the first value of a header by its name.
+    pub fn response_headers<'a>(
+        &self,
+        value: impl Fn(&str) -> Option<&'a [u8]>,
+    ) -> Box<[Option<String>]> {
+        values(&self.headers.response, value)
     }
 
     /// Opens the file again, for example after logrotate moved it, within a second. Lines go to
@@ -153,7 +160,7 @@ impl AccessLog {
     }
 
     /// Hands `record` to the writer, or drops and counts it when the writer is behind.
-    pub(crate) fn write(&self, record: Record) {
+    pub fn write(&self, record: Record) {
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
             self.queue.try_send(Entry::Line(record))
         {
@@ -182,58 +189,79 @@ impl AccessLog {
     }
 }
 
-/// What the access log keeps of a request.
-pub(crate) struct Record {
+/// A server that a request or a connection went to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    /// An address.
+    Ip(SocketAddr),
+    /// The path of a Unix socket.
+    Unix(PathBuf),
+}
+
+impl std::fmt::Display for Endpoint {
+    /// Writes the address the way the configuration does.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ip(address) => address.fmt(f),
+            Self::Unix(path) => write!(f, "unix:{}", path.display()),
+        }
+    }
+}
+
+/// What the access log keeps of a request, or of a connection that is passed on without looking
+/// into it: such a connection counts as one request, and a proxy logs the destination that its
+/// client asked for as `CONNECT host:port`, with the status that says how that went.
+pub struct Record {
     /// When the request ended.
-    pub(crate) time: SystemTime,
+    pub time: SystemTime,
     /// Address of the client.
-    pub(crate) client_ip: Option<IpAddr>,
+    pub client_ip: Option<IpAddr>,
     /// Port of the client, unless a header told its address.
-    pub(crate) client_port: Option<u16>,
+    pub client_port: Option<u16>,
     /// The trusted proxy that sent the request for the client, if one did.
-    pub(crate) proxy_ip: Option<IpAddr>,
-    /// The method.
-    pub(crate) method: String,
+    pub proxy_ip: Option<IpAddr>,
+    /// The method, if there is one.
+    pub method: Option<String>,
     /// The host, from the `Host` header or the request target.
-    pub(crate) host: Option<String>,
-    /// The path and the query, as sent.
-    pub(crate) uri: String,
-    /// The HTTP version, such as `HTTP/1.1`.
-    pub(crate) protocol: &'static str,
+    pub host: Option<String>,
+    /// The path and the query as sent, or the destination that a proxy was asked for.
+    pub uri: Option<String>,
+    /// The protocol, such as `HTTP/1.1` or `TCP`.
+    pub protocol: &'static str,
     /// The status of the response, 499 when the client left before any.
-    pub(crate) status: u16,
-    /// Bytes of the request body.
-    pub(crate) request_bytes: usize,
-    /// Bytes of the response body.
-    pub(crate) response_bytes: usize,
+    pub status: u16,
+    /// Bytes of the request body, or those from the client.
+    pub request_bytes: u64,
+    /// Bytes of the response body, or those to the client.
+    pub response_bytes: u64,
     /// From the request header to the end of the response.
-    pub(crate) duration: Duration,
+    pub duration: Duration,
     /// The listener.
-    pub(crate) listener: Name,
+    pub listener: Name,
     /// The route, if one matched.
-    pub(crate) route: Option<Name>,
+    pub route: Option<Name>,
     /// The upstream of the route, if it has one.
-    pub(crate) upstream: Option<Name>,
+    pub upstream: Option<Name>,
     /// The last target the request went to.
-    pub(crate) target: Option<PeerAddr>,
+    pub target: Option<Endpoint>,
     /// From choosing the first target to the response header of the last one.
-    pub(crate) upstream_duration: Option<Duration>,
+    pub upstream_duration: Option<Duration>,
     /// The consumer that the authentication of the route found.
-    pub(crate) consumer: Option<String>,
+    pub consumer: Option<String>,
     /// The request ID, as sent to the upstream in `X-Request-Id`.
-    pub(crate) request_id: String,
+    pub request_id: Option<String>,
     /// The `User-Agent` header.
-    pub(crate) user_agent: Option<String>,
+    pub user_agent: Option<String>,
     /// The `Referer` header.
-    pub(crate) referer: Option<String>,
+    pub referer: Option<String>,
     /// The TLS version, such as `TLSv1.3`, for requests over TLS.
-    pub(crate) tls: Option<String>,
+    pub tls: Option<String>,
     /// Why the request failed, if it did.
-    pub(crate) error: Option<String>,
+    pub error: Option<String>,
     /// The headers of the request that the lines hold.
-    pub(crate) request_headers: Box<[Option<String>]>,
+    pub request_headers: Box<[Option<String>]>,
     /// The headers of the response that the lines hold.
-    pub(crate) response_headers: Box<[Option<String>]>,
+    pub response_headers: Box<[Option<String>]>,
 }
 
 impl Record {
@@ -255,9 +283,9 @@ impl Record {
             "proxy_ip",
             self.proxy_ip.map(|ip| ip.to_string()).as_deref(),
         );
-        object.string("method", Some(&self.method));
+        object.string("method", self.method.as_deref());
         object.string("host", self.host.as_deref());
-        object.string("uri", Some(&self.uri));
+        object.string("uri", self.uri.as_deref());
         object.string("protocol", Some(self.protocol));
         object.number("status", Some(self.status));
         object.number("request_bytes", Some(self.request_bytes));
@@ -266,10 +294,13 @@ impl Record {
         object.string("listener", Some(self.listener.as_str()));
         object.string("route", self.route.as_ref().map(Name::as_str));
         object.string("upstream", self.upstream.as_ref().map(Name::as_str));
-        object.string("target", self.target.as_ref().map(display).as_deref());
+        object.string(
+            "target",
+            self.target.as_ref().map(Endpoint::to_string).as_deref(),
+        );
         object.seconds("upstream_duration", self.upstream_duration);
         object.string("consumer", self.consumer.as_deref());
-        object.string("request_id", Some(&self.request_id));
+        object.string("request_id", self.request_id.as_deref());
         object.string("user_agent", self.user_agent.as_deref());
         object.string("referer", self.referer.as_deref());
         object.string("tls", self.tls.as_deref());
@@ -315,9 +346,9 @@ impl Record {
                 LogField::ClientIp => push_value(line, self.client_ip),
                 LogField::ClientPort => push_value(line, self.client_port),
                 LogField::ProxyIp => push_value(line, self.proxy_ip),
-                LogField::Method => push_escaped(line, &self.method),
+                LogField::Method => push_text(line, self.method.as_deref()),
                 LogField::Host => push_text(line, self.host.as_deref()),
-                LogField::Uri => push_escaped(line, &self.uri),
+                LogField::Uri => push_text(line, self.uri.as_deref()),
                 LogField::Protocol => line.push_str(self.protocol),
                 LogField::Status => push_value(line, Some(self.status)),
                 LogField::RequestBytes => push_value(line, Some(self.request_bytes)),
@@ -327,11 +358,12 @@ impl Record {
                 LogField::Route => push_text(line, self.route.as_ref().map(Name::as_str)),
                 LogField::Upstream => push_text(line, self.upstream.as_ref().map(Name::as_str)),
                 LogField::Target => {
-                    push_text(line, self.target.as_ref().map(display).as_deref());
+                    let target = self.target.as_ref().map(Endpoint::to_string);
+                    push_text(line, target.as_deref());
                 }
                 LogField::UpstreamDuration => push_seconds(line, self.upstream_duration),
                 LogField::Consumer => push_text(line, self.consumer.as_deref()),
-                LogField::RequestId => line.push_str(&self.request_id),
+                LogField::RequestId => push_text(line, self.request_id.as_deref()),
                 LogField::UserAgent => push_text(line, self.user_agent.as_deref()),
                 LogField::Referer => push_text(line, self.referer.as_deref()),
                 LogField::Tls => push_text(line, self.tls.as_deref()),
@@ -359,9 +391,9 @@ impl Record {
         line.push_str(" [");
         let _ = time.write_common_log(line, self.time);
         line.push_str("] \"");
-        push_escaped(line, &self.method);
+        push_text(line, self.method.as_deref());
         line.push(' ');
-        push_escaped(line, &self.uri);
+        push_text(line, self.uri.as_deref());
         let _ = write!(
             line,
             " {}\" {} {} \"",
@@ -687,9 +719,9 @@ mod tests {
             client_ip: Some("::1".parse().unwrap()),
             client_port: Some(52000),
             proxy_ip: Some("10.0.0.9".parse().unwrap()),
-            method: "GET".to_owned(),
+            method: Some("GET".to_owned()),
             host: Some("api.local".to_owned()),
-            uri: "/v1/users?q=a b".to_owned(),
+            uri: Some("/v1/users?q=a b".to_owned()),
             protocol: "HTTP/1.1",
             status: 200,
             request_bytes: 0,
@@ -698,10 +730,10 @@ mod tests {
             listener: "web".parse().unwrap(),
             route: Some("api".parse().unwrap()),
             upstream: Some("app".parse().unwrap()),
-            target: Some(PeerAddr::Inet("10.0.0.1:80".parse().unwrap())),
+            target: Some(Endpoint::Ip("10.0.0.1:80".parse().unwrap())),
             upstream_duration: Some(Duration::from_micros(1_200)),
             consumer: Some("alice".to_owned()),
-            request_id: "0123abcd".to_owned(),
+            request_id: Some("0123abcd".to_owned()),
             user_agent: Some("say \"hi\"\t\\ é".to_owned()),
             referer: None,
             tls: Some("TLSv1.3".to_owned()),
@@ -737,11 +769,10 @@ mod tests {
     #[test]
     fn adds_headers_to_json_lines() {
         let headers = headers("json", &["X-Tenant", "X-None"], &["Age"]);
-        let mut request = HMap::new();
-        request.insert("x-tenant", "acme \"inc\"".parse().unwrap());
+        let tenant = |name: &str| (name == "X-Tenant").then_some(&b"acme \"inc\""[..]);
         let record = Record {
-            request_headers: values(&headers.request, Some(&request)),
-            response_headers: values(&headers.response, None),
+            request_headers: values(&headers.request, tenant),
+            response_headers: values(&headers.response, |_| None),
             ..record()
         };
         let mut line = String::new();
@@ -757,12 +788,14 @@ mod tests {
         let format = "{time} {client_ip}:{client_port} {proxy_ip} \"{method} {uri} {protocol}\" {status} {request_bytes}/{response_bytes} {duration} {listener}/{route}/{upstream}/{target} {upstream_duration} {consumer} {request_id} \"{user_agent}\" {referer} {tls} {error} {response_header.Age} {header.B} {header.A} {host}";
         let headers = headers(format, &[], &[]);
         assert_eq!((headers.request.len(), headers.response.len()), (2, 1));
-        let mut request = HMap::new();
-        request.insert("a", "1".parse().unwrap());
-        request.insert("b", "x y\"".parse().unwrap());
+        let found = |name: &str| match name {
+            "A" => Some(&b"1"[..]),
+            "B" => Some(&b"x y\""[..]),
+            _ => None,
+        };
         let record = Record {
-            request_headers: values(&headers.request, Some(&request)),
-            response_headers: values(&headers.response, Some(&request)),
+            request_headers: values(&headers.request, found),
+            response_headers: values(&headers.response, found),
             ..record()
         };
         let AccessLogFormat::Line(format) = format.parse().unwrap() else {

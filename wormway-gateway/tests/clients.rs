@@ -17,8 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use wormway_core::config::{AccessLogFormat, AccessLogSettings};
 use wormway_core::time::LogTime;
-use wormway_gateway::AccessLog;
-use wormway_runtime::Server;
+use wormway_runtime::{AccessLog, Server};
 
 use crate::common::{addr, serve, start_logged};
 
