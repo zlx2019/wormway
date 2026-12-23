@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next"
 import {
   AccessSettings,
   Choice,
+  ErrorPagesSetting,
   Group,
   LinesSetting,
   NamesSetting,
@@ -122,6 +123,17 @@ export function RouteForm() {
           label={t("routes.maxBody")}
           hint={t("routes.maxBodyHint")}
           placeholder="10MiB"
+        />
+      </Group>
+      <Group title={t("routes.errors")}>
+        <ErrorPagesSetting
+          path="error_pages"
+          hint={t("routes.errorPagesHint")}
+        />
+        <SwitchSetting
+          path="intercept_errors"
+          label={t("routes.intercept")}
+          hint={t("routes.interceptHint")}
         />
       </Group>
       <SwitchSetting

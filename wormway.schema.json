@@ -550,6 +550,16 @@
             "null"
           ]
         },
+        "error_pages": {
+          "additionalProperties": false,
+          "description": "Files to send with the errors that Wormway answers with, such as\n`{ 404 = \"errors/404.html\", 5xx = \"errors/50x.html\" }`, relative to the configuration\nfile; those of the route come first. Without one, a plain page for browsers, JSON or a\nline of text for others.",
+          "patternProperties": {
+            "^([45][0-9][0-9]|[45]xx)$": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
         "h2c": {
           "description": "Accept HTTP/2 without TLS from clients that start with it (prior knowledge), next to\nHTTP/1.1. Only for listeners without TLS: those agree on HTTP/2 during the handshake\n(ALPN). Default: `false`.",
           "type": [
@@ -1107,6 +1117,16 @@
             "null"
           ]
         },
+        "error_pages": {
+          "additionalProperties": false,
+          "description": "Files to send with the errors that Wormway answers with, such as\n`{ 404 = \"errors/404.html\", 5xx = \"errors/50x.html\" }`, relative to the configuration\nfile, before those of the listener.",
+          "patternProperties": {
+            "^([45][0-9][0-9]|[45]xx)$": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
         "files": {
           "anyOf": [
             {
@@ -1117,6 +1137,13 @@
             }
           ],
           "description": "Files from a directory to answer the requests with, such as\n`{ root = \"dist\", fallback = \"/index.html\" }`."
+        },
+        "intercept_errors": {
+          "description": "Send the error page for a status, of the route or of the listener, in place of what the\nupstream answers with that status too. Statuses without a page stay as they are.\nDefault: `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "listeners": {
           "description": "HTTP listeners whose requests the route sees. Without it, every HTTP listener.",

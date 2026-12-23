@@ -97,6 +97,12 @@ request_headers = { remove = ["X-Debug"], set = { "X-Env" = "prod" }, add = { "X
 response_headers = { set = { "Strict-Transport-Security" = "max-age=63072000" } }
 compress = true                          # gzip, br or zstd, the first the client accepts
 timeouts = { read = "5m" }               # read and write, in place of those of the upstream
+# Files to send with the errors that Wormway answers with, by status or class, relative to this
+# file; listeners take them too, as http = { error_pages = { ... } }, for every route without its
+# own. Without one: a plain page, JSON or a line of text, as the client accepts. With
+# intercept_errors they also take the place of the errors of the upstream.
+# error_pages = { 404 = "errors/404.html", 5xx = "errors/50x.html" }
+intercept_errors = false                 # default
 # Each client may send 100 requests at once and gets them back evenly over the second; more get
 # 429 with Retry-After. key: "client_ip" (default), "route" (all together), { header = "X-Tenant" },
 # or "consumer", which counts after auth.

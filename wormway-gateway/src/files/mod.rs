@@ -24,6 +24,7 @@ use wormway_core::config::{Config, Files, Issue, Name};
 use wormway_core::routing::{encode_path, normalize_path};
 
 use self::lookup::{Body, Found, Reply};
+pub(crate) use self::mime::content_type;
 use self::request::Ask;
 use crate::compress;
 use crate::route::CompiledRoute;
@@ -192,16 +193,37 @@ fn canonical(path: &Path) -> PathBuf {
     }
 }
 
-/// Answers the request of `session` with a file of `files`, the files of `route`.
+/// An error to answer a request with, when there is no file to send.
+pub(crate) struct Refusal {
+    /// 403, 404, 405 or 500.
+    pub(crate) status: u16,
+    /// A header that goes with it.
+    pub(crate) header: Option<(&'static str, HeaderValue)>,
+}
+
+impl Refusal {
+    /// An error with `status` and no more to say.
+    fn new(status: u16) -> Option<Self> {
+        Some(Self {
+            status,
+            header: None,
+        })
+    }
+}
+
+/// Answers the request of `session` with a file of `files`, the files of `route`, or returns the
+/// error to answer it with.
 pub(crate) async fn serve(
     session: &mut Session,
     route: &CompiledRoute,
     files: &Arc<FileServer>,
-) -> pingora::Result<()> {
+) -> pingora::Result<Option<Refusal>> {
     let request = session.req_header();
     if request.method != Method::GET && request.method != Method::HEAD {
-        let allow = ("Allow", HeaderValue::from_static("GET, HEAD"));
-        return answer(session, route, 405, Some(allow)).await;
+        return Ok(Some(Refusal {
+            status: 405,
+            header: Some(("Allow", HeaderValue::from_static("GET, HEAD"))),
+        }));
     }
     let ask = Ask::new(request, route.rewrite.as_ref(), files.precompressed);
     let server = files.clone();
@@ -211,12 +233,9 @@ pub(crate) async fn serve(
             Error::because(ErrorType::InternalError, "the file lookup failed", error)
         })?;
     match found {
-        Found::Reply(reply) => send(session, route, reply).await,
-        Found::Directory => {
-            let location = directory_location(session.req_header())?;
-            answer(session, route, 301, Some(("Location", location))).await
-        }
-        Found::Nothing => answer(session, route, 404, None).await,
+        Found::Reply(reply) => send(session, route, reply).await?,
+        Found::Directory => redirect(session, route).await?,
+        Found::Nothing => return Ok(Refusal::new(404)),
         Found::Failed(error, path) => {
             tracing::warn!(
                 route = %route.name,
@@ -228,9 +247,23 @@ pub(crate) async fn serve(
             } else {
                 500
             };
-            answer(session, route, status, None).await
+            return Ok(Refusal::new(status));
         }
     }
+    Ok(None)
+}
+
+/// Sends the client that named a directory without `/` at the end to the path with it, with the
+/// response headers of `route`.
+async fn redirect(session: &mut Session, route: &CompiledRoute) -> pingora::Result<()> {
+    let location = directory_location(session.req_header())?;
+    let mut response = ResponseHeader::build(301, Some(3))?;
+    response.insert_header("Location", location)?;
+    response.insert_header("Content-Length", "0")?;
+    route.response_headers.apply(&mut response)?;
+    session
+        .write_response_header(Box::new(response), true)
+        .await
 }
 
 /// Returns where to send the client for a directory named without `/` at the end: the path of
@@ -300,31 +333,9 @@ async fn stream(
     Ok(())
 }
 
-/// Answers with `status`, no content, `header` if any, and the response headers of `route` if
-/// the status takes them.
-async fn answer(
-    session: &mut Session,
-    route: &CompiledRoute,
-    status: u16,
-    header: Option<(&'static str, HeaderValue)>,
-) -> pingora::Result<()> {
-    let mut response = ResponseHeader::build(status, Some(3))?;
-    response.insert_header("Content-Length", "0")?;
-    if let Some((name, value)) = header {
-        response.insert_header(name, value)?;
-    }
-    if takes_route_headers(status) {
-        route.response_headers.apply(&mut response)?;
-    }
-    session
-        .write_response_header(Box::new(response), true)
-        .await
-}
-
-/// Whether a response of a route with files gets the response headers of the route: a file,
-/// part of one, the news that the client has it already, or the redirect of a directory, as
-/// with `add_header` of Nginx. Errors go without them, so that a cache time set for the files
-/// does not keep a 404 in browsers and caches.
+/// Whether a response with a file gets the response headers of the route: a file, part of one,
+/// or the news that the client has it already, as with `add_header` of Nginx. Errors go without
+/// them, so that a cache time set for the files does not keep a 404 in browsers and caches.
 fn takes_route_headers(status: u16) -> bool {
-    matches!(status, 200 | 206 | 301 | 304)
+    matches!(status, 200 | 206 | 304)
 }

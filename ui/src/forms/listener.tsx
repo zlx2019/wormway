@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next"
 
 import {
   AccessSettings,
+  ErrorPagesSetting,
   Group,
   LinesSetting,
   NumberSetting,
@@ -110,6 +111,10 @@ export function ListenerForm() {
           path="http.h2c"
           label={t("listeners.h2c")}
           hint={t("listeners.h2cHint")}
+        />
+        <ErrorPagesSetting
+          path="http.error_pages"
+          hint={t("listeners.errorPagesHint")}
         />
       </Group>
     </FieldGroup>

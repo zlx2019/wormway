@@ -10,7 +10,7 @@ const UNKNOWN: &str = "application/octet-stream";
 const LONGEST: usize = 11;
 
 /// Returns the media type of the file at `path`, from its extension, whatever its case.
-pub(super) fn content_type(path: &Path) -> &'static str {
+pub(crate) fn content_type(path: &Path) -> &'static str {
     let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
         return UNKNOWN;
     };

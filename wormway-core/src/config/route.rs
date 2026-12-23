@@ -10,8 +10,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::http::is_header_value;
 use super::{
-    AccessRules, Action, ByteSize, Files, HeaderName, HeaderRules, Method, Name, RateLimit,
-    Redirect, Respond, Rewrite, RouteAuth, RouteTimeouts,
+    AccessRules, Action, ByteSize, ErrorPages, Files, HeaderName, HeaderRules, Method, Name,
+    RateLimit, Redirect, Respond, Rewrite, RouteAuth, RouteTimeouts,
 };
 
 /// A rule of the HTTP listeners: the requests it matches go to its upstream, or get a redirect,
@@ -79,6 +79,16 @@ pub struct Route {
     /// Default: `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_log: Option<bool>,
+    /// Files to send with the errors that Wormway answers with, such as
+    /// `{ 404 = "errors/404.html", 5xx = "errors/50x.html" }`, relative to the configuration
+    /// file, before those of the listener.
+    #[serde(default, skip_serializing_if = "ErrorPages::is_empty")]
+    pub error_pages: ErrorPages,
+    /// Send the error page for a status, of the route or of the listener, in place of what the
+    /// upstream answers with that status too. Statuses without a page stay as they are.
+    /// Default: `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intercept_errors: Option<bool>,
     /// Time limits of the requests to the upstream, in place of those of the upstream, such as
     /// `{ read = "5m" }` for slow reports.
     #[serde(default, skip_serializing_if = "RouteTimeouts::is_default")]
@@ -120,6 +130,11 @@ impl Route {
     /// Whether responses are compressed.
     pub fn compress(&self) -> bool {
         self.compress.unwrap_or(false)
+    }
+
+    /// Whether error pages take the place of the errors of the upstream.
+    pub fn intercept_errors(&self) -> bool {
+        self.intercept_errors.unwrap_or(false)
     }
 
     /// Whether the requests go to the access log.

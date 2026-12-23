@@ -22,6 +22,7 @@ use wormway_tls::Challenges;
 use crate::access_log::{AccessLog, Record};
 use crate::client::{Client, Clients};
 use crate::compress;
+use crate::errors::{self, Page};
 use crate::files;
 use crate::headers::{self, HeaderEdits, RequestId};
 use crate::limit::{self, Key};
@@ -97,6 +98,10 @@ pub(crate) struct RequestContext {
     turned_away: Option<&'static str>,
     /// The consumer that the authentication of the route found.
     consumer: Option<String>,
+    /// The error page to send in place of the content of the upstream.
+    replacement: Option<Bytes>,
+    /// Whether the error of the upstream gives way to an error page that `fail_to_proxy` sends.
+    intercepted: bool,
 }
 
 impl Proxy {
@@ -167,6 +172,8 @@ impl ProxyHttp for Proxy {
             body_bytes: 0,
             turned_away: None,
             consumer: None,
+            replacement: None,
+            intercepted: false,
         }
     }
 
@@ -214,7 +221,7 @@ impl ProxyHttp for Proxy {
             return Ok(true);
         }
         let Some(route) = ctx.route.clone() else {
-            session.respond_error(404).await?;
+            self.answer_error(session, ctx, 404, Vec::new()).await?;
             return Ok(true);
         };
         if let Some(rejection) = admit(session, ctx, &route).await {
@@ -226,14 +233,25 @@ impl ProxyHttp for Proxy {
                 "request turned away: {}",
                 rejection.reason()
             );
-            turn_away(session, &rejection, &route).await?;
+            let headers = rejection_headers(&rejection, &route);
+            self.answer_error(session, ctx, rejection.status(), headers)
+                .await?;
             return Ok(true);
         }
         match &route.handler {
             Handler::Upstream(_) => return Ok(false),
-            Handler::Redirect(target) => redirect(session, target, &route.response_headers).await?,
+            Handler::Redirect(target) => match location(session.req_header(), target) {
+                Some(to) => redirect(session, target, to, &route.response_headers).await?,
+                None => self.answer_error(session, ctx, 400, Vec::new()).await?,
+            },
             Handler::Respond(fixed) => respond(session, fixed, &route.response_headers).await?,
-            Handler::Files(files) => files::serve(session, &route, files).await?,
+            Handler::Files(files) => {
+                if let Some(refusal) = files::serve(session, &route, files).await? {
+                    let headers = refusal.header.into_iter().collect();
+                    self.answer_error(session, ctx, refusal.status, headers)
+                        .await?;
+                }
+            }
         }
         Ok(true)
     }
@@ -347,6 +365,10 @@ impl ProxyHttp for Proxy {
         ctx: &mut RequestContext,
         client_reused: bool,
     ) -> Box<Error> {
+        if ctx.intercepted {
+            // Not a failure: the error page is the answer.
+            return e;
+        }
         let mut e = e.more_context(format!("Peer: {peer}"));
         let stale = client_reused && e.retry == RetryType::ReusedOnly;
         let reset = !client_reused && !ctx.answered && dropped(&e);
@@ -375,16 +397,19 @@ impl ProxyHttp for Proxy {
     }
 
     /// Answers a request that could not be proxied: 504 when the upstream ran out of time, 502
-    /// for its other failures, as Nginx does.
+    /// for its other failures, as Nginx does. The connection closes after it, since the request
+    /// may not have been read to its end.
     async fn fail_to_proxy(
         &self,
         session: &mut Session,
         e: &Error,
-        _ctx: &mut RequestContext,
+        ctx: &mut RequestContext,
     ) -> FailToProxy {
         let code = error_status(e);
+        session.set_keepalive(None);
         if code > 0
-            && let Err(error) = session.respond_error(code).await
+            && !answered(session)
+            && let Err(error) = self.answer_error(session, ctx, code, Vec::new()).await
         {
             tracing::debug!("cannot send the error response: {error}");
         }
@@ -396,10 +421,11 @@ impl ProxyHttp for Proxy {
 
     /// Notes that the target answered, for the passive health checks as well, unless with an
     /// interim response. `101 Switching Protocols` is the last response of an upgraded
-    /// connection, not an interim one.
+    /// connection, not an interim one. An error that an error page takes the place of ends the
+    /// exchange here if [`Proxy::response_body_filter`] cannot put the page in.
     async fn upstream_response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut RequestContext,
     ) -> pingora::Result<()> {
@@ -412,6 +438,15 @@ impl ProxyHttp for Proxy {
                 && let Some(upstream) = route.upstream()
             {
                 upstream.runtime.passed(target, sent);
+            }
+            if self.replacement_page(ctx, status.as_u16()).is_some()
+                && !content_follows(session, upstream_response)
+            {
+                ctx.intercepted = true;
+                return Err(Error::explain(
+                    HTTPStatus(status.as_u16()),
+                    "replaced by an error page",
+                ));
             }
         }
         Ok(())
@@ -431,6 +466,7 @@ impl ProxyHttp for Proxy {
     ) {
         let status = response_status(session);
         let duration = ctx.started.elapsed();
+        let error = error.filter(|_| !ctx.intercepted);
         if let Some(error) = error {
             self.log_failure(error, ctx, status);
         }
@@ -510,8 +546,9 @@ impl ProxyHttp for Proxy {
         route.request_headers.apply(upstream_request)
     }
 
-    /// Asks the client to close the connection when the listener drains, leaves streams and
-    /// partial content uncompressed, and changes the headers as the route asks.
+    /// Asks the client to close the connection when the listener drains, puts the error page of
+    /// the route in place of an error of the upstream, leaves streams and partial content
+    /// uncompressed, and changes the headers as the route asks.
     async fn response_filter(
         &self,
         session: &mut Session,
@@ -526,6 +563,10 @@ impl ProxyHttp for Proxy {
         if response.version < Version::HTTP_11 {
             response.set_version(Version::HTTP_11);
         }
+        if let Some(page) = self.replacement_page(ctx, response.status.as_u16()) {
+            errors::replace_content(response, page)?;
+            ctx.replacement = Some(page.body.clone());
+        }
         let Some(route) = &ctx.route else {
             return Ok(());
         };
@@ -534,9 +575,75 @@ impl ProxyHttp for Proxy {
         }
         route.response_headers.apply(response)
     }
+
+    /// Sends the error page that takes the place of the content of the upstream, once that has
+    /// arrived in full, so that the connection to the upstream can be used again.
+    async fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut RequestContext,
+    ) -> pingora::Result<Option<Duration>> {
+        if ctx.replacement.is_some() {
+            *body = ctx.replacement.take_if(|_| end_of_stream);
+        }
+        Ok(None)
+    }
 }
 
 impl Proxy {
+    /// Answers the request with `status`, an error, and `headers`: with the page that its route
+    /// or the listener sets for the status, or a plain one. The header changes of the route
+    /// apply, such as the CORS headers that let browsers read the answer, except on routes with
+    /// files, whose changes are for the files.
+    async fn answer_error(
+        &self,
+        session: &mut Session,
+        ctx: &RequestContext,
+        status: u16,
+        headers: Vec<(&'static str, HeaderValue)>,
+    ) -> pingora::Result<()> {
+        let answer = errors::Answer {
+            status,
+            page: self.error_page(ctx, status),
+            id: &ctx.request_id,
+        };
+        let (mut response, body) = answer.build(session.req_header())?;
+        for (name, value) in headers {
+            response.append_header(name, value)?;
+        }
+        if let Some(route) = &ctx.route
+            && !matches!(route.handler, Handler::Files(_))
+        {
+            route.response_headers.apply(&mut response)?;
+        }
+        errors::send(session, response, body).await
+    }
+
+    /// Returns the error page for `status`: that of the route of the request, or else that of
+    /// the listener.
+    fn error_page<'a>(&self, ctx: &'a RequestContext, status: u16) -> Option<&'a Page> {
+        ctx.route
+            .as_ref()
+            .and_then(|route| route.error_pages.get(status))
+            .or_else(|| {
+                ctx.snapshot
+                    .error_pages(self.listener.as_str())?
+                    .get(status)
+            })
+            .map(|page| &**page)
+    }
+
+    /// Returns the error page that takes the place of a response of the upstream with `status`,
+    /// if the route asks for that and there is one.
+    fn replacement_page<'a>(&self, ctx: &'a RequestContext, status: u16) -> Option<&'a Page> {
+        ctx.route
+            .as_ref()
+            .filter(|route| route.intercept_errors && status >= 400)?;
+        self.error_page(ctx, status)
+    }
+
     /// Picks another target for a request whose new connection was closed or reset before the
     /// response header with `e`, if the upstream has `retry_on_reset` and retries and targets
     /// left. Counts the failed attempt in the metrics then, since the request goes on.
@@ -695,20 +802,20 @@ fn protocol(version: Version) -> &'static str {
     }
 }
 
-/// Answers with the redirect of `target`, or with 400 if the target needs a host name and the
-/// request has no usable one.
+/// Returns where `target` sends `request`, or `None` if it needs a host name and the request
+/// has no usable one.
+fn location(request: &RequestHeader, target: &RedirectTarget) -> Option<HeaderValue> {
+    let location = target.location(request_host(request), request_target(request))?;
+    HeaderValue::from_bytes(&location).ok()
+}
+
+/// Answers with the redirect of `target` to `location`.
 async fn redirect(
     session: &mut Session,
     target: &RedirectTarget,
+    location: HeaderValue,
     response_headers: &HeaderEdits,
 ) -> pingora::Result<()> {
-    let request = session.req_header();
-    let location = target
-        .location(request_host(request), request_target(request))
-        .and_then(|location| HeaderValue::from_bytes(&location).ok());
-    let Some(location) = location else {
-        return session.respond_error(400).await;
-    };
     let mut response = ResponseHeader::build(target.status, Some(3))?;
     response.insert_header("Location", location)?;
     response.insert_header("Content-Length", "0")?;
@@ -857,36 +964,45 @@ fn limit_rate(
     Some(Rejection::Limited(wait))
 }
 
-/// Answers a request that the limits or the authentication of `route` turn away, with the
-/// header changes of the route, such as the CORS headers that let browsers read the answer,
-/// unless the route answers with files, and with the ways to authenticate when credentials are
-/// missing or wrong. Pingora closes the connection afterwards if the request body is still
-/// coming, rather than reading it.
-async fn turn_away(
-    session: &mut Session,
+/// Returns the headers that go with `rejection` on `route`: how long to wait after too many
+/// requests, and the ways to authenticate when credentials are missing or wrong.
+fn rejection_headers(
     rejection: &Rejection,
     route: &CompiledRoute,
-) -> pingora::Result<()> {
-    let mut response = ResponseHeader::build(rejection.status(), Some(4))?;
-    response.insert_header("Content-Length", "0")?;
+) -> Vec<(&'static str, HeaderValue)> {
     match rejection {
         Rejection::Limited(wait) => {
-            response.insert_header("Retry-After", limit::retry_after(*wait).to_string())?;
+            vec![("Retry-After", HeaderValue::from(limit::retry_after(*wait)))]
         }
-        Rejection::Unauthenticated(_) => {
-            for challenge in route.auth.iter().flat_map(|auth| &auth.challenges) {
-                response.append_header("WWW-Authenticate", challenge.clone())?;
-            }
+        Rejection::Unauthenticated(_) => route
+            .auth
+            .iter()
+            .flat_map(|auth| &auth.challenges)
+            .map(|challenge| ("WWW-Authenticate", challenge.clone()))
+            .collect(),
+        Rejection::Refused | Rejection::Busy | Rejection::TooLarge | Rejection::Forbidden => {
+            Vec::new()
         }
-        Rejection::Refused | Rejection::Busy | Rejection::TooLarge | Rejection::Forbidden => {}
     }
-    // The header changes of a route with files are for its files.
-    if !matches!(route.handler, Handler::Files(_)) {
-        route.response_headers.apply(&mut response)?;
+}
+
+/// Whether the response to the request of `session` has started, other than with an interim one.
+fn answered(session: &Session) -> bool {
+    session.response_written().is_some_and(|response| {
+        !response.status.is_informational() || response.status == StatusCode::SWITCHING_PROTOCOLS
+    })
+}
+
+/// Whether [`Proxy::response_body_filter`] gets to see the end of the content of `response`, the
+/// answer of an upstream to the request of `session`, or needs not. It sees none without
+/// content, and with HTTP/2 only the header tells whether there is any, or trailers instead of
+/// an end; an exchange over HTTP/2 can end early at no cost, though.
+fn content_follows(session: &Session, response: &ResponseHeader) -> bool {
+    if session.req_header().method == Method::HEAD {
+        return true;
     }
-    session
-        .write_response_header(Box::new(response), true)
-        .await
+    let length = response.headers.get(http::header::CONTENT_LENGTH);
+    response.version != Version::HTTP_2 && length.is_none_or(|length| length != "0")
 }
 
 /// Returns what the rate limit counts the request by: the client IP address, the value of a

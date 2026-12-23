@@ -60,7 +60,7 @@ fn client() -> reqwest::Client {
 struct Answer {
     /// The status.
     status: u16,
-    /// The body: the consumer that the upstream learned.
+    /// The body: the consumer that the upstream learned; empty for errors.
     body: String,
     /// The `WWW-Authenticate` values.
     challenges: Vec<String>,
@@ -82,7 +82,11 @@ async fn get(web: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Answer {
     Answer {
         status: response.status().as_u16(),
         challenges,
-        body: response.text().await.expect("body"),
+        body: if response.status().is_success() {
+            response.text().await.expect("body")
+        } else {
+            String::new()
+        },
     }
 }
 

@@ -11,6 +11,7 @@ use wormway_core::config::{
 use wormway_core::net::AccessList;
 
 use crate::auth::{Authentication, Consumers};
+use crate::errors::ErrorPages;
 use crate::files::FileServer;
 use crate::headers::HeaderEdits;
 use crate::limit::RateLimiter;
@@ -30,6 +31,10 @@ pub(crate) struct CompiledRoute {
     pub(crate) request_headers: HeaderEdits,
     /// Changes to the headers of the responses.
     pub(crate) response_headers: HeaderEdits,
+    /// The pages sent with errors, before those of the listener.
+    pub(crate) error_pages: ErrorPages,
+    /// Whether they take the place of the errors of the upstream as well.
+    pub(crate) intercept_errors: bool,
     /// Whether responses are compressed.
     pub(crate) compress: bool,
     /// Time limits of the requests to the upstream, in place of those of the upstream.
@@ -55,6 +60,15 @@ pub(crate) struct CompiledRoute {
     metrics: Box<[RequestMetrics]>,
 }
 
+/// What a route needs from the file system.
+#[derive(Default)]
+pub(crate) struct Loaded {
+    /// Its files, if it answers with files.
+    pub(crate) files: Option<Arc<FileServer>>,
+    /// Its error pages.
+    pub(crate) error_pages: ErrorPages,
+}
+
 /// What a route does with a request.
 pub(crate) enum Handler {
     /// Forward it to this upstream.
@@ -69,8 +83,7 @@ pub(crate) enum Handler {
 
 impl CompiledRoute {
     /// Compiles route `name` of `listeners`, with its upstream from `upstreams`, its
-    /// authentication with `consumers` and its files, loaded already, if it answers with files.
-    /// It keeps the traffic and the requests in progress of `running`, the route of the same
+    /// authentication with `consumers` and what was `loaded` for it from the file system. It keeps the traffic and the requests in progress of `running`, the route of the same
     /// name in effect, and its rate limit if the settings are the same. The route passed
     /// validation, so this fails only if the validation rules miss a case.
     pub(crate) fn new(
@@ -80,7 +93,7 @@ impl CompiledRoute {
         upstreams: &BTreeMap<Name, Arc<CompiledUpstream>>,
         consumers: &Arc<Consumers>,
         running: Option<&CompiledRoute>,
-        files: Option<Arc<FileServer>>,
+        loaded: Loaded,
     ) -> Result<Self, Issue> {
         let at = |field: &str| format!("routes.{name}{field}");
         let handler = match route.action() {
@@ -96,7 +109,7 @@ impl CompiledRoute {
                     .map_err(|problem| Issue::new(at(".redirect.to"), problem))?,
             ),
             Some(Action::Respond(respond)) => Handler::Respond(FixedResponse::new(respond)),
-            Some(Action::Files(_)) => match files {
+            Some(Action::Files(_)) => match loaded.files {
                 Some(files) => Handler::Files(files),
                 None => return Err(Issue::new(at(".files"), "the files were not loaded")),
             },
@@ -127,6 +140,8 @@ impl CompiledRoute {
             rewrite: route.rewrite.clone(),
             request_headers,
             response_headers,
+            error_pages: loaded.error_pages,
+            intercept_errors: route.intercept_errors(),
             compress: route.compress(),
             timeouts: route.timeouts,
             access_log: route.access_log(),

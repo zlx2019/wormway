@@ -361,6 +361,100 @@ export function Group({
   )
 }
 
+/** The files sent with error statuses, set at `path`: a status or a class, and its file. */
+export function ErrorPagesSetting({
+  path,
+  hint,
+}: {
+  path: string
+  hint: string
+}) {
+  const { t } = useTranslation()
+  const id = useId()
+  const { value, set, messages, readOnly } = useSetting(path)
+  const [rows, setRows] = useState<[string, string][]>(() => pageRows(value))
+  const written = JSON.stringify(value ?? null)
+  // Takes changes made elsewhere, such as in the JSON tab, unless the rows say the same.
+  useEffect(() => {
+    setRows((current) =>
+      JSON.stringify(pagesOf(current) ?? null) === written
+        ? current
+        : pageRows(JSON.parse(written) as Json)
+    )
+  }, [written])
+  /** Replaces the rows and the pages they make. */
+  function replace(next: [string, string][]) {
+    setRows(next)
+    set(pagesOf(next))
+  }
+  return (
+    <Row id={id} label={t("form.errorPages")} hint={hint} messages={messages}>
+      <div id={id} className="flex flex-col gap-2">
+        {rows.map(([status, file], index) => (
+          <div
+            // biome-ignore lint/suspicious/noArrayIndexKey: rows have no identity but their place
+            key={index}
+            className="flex items-center gap-2"
+          >
+            <Input
+              value={status}
+              placeholder="404"
+              className="w-24 shrink-0 font-mono"
+              disabled={readOnly}
+              aria-label={t("form.errorStatus")}
+              onChange={(event) =>
+                replace(rows.with(index, [event.target.value, file]))
+              }
+            />
+            <Input
+              value={file}
+              placeholder="errors/404.html"
+              className="font-mono"
+              disabled={readOnly}
+              aria-label={t("form.file")}
+              onChange={(event) =>
+                replace(rows.with(index, [status, event.target.value]))
+              }
+            />
+            <Button
+              variant="ghost"
+              size="icon"
+              disabled={readOnly}
+              aria-label={t("form.remove")}
+              onClick={() => replace(rows.filter((_, i) => i !== index))}
+            >
+              <Trash2Icon />
+            </Button>
+          </div>
+        ))}
+        <Button
+          variant="outline"
+          size="sm"
+          className="w-fit"
+          disabled={readOnly}
+          onClick={() => setRows([...rows, ["", ""]])}
+        >
+          <PlusIcon />
+          {t("form.add")}
+        </Button>
+      </div>
+    </Row>
+  )
+}
+
+/** Turns the error pages of a setting into rows. */
+function pageRows(pages: Json | undefined): [string, string][] {
+  return isObject(pages)
+    ? Object.entries(pages).map(([status, file]) => [status, String(file)])
+    : []
+}
+
+/** Turns rows back into error pages; rows without a status are left out. */
+function pagesOf(rows: [string, string][]): JsonObject | undefined {
+  const named = rows.filter(([status]) => status !== "")
+  return named.length === 0 ? undefined : Object.fromEntries(named)
+}
+
 /** Which addresses a listener or a route lets through, with `hint` telling whose. */
 export function AccessSettings({ hint }: { hint: string }) {
   const { t } = useTranslation()

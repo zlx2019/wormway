@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-use super::{AccessRules, Duration, HeaderName, IpNet, Name};
+use super::{AccessRules, Duration, ErrorPages, HeaderName, IpNet, Name};
 
 /// A set of addresses served with one protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +129,12 @@ pub struct HttpSettings {
     /// last one that is not a trusted proxy. Default: `X-Forwarded-For`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ip_header: Option<HeaderName>,
+    /// Files to send with the errors that Wormway answers with, such as
+    /// `{ 404 = "errors/404.html", 5xx = "errors/50x.html" }`, relative to the configuration
+    /// file; those of the route come first. Without one, a plain page for browsers, JSON or a
+    /// line of text for others.
+    #[serde(default, skip_serializing_if = "ErrorPages::is_empty")]
+    pub error_pages: ErrorPages,
 }
 
 impl HttpSettings {

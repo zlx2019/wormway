@@ -123,6 +123,8 @@ export const en = {
     allowHint: "One IP address or network per line. Every address when empty.",
     deny: "Refuse",
     denyHint: "Refused even if they are in the list above.",
+    errorPages: "Error pages",
+    errorStatus: "Status, 4xx or 5xx",
   },
   entity: {
     new: "New",
@@ -248,6 +250,11 @@ export const en = {
       "Text-like answers with gzip, Brotli or zstd, the first that the client accepts.",
     accessLog: "Write requests to the access log",
     accessHint: "Which client addresses may use the route; the others get 403.",
+    errors: "Errors",
+    errorPagesHint:
+      "Files, relative to the configuration file, to send with the errors that Wormway answers with: by status, or 4xx and 5xx for the others.",
+    intercept: "Also in place of the errors of the upstream",
+    interceptHint: "Statuses without a page keep the answer of the upstream.",
   },
   upstreams: {
     title: "Upstreams",
@@ -354,6 +361,8 @@ export const en = {
       "The trusted proxies start every connection with a PROXY protocol header, version 1 or 2.",
     accessHint:
       "Which addresses may connect; the connections of the others are closed.",
+    errorPagesHint:
+      "Files, relative to the configuration file, to send with the errors that Wormway answers with: by status, or 4xx and 5xx for the others. Those of the route come first.",
   },
   certificates: {
     title: "Certificates",

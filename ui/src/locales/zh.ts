@@ -122,6 +122,8 @@ export const zh: Messages = {
     allowHint: "每行一个 IP 地址或网段；留空为所有地址。",
     deny: "拒绝",
     denyHint: "即使在上面的列表里也会被拒绝。",
+    errorPages: "错误页",
+    errorStatus: "状态码、4xx 或 5xx",
   },
   entity: {
     new: "新建",
@@ -236,6 +238,11 @@ export const zh: Messages = {
       "对文本类响应用 gzip、Brotli 或 zstd 压缩，取客户端接受的第一种。",
     accessLog: "写入访问日志",
     accessHint: "哪些客户端地址可以使用这条路由，其他地址返回 403。",
+    errors: "错误",
+    errorPagesHint:
+      "Wormway 自己回答错误时发送的文件，路径相对配置文件：按状态码，或用 4xx、5xx 覆盖其余的。",
+    intercept: "也替换上游返回的错误",
+    interceptHint: "没有对应错误页的状态码，仍返回上游的内容。",
   },
   upstreams: {
     title: "上游",
@@ -334,6 +341,8 @@ export const zh: Messages = {
     proxyProtocolHint:
       "受信任的代理在每个连接开头发送 PROXY protocol 头（版本 1 或 2）。",
     accessHint: "哪些地址可以连接，其他地址的连接会被关闭。",
+    errorPagesHint:
+      "Wormway 自己回答错误时发送的文件，路径相对配置文件：按状态码，或用 4xx、5xx 覆盖其余的。路由上设置的优先。",
   },
   certificates: {
     title: "证书",

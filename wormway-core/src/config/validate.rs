@@ -496,6 +496,10 @@ fn check_modifiers(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
         &route.response_headers,
         issues,
     );
+    if route.upstream.is_none() && route.intercept_errors.is_some() {
+        let at = format!("routes.{name}.intercept_errors");
+        issues.push(Issue::new(at, only_upstream));
+    }
     let timeouts = format!("routes.{name}.timeouts");
     if route.upstream.is_none() && !route.timeouts.is_default() {
         issues.push(Issue::new(&timeouts, only_upstream));
@@ -1105,6 +1109,7 @@ mod tests {
             rewrite = {}
             request_headers = { set = { "X-Env" = "prod" } }
             response_headers = { set = { "Cache-Control" = "no-store" } }
+            intercept_errors = true
             [upstreams.app]
             targets = ["127.0.0.1:9000"]
             "#,
@@ -1121,6 +1126,7 @@ mod tests {
                 "routes.moved.rewrite",
                 "routes.moved.rewrite",
                 "routes.moved.request_headers",
+                "routes.moved.intercept_errors",
             ]
         );
         assert_eq!(

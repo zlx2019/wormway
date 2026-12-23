@@ -11,10 +11,11 @@ use wormway_runtime::{BoxFuture, Engine, HealthReport, Staged, UpstreamReport};
 use wormway_tls::Certificates;
 
 use crate::auth::{Consumers, PasswordChecks};
+use crate::errors::{self, ErrorPages};
 use crate::files;
 use crate::health::UpstreamHealth;
 use crate::probe::Prober;
-use crate::route::CompiledRoute;
+use crate::route::{CompiledRoute, Loaded};
 use crate::stats::Window;
 use crate::upstream::{self, CompiledUpstream, Connect, UpstreamRuntime};
 use crate::upstream_tls::PeerTls;
@@ -28,6 +29,8 @@ const MAX_TARGETS: usize = u16::MAX as usize;
 pub(crate) struct GatewaySnapshot {
     /// The router of each HTTP listener.
     routers: HashMap<Name, Router<Arc<CompiledRoute>>>,
+    /// The error pages of each HTTP listener.
+    error_pages: HashMap<Name, ErrorPages>,
     /// Routes by name. The next compilation keeps the traffic windows and the counts of
     /// requests in progress of those it still has, and their rate limits whose settings stay
     /// the same.
@@ -49,6 +52,11 @@ impl GatewaySnapshot {
         request: &Request<'_>,
     ) -> Option<&Arc<CompiledRoute>> {
         self.routers.get(listener)?.find(request)
+    }
+
+    /// Returns the error pages of `listener`.
+    pub(crate) fn error_pages(&self, listener: &str) -> Option<&ErrorPages> {
+        self.error_pages.get(listener)
     }
 
     /// Returns the routes in name order.
@@ -127,6 +135,13 @@ impl GatewaySnapshot {
             .map(|(name, _)| name)
             .collect();
         let mut files = files::load(config, certificates.base()).await;
+        let (error_pages, mut route_pages) = match error_pages(config, certificates).await {
+            Ok(pages) => pages,
+            Err(problems) => {
+                issues.extend(problems);
+                Default::default()
+            }
+        };
         let mut routes = Vec::new();
         for (name, route) in &config.routes {
             let files = match files.remove(name).transpose() {
@@ -136,6 +151,10 @@ impl GatewaySnapshot {
                     continue;
                 }
             };
+            let loaded = Loaded {
+                files,
+                error_pages: route_pages.remove(name).unwrap_or_default(),
+            };
             let running = self.routes.get(name).map(|running| &**running);
             let listeners: Vec<&Name> = http_listeners
                 .iter()
@@ -143,7 +162,7 @@ impl GatewaySnapshot {
                 .filter(|listener| on_listener(route, listener))
                 .collect();
             let compiled = CompiledRoute::new(
-                name, route, &listeners, &upstreams, &consumers, running, files,
+                name, route, &listeners, &upstreams, &consumers, running, loaded,
             );
             match compiled {
                 Ok(compiled) => routes.push((route, Arc::new(compiled))),
@@ -169,6 +188,7 @@ impl GatewaySnapshot {
             .collect();
         Ok(Self {
             routers,
+            error_pages,
             routes,
             upstreams,
             all: self.all.clone(),
@@ -216,6 +236,57 @@ impl GatewaySnapshot {
         UpstreamRuntime::new(name, settings, health, connect)
             .await
             .map_err(|problems| target_issues(name, problems))
+    }
+}
+
+/// Error pages by the name of their listener or route.
+type PagesByName = HashMap<Name, ErrorPages>;
+
+/// Reads the error pages of the listeners and of the routes of `config`, relative to the
+/// configuration file of `certificates`.
+async fn error_pages(
+    config: &Config,
+    certificates: &Certificates,
+) -> Result<(PagesByName, PagesByName), Vec<Issue>> {
+    let listeners = config.listeners.iter().map(|(name, listener)| {
+        let at = format!("listeners.{name}.http.error_pages");
+        (name, at, &listener.http.error_pages)
+    });
+    let routes = config.routes.iter().map(|(name, route)| {
+        let at = format!("routes.{name}.error_pages");
+        (name, at, &route.error_pages)
+    });
+    let set: Vec<_> = listeners
+        .chain(routes)
+        .filter(|(_, _, pages)| !pages.is_empty())
+        .collect();
+    if set.is_empty() {
+        return Ok(Default::default());
+    }
+    let settings = set
+        .iter()
+        .map(|(_, at, pages)| (at.clone(), (*pages).clone()))
+        .collect();
+    let read = errors::load(settings, certificates.base().to_owned()).await;
+    let mut issues = Vec::new();
+    let (mut of_listeners, mut of_routes) = (PagesByName::new(), PagesByName::new());
+    for ((name, at, _), pages) in set.into_iter().zip(read) {
+        let names = if at.starts_with("listeners.") {
+            &mut of_listeners
+        } else {
+            &mut of_routes
+        };
+        match pages {
+            Ok(pages) => {
+                names.insert(name.clone(), pages);
+            }
+            Err(problems) => issues.extend(problems),
+        }
+    }
+    if issues.is_empty() {
+        Ok((of_listeners, of_routes))
+    } else {
+        Err(issues)
     }
 }
 

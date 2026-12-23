@@ -15,6 +15,7 @@ mod auth;
 mod certificate;
 mod duration;
 mod error;
+mod error_pages;
 mod http;
 mod limit;
 mod listener;
@@ -41,6 +42,7 @@ pub use auth::{
 pub use certificate::{AcmeCertificate, AcmeChallenge, Certificate, DnsProvider};
 pub use duration::{Duration, ParseDurationError};
 pub use error::{ConfigError, Issue, ParseError, Position};
+pub use error_pages::{ErrorPages, ErrorStatus, InvalidErrorStatus};
 pub use http::{
     HeaderName, HeaderValue, InvalidHeaderName, InvalidHeaderValue, InvalidMethod, Method,
 };

@@ -330,17 +330,16 @@ async fn keeps_route_headers_to_files() {
     for (method, path, headers, status, cached) in cases {
         let response = fetch(web, method, "any", path, headers).await;
         assert_eq!(response.status, status, "{method} {path}");
-        let expected = cached.then_some("max-age=60");
         assert_eq!(
-            response.header("cache-control"),
-            expected,
+            response.header("cache-control") == Some("max-age=60"),
+            cached,
             "{method} {path}"
         );
     }
     // The eighth request is over the limit.
     let limited = get(web, "any", "/index.html").await;
     assert_eq!(limited.status, 429);
-    assert_eq!(limited.header("cache-control"), None);
+    assert_eq!(limited.header("cache-control"), Some("no-store"));
 }
 
 /// Files under a segment that starts with `.` are never sent, except under `.well-known`; dot
@@ -416,7 +415,9 @@ async fn answers_paths_without_files() {
     assert_eq!(again.status, 404);
 
     let missing = get(web, "any", "/missing").await;
-    assert_eq!((missing.status, missing.body.len()), (404, 0));
+    assert_eq!(missing.status, 404);
+    let text = missing.text();
+    assert!(text.starts_with("404 Not Found\n"), "{text}");
 }
 
 /// The entity tag and the date of a file answer conditional requests with 304 or 412.
