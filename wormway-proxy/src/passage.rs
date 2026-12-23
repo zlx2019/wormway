@@ -2,20 +2,23 @@
 //! each way.
 
 use std::borrow::Cow;
-use std::future::pending;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use http::Method;
+use tokio_util::sync::CancellationToken;
 use wormway_accounts::{Account, Session};
 use wormway_core::config::{Name, Transport};
 use wormway_outbound::{Destination, Host, Outbound};
-use wormway_runtime::{Counted, Direction, Endpoint, Meter, Pass, Record};
+use wormway_runtime::{
+    CLOSED, Counted, Direction, Endpoint, Listing, Meter, OpenConnection, Pass, Record, Way,
+};
 
 use crate::refusal::Refusal;
 use crate::rules::Asked;
 use crate::service::ProxyService;
+use crate::tunnel::CONSUMER_GONE;
 
 /// A client of a proxy.
 #[derive(Clone, Copy, Debug)]
@@ -66,9 +69,11 @@ pub(crate) struct Passage {
     protocol: &'static str,
     /// What it asked for.
     pub(crate) wish: Wish,
-    /// Where it wants to go: the destination of a connection, the URL of a request.
+    /// The URL of a request.
     pub(crate) uri: Option<String>,
-    /// The host of the destination.
+    /// Where it wants to go.
+    destination: Option<String>,
+    /// The host of the destination, for the access log.
     host: Option<String>,
     /// What the access log keeps of the headers.
     pub(crate) headers: LoggedHeaders,
@@ -119,6 +124,7 @@ impl Passage {
             protocol,
             wish: Wish::Connection,
             uri: None,
+            destination: None,
             host: None,
             headers: LoggedHeaders::default(),
             consumer: None,
@@ -144,16 +150,15 @@ impl Passage {
         self.service.idle_timeout
     }
 
-    /// Notes for the access log that it is to go to `destination`.
+    /// Notes that it is to go to `destination`.
     pub(crate) fn heads_for(&mut self, destination: &Destination) {
-        if self.service.shared.access_log.is_none() {
-            return;
+        self.destination = Some(destination.to_string());
+        if self.service.shared.access_log.is_some() {
+            self.host = Some(match &destination.host {
+                Host::Name(name) => name.to_string(),
+                Host::Ip(ip) => ip.to_string(),
+            });
         }
-        self.host = Some(match &destination.host {
-            Host::Name(name) => name.to_string(),
-            Host::Ip(ip) => ip.to_string(),
-        });
-        self.uri.get_or_insert_with(|| destination.to_string());
     }
 
     /// Returns what the rules go by for a connection to `destination` that came in on
@@ -188,14 +193,37 @@ impl Passage {
                 None
             }
         };
-        Ok(self.count_for(session))
+        Ok(self.count_with(Tally::new(self.service.clone(), session)))
     }
 
-    /// Starts to count what goes through as part of `session`.
-    pub(crate) fn count_for(&mut self, session: Option<Arc<Session>>) -> Arc<Tally> {
-        let tally = Arc::new(Tally::new(self.service.clone(), session));
+    /// Has `tally` count what goes through.
+    pub(crate) fn count_with(&mut self, tally: Tally) -> Arc<Tally> {
         self.before = (0, 0);
-        self.tally.insert(tally).clone()
+        self.tally.insert(Arc::new(tally)).clone()
+    }
+
+    /// Adds it to the list of open connections for as long as the result is kept, now that it is
+    /// there.
+    pub(crate) fn list(&self) -> Option<Listing> {
+        let (tally, outbound) = (self.tally.as_ref()?, self.outbound.as_ref()?);
+        Some(self.service.shared.connections.list(OpenConnection {
+            listener: self.service.listener.clone(),
+            protocol: self.protocol,
+            transport: match self.wish {
+                Wish::Connection | Wish::Request(_) => Transport::Tcp,
+                Wish::Datagrams => Transport::Udp,
+            },
+            client: self.client.address,
+            consumer: self.consumer.clone(),
+            destination: self.destination.clone(),
+            way: Way::Proxy {
+                rule: self.rule.clone(),
+                outbound: outbound.name().clone(),
+            },
+            target: self.target.map(Endpoint::Ip),
+            counted: tally.counted.clone(),
+            end: tally.end.clone(),
+        }))
     }
 }
 
@@ -219,7 +247,7 @@ impl Drop for Passage {
             proxy_ip: self.client.proxy,
             method: Some(self.wish.as_str().to_owned()),
             host: self.host.take(),
-            uri: self.uri.take(),
+            uri: self.uri.take().or(self.destination.take()),
             protocol: self.protocol,
             status: self.status,
             request_bytes: up.saturating_sub(self.before.0),
@@ -254,22 +282,31 @@ pub(crate) struct Tally {
     /// The connection of the consumer.
     session: Option<Arc<Session>>,
     /// The bytes that went each way.
-    counted: Counted,
+    counted: Arc<Counted>,
+    /// Tells it to end.
+    end: CancellationToken,
 }
 
 impl Tally {
     /// Counts for `service`, and for the consumer with `session`.
-    pub(crate) fn new(service: Arc<ProxyService>, session: Option<Arc<Session>>) -> Self {
+    fn new(service: Arc<ProxyService>, session: Option<Arc<Session>>) -> Self {
+        let end = session.as_ref().map(|session| session.end());
         Self {
             service,
             session,
-            counted: Counted::default(),
+            counted: Arc::default(),
+            end: end.unwrap_or_default(),
         }
     }
 
-    /// Returns the connection of the consumer, for others that belong to it.
-    pub(crate) fn session(&self) -> Option<Arc<Session>> {
-        self.session.clone()
+    /// Returns one that counts a part of this, which ends together with it.
+    pub(crate) fn part(&self) -> Self {
+        Self {
+            service: self.service.clone(),
+            session: self.session.clone(),
+            counted: Arc::default(),
+            end: self.end.clone(),
+        }
     }
 
     /// Returns the bytes from the client and those to it so far.
@@ -284,11 +321,13 @@ impl Tally {
             .map(|session| session.account().name())
     }
 
-    /// Waits until the consumer may not be connected any longer, which is never without one.
-    pub(crate) async fn ended(&self) {
+    /// Waits until it has to end, and returns why: somebody has asked for it, or the consumer may
+    /// not be connected any longer.
+    pub(crate) async fn ended(&self) -> &'static str {
+        self.end.cancelled().await;
         match &self.session {
-            Some(session) => session.ended().await,
-            None => pending().await,
+            Some(session) if session.is_over() => CONSUMER_GONE,
+            _ => CLOSED,
         }
     }
 }

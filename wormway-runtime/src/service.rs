@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use wormway_core::config::{Listener, Name, Protocol};
 
+use crate::connections::Connections;
 use crate::consumers::AccountsReport;
 use crate::datagram::{DatagramClient, StartedFlow};
 use crate::engine::Engine;
@@ -96,6 +97,8 @@ pub struct Services {
     accounts: Option<Arc<dyn AccountsReport>>,
     /// Reports the traffic of the last minute, if a service counts it.
     stats: Option<Arc<dyn StatsReport>>,
+    /// The connections that services pass on.
+    connections: Connections,
 }
 
 impl Services {
@@ -137,6 +140,11 @@ impl Services {
     /// Sets the report of the traffic of the last minute, replacing any previous one.
     pub fn set_stats_report(&mut self, report: impl StatsReport) {
         self.stats = Some(Arc::new(report));
+    }
+
+    /// Returns the list of open connections, which services add those to that they pass on.
+    pub fn connections(&self) -> &Connections {
+        &self.connections
     }
 
     /// Returns the factory of `protocol`.

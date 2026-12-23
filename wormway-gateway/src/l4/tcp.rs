@@ -16,16 +16,17 @@ use pingora::lb::Backend;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
-use wormway_accounts::{Accounts, Counter};
-use wormway_core::config::{Listener, Name, Protocol};
+use tokio_util::sync::CancellationToken;
+use wormway_accounts::Counter;
+use wormway_core::config::{Listener, Name, Protocol, Transport};
 use wormway_runtime::{
-    AccessLog, BoxError, BoxFuture, Connection, Counted, Direction, End, Meter, Pass, Service,
+    BoxError, BoxFuture, CLOSED, Connection, Counted, Direction, End, Meter, Pass, Service,
     ServiceFactory, Shutdown, Stream, keep_alive, proxy_header, relay,
 };
 use wormway_tls::Certificates;
 
 use super::hello::{self, HelloError};
-use super::{CUT, Common, Ends, Outcome, Refusal, Trip, count_traffic, pick};
+use super::{CUT, Common, Ends, Outcome, Recorders, Refusal, Trip, count_traffic, pick};
 use crate::limit::Pace;
 use crate::probe::describe;
 use crate::proxy::attempt_result;
@@ -47,10 +48,8 @@ pub(crate) struct TcpListeners {
     snapshot: Arc<ArcSwap<GatewaySnapshot>>,
     /// Certificates of the listeners where TLS ends.
     certificates: Certificates,
-    /// Count what goes through.
-    accounts: Accounts,
-    /// Where every listener writes the line of each connection, if the access log is on.
-    access_log: Option<AccessLog>,
+    /// Keep track of the connections.
+    recorders: Recorders,
 }
 
 impl TcpListeners {
@@ -58,14 +57,12 @@ impl TcpListeners {
     pub(crate) fn new(
         snapshot: Arc<ArcSwap<GatewaySnapshot>>,
         certificates: Certificates,
-        accounts: Accounts,
-        access_log: Option<AccessLog>,
+        recorders: Recorders,
     ) -> Self {
         Self {
             snapshot,
             certificates,
-            accounts,
-            access_log,
+            recorders,
         }
     }
 }
@@ -83,7 +80,7 @@ impl ServiceFactory for TcpListeners {
             (_, None) => Start::Plain,
         };
         Ok(Arc::new(TcpService {
-            common: Common::new(name.clone(), &self.accounts, self.access_log.clone()),
+            common: Common::new(name.clone(), Transport::Tcp, &self.recorders),
             start,
             snapshot: self.snapshot.clone(),
         }))
@@ -140,7 +137,7 @@ struct Passing<'a> {
     /// The route, the upstream and the target.
     trip: Trip,
     /// The bytes that went each way.
-    counted: Counted,
+    counted: Arc<Counted>,
     /// When the connection came.
     started: Instant,
     /// How it went.
@@ -191,7 +188,7 @@ impl TcpService {
             common: &self.common,
             ends,
             trip: Trip::default(),
-            counted: Counted::default(),
+            counted: Arc::default(),
             started,
             outcome: Outcome {
                 status: 503,
@@ -211,9 +208,21 @@ impl TcpService {
             Ok(mut upstream) => {
                 self.common.strangers.connect();
                 passing.outcome.status = 200;
-                let Passing { trip, counted, .. } = &passing;
+                let end = CancellationToken::new();
+                let Passing {
+                    ends,
+                    trip,
+                    counted,
+                    outcome,
+                    ..
+                } = &passing;
+                let _listing = self.common.list(ends, trip, outcome, counted, &end);
                 let relay = self.relay(&mut client, &mut upstream, trip, counted, sent);
-                let error = relay.await;
+                let error = tokio::select! {
+                    biased;
+                    error = relay => error,
+                    () = end.cancelled() => Some(CLOSED.into()),
+                };
                 passing.outcome.error = error;
             }
             Err(refusal) => {

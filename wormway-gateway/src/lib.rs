@@ -50,7 +50,7 @@ use wormway_outbound::Outbounds;
 use wormway_runtime::{AccessLog, Services};
 use wormway_tls::Certificates;
 
-use crate::l4::{TcpListeners, UdpListeners};
+use crate::l4::{Recorders, TcpListeners, UdpListeners};
 use crate::listener::HttpListeners;
 use crate::snapshot::{GatewaySnapshot, Report, Routing};
 
@@ -127,19 +127,19 @@ impl Gateway {
         let report = Report(self.snapshot.clone());
         let traffic = stats::Report(self.snapshot.clone());
         telemetry::describe();
+        let recorders = Recorders {
+            accounts: self.accounts.clone(),
+            connections: services.connections().clone(),
+            access_log: self.access_log.clone(),
+        };
         let tcp = TcpListeners::new(
             self.snapshot.clone(),
             self.certificates.clone(),
-            self.accounts.clone(),
-            self.access_log.clone(),
+            recorders.clone(),
         );
         services.register(Protocol::Tcp, tcp.clone());
         services.register(Protocol::Tls, tcp);
-        let udp = UdpListeners::new(
-            self.snapshot.clone(),
-            self.accounts.clone(),
-            self.access_log.clone(),
-        );
+        let udp = UdpListeners::new(self.snapshot.clone(), recorders);
         services.register(Protocol::Udp, udp);
         let http = HttpListeners::new(
             self.snapshot,

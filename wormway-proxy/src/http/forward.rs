@@ -22,13 +22,13 @@ use hyper_util::rt::TokioIo;
 use wormway_accounts::Account;
 use wormway_core::config::Name;
 use wormway_outbound::{Destination, Host, Outbound};
+use wormway_runtime::Listing;
 
 use super::stream::Metered;
 use super::{Body, MAX_BUFFER, Visit, describe, lock};
 use crate::passage::{Passage, Tally};
 use crate::refusal::Refusal;
 use crate::rules::Rules;
-use crate::tunnel::CONSUMER_GONE;
 
 /// The port of URLs without one.
 const HTTP_PORT: u16 = 80;
@@ -154,8 +154,14 @@ impl Visit {
             .map_err(|error| Refusal::no_answer(describe(&error)))?;
         let ended = Arc::new(OnceLock::new());
         let idle = self.service.idle_timeout;
-        self.tasks
-            .spawn(drive(connection, tally.clone(), idle, ended.clone()));
+        let listing = passage.list();
+        self.tasks.spawn(drive(
+            connection,
+            tally.clone(),
+            idle,
+            ended.clone(),
+            listing,
+        ));
         Ok(Server {
             sender,
             destination,
@@ -257,19 +263,20 @@ impl Drop for Answer {
     }
 }
 
-/// Drives a connection to a server until the server or the visit is done with it, its consumer
-/// may not be connected any longer, or nothing goes through for `idle`. Notes in `ended` why, if it
-/// ends from this side.
+/// Drives a connection to a server until the server or the visit is done with it, it has to end, or
+/// nothing goes through for `idle`. Notes in `ended` why, if it ends from this side. `_listing`
+/// keeps it in the list of open connections meanwhile.
 async fn drive(
     connection: impl Future<Output = hyper::Result<()>>,
     tally: Arc<Tally>,
     idle: Duration,
     ended: Arc<OnceLock<Refusal>>,
+    _listing: Option<Listing>,
 ) {
     // The reason has to be there before the connection is gone, which is what others notice.
     let gone = async {
-        tally.ended().await;
-        ended.get_or_init(|| Refusal::forbidden(CONSUMER_GONE));
+        let reason = tally.ended().await;
+        ended.get_or_init(|| Refusal::forbidden(reason));
     };
     let silent = async {
         silence(&tally, idle).await;

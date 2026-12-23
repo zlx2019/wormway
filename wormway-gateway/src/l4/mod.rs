@@ -13,10 +13,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use pingora::Error;
 use pingora::lb::Backend;
+use tokio_util::sync::CancellationToken;
 use wormway_accounts::{Accounts, Counter};
-use wormway_core::config::{LimitKey, Name};
+use wormway_core::config::{LimitKey, Name, Transport};
 use wormway_core::routing::{Request, RequestHeaders};
-use wormway_runtime::{AccessLog, Counted, Record};
+use wormway_runtime::{AccessLog, Connections, Counted, Listing, OpenConnection, Record, Way};
 
 pub(crate) use self::tcp::TcpListeners;
 pub(crate) use self::udp::UdpListeners;
@@ -35,10 +36,25 @@ use crate::upstream::{CompiledUpstream, Inflight, Picked, endpoint};
 /// that the runtime drops it.
 const CUT: &str = "cut at the shutdown timeout";
 
+/// What keeps track of what these listeners pass on.
+#[derive(Clone)]
+pub(crate) struct Recorders {
+    /// Count how much goes through.
+    pub(crate) accounts: Accounts,
+    /// The list of what is open.
+    pub(crate) connections: Connections,
+    /// Where the line of each connection or flow goes, if the access log is on.
+    pub(crate) access_log: Option<AccessLog>,
+}
+
 /// What the services of these listeners have in common.
 struct Common {
     /// The listener.
     listener: Name,
+    /// What it passes on: connections, or flows of datagrams.
+    transport: Transport,
+    /// The list of what is open.
+    connections: Connections,
     /// Where the line of each connection or flow goes, if the access log is on.
     access_log: Option<AccessLog>,
     /// Counts what goes through. Nobody has to say here who they are.
@@ -120,14 +136,16 @@ impl Refusal {
 }
 
 impl Common {
-    /// Creates what the service of `listener` needs, which has `accounts` count what goes through,
-    /// and writes to `access_log` if set.
-    fn new(listener: Name, accounts: &Accounts, access_log: Option<AccessLog>) -> Self {
+    /// Creates what the service of `listener` needs, which passes on what goes over `transport`,
+    /// and which `recorders` keep track of.
+    fn new(listener: Name, transport: Transport, recorders: &Recorders) -> Self {
         Self {
             unrouted: ConnectionMetrics::new(listener.clone(), None),
-            strangers: accounts.strangers(&listener),
+            strangers: recorders.accounts.strangers(&listener),
             listener,
-            access_log,
+            transport,
+            connections: recorders.connections.clone(),
+            access_log: recorders.access_log.clone(),
         }
     }
 
@@ -180,6 +198,34 @@ impl Common {
             .as_ref()
             .and_then(|route| route.passed_on.as_ref()?.metrics(&self.listener))
             .unwrap_or(&self.unrouted)
+    }
+
+    /// Adds a connection or a flow to the list of open ones for as long as the result is kept, now
+    /// that it has got as far as `trip` says. `end` ends it.
+    fn list(
+        &self,
+        ends: &Ends,
+        trip: &Trip,
+        outcome: &Outcome,
+        counted: &Arc<Counted>,
+        end: &CancellationToken,
+    ) -> Option<Listing> {
+        let (route, upstream) = (trip.route.as_ref()?, trip.upstream.as_ref()?);
+        Some(self.connections.list(OpenConnection {
+            listener: self.listener.clone(),
+            protocol: outcome.protocol,
+            transport: self.transport,
+            client: ends.client,
+            consumer: None,
+            destination: outcome.host.clone(),
+            way: Way::Gateway {
+                route: route.name.clone(),
+                upstream: upstream.name().clone(),
+            },
+            target: trip.target.as_ref().map(endpoint),
+            counted: counted.clone(),
+            end: end.clone(),
+        }))
     }
 
     /// Logs why a connection is not passed on: a warning if its upstream is to blame.

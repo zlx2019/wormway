@@ -13,20 +13,20 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
-use wormway_accounts::{Account, Accounts, Counter, Session};
+use wormway_accounts::{Account, Accounts, Counter};
 use wormway_core::config::{Listener, Name, PortRange, Protocol, Transport};
 use wormway_dns::Resolver;
 use wormway_outbound::{Addresses, ConnectError, Destination, Kind, Outbound};
 use wormway_runtime::{
-    AccessLog, BoxError, BoxFuture, Connection, Service, ServiceFactory, Shutdown, Stream,
-    keep_alive,
+    AccessLog, BoxError, BoxFuture, Connection, Connections, Service, ServiceFactory, Shutdown,
+    Stream, keep_alive,
 };
 use wormway_tls::Certificates;
 
 use crate::association::{self, Association};
 use crate::datagrams::Datagrams;
 use crate::guard::Guard;
-use crate::passage::{Client, Passage};
+use crate::passage::{Client, Passage, Tally};
 use crate::refusal::Refusal;
 use crate::rules::{Asked, Rules};
 use crate::telemetry::ListenerMetrics;
@@ -56,6 +56,8 @@ pub(crate) struct Shared {
     pub(crate) rules: Arc<ArcSwapOption<Rules>>,
     /// Keeps clients on the internet.
     pub(crate) guard: Guard,
+    /// The open connections, for the Admin API.
+    pub(crate) connections: Connections,
     /// Where the lines go, if the access log is on.
     pub(crate) access_log: Option<AccessLog>,
 }
@@ -315,13 +317,12 @@ impl ProxyService {
         Ok(connected.stream)
     }
 
-    /// Opens a port for the datagrams of `client`, a consumer with `session` if clients have to
-    /// say who they are. Returns the address to tell the client, and what becomes of `control`, its
-    /// connection, then.
+    /// Opens a port for the datagrams of `client`, which `tally` counts. Returns the address to
+    /// tell the client, and where its datagrams come and go.
     pub(crate) fn open_port(
         self: &Arc<Self>,
         client: Client,
-        session: Option<Arc<Session>>,
+        tally: Arc<Tally>,
     ) -> Result<(SocketAddr, UdpSocket, Datagrams), Refusal> {
         let from = client.address.ip();
         let turn = self.udp_turn.fetch_add(1, Ordering::Relaxed);
@@ -330,7 +331,7 @@ impl ProxyService {
         let (port, socket) = opened.map_err(Refusal::no_port)?;
         let told = self.udp_address;
         let told = told.unwrap_or_else(|| association::told(client.local, from));
-        let datagrams = Datagrams::new(self.clone(), client, "SOCKS5", session)?;
+        let datagrams = Datagrams::new(self.clone(), client, "SOCKS5", tally)?;
         Ok((SocketAddr::new(told, port), socket, datagrams))
     }
 

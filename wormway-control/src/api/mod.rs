@@ -1,9 +1,10 @@
-//! The Admin API: status, configuration, entities, usage and metrics over HTTP, behind a bearer
-//! token.
+//! The Admin API: status, configuration, entities, usage, connections and metrics over HTTP,
+//! behind a bearer token.
 
 mod auth;
 mod certificates;
 mod config;
+mod connections;
 mod credentials;
 mod entity;
 mod error;
@@ -18,7 +19,7 @@ use std::time::Instant;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use wormway_core::config::ConfigSource;
@@ -83,6 +84,11 @@ impl Admin {
             .route("/api/v1/status/consumers", get(usage::consumers))
             .route("/api/v1/stats", get(status::stats))
             .route("/api/v1/usage", get(usage::usage))
+            .route(
+                "/api/v1/connections",
+                get(connections::list).delete(connections::close_all),
+            )
+            .route("/api/v1/connections/{id}", delete(connections::close))
             .route("/api/v1/config", get(config::show).put(config::replace))
             .route("/api/v1/config/validate", post(config::validate))
             .route("/api/v1/config/versions", get(config::versions))

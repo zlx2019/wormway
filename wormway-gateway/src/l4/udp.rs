@@ -28,14 +28,14 @@ use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
-use wormway_accounts::Accounts;
-use wormway_core::config::{Listener, Name};
+use tokio_util::sync::CancellationToken;
+use wormway_core::config::{Listener, Name, Transport};
 use wormway_runtime::{
-    AccessLog, BoxError, Counted, DatagramClient, Direction, Flow, Service, ServiceFactory,
+    BoxError, CLOSED, Counted, DatagramClient, Direction, Flow, Listing, Service, ServiceFactory,
     Shutdown, StartedFlow, datagram_header, send_datagram,
 };
 
-use super::{CUT, Common, Ends, Outcome, Refusal, Trip, count_traffic, pick};
+use super::{CUT, Common, Ends, Outcome, Recorders, Refusal, Trip, count_traffic, pick};
 use crate::changes;
 use crate::limit::Pace;
 use crate::probe::describe;
@@ -67,23 +67,16 @@ thread_local! {
 pub(crate) struct UdpListeners {
     /// Routes and upstreams in effect, shared by every listener.
     snapshot: Arc<ArcSwap<GatewaySnapshot>>,
-    /// Count what goes through.
-    accounts: Accounts,
-    /// Where every listener writes the line of each flow, if the access log is on.
-    access_log: Option<AccessLog>,
+    /// Keep track of the flows.
+    recorders: Recorders,
 }
 
 impl UdpListeners {
     /// Creates the factory.
-    pub(crate) fn new(
-        snapshot: Arc<ArcSwap<GatewaySnapshot>>,
-        accounts: Accounts,
-        access_log: Option<AccessLog>,
-    ) -> Self {
+    pub(crate) fn new(snapshot: Arc<ArcSwap<GatewaySnapshot>>, recorders: Recorders) -> Self {
         Self {
             snapshot,
-            accounts,
-            access_log,
+            recorders,
         }
     }
 }
@@ -92,7 +85,7 @@ impl ServiceFactory for UdpListeners {
     /// Builds the service.
     fn create(&self, name: &Name, _: &Listener) -> Result<Arc<dyn Service>, BoxError> {
         Ok(Arc::new(UdpService {
-            common: Common::new(name.clone(), &self.accounts, self.access_log.clone()),
+            common: Common::new(name.clone(), Transport::Udp, &self.recorders),
             snapshot: self.snapshot.clone(),
         }))
     }
@@ -126,19 +119,23 @@ impl Service for UdpService {
             Ok(passage) => {
                 self.common.strangers.connect();
                 let passage = Arc::new(passage);
-                let run = Run {
+                let outcome = Outcome {
+                    status: 200,
+                    protocol: "UDP",
+                    host: None,
+                    tls: None,
+                    error: Some(CUT.into()),
+                };
+                let mut run = Run {
                     passage: passage.clone(),
                     trip,
                     tried,
                     client,
-                    outcome: Outcome {
-                        status: 200,
-                        protocol: "UDP",
-                        host: None,
-                        tls: None,
-                        error: Some(CUT.into()),
-                    },
+                    outcome,
+                    listing: None,
+                    end: CancellationToken::new(),
                 };
+                run.list();
                 Some(StartedFlow {
                     flow: passage,
                     until: Box::pin(run.until_over(shutdown)),
@@ -198,7 +195,7 @@ impl UdpService {
             asked: Asked::default(),
             asked_at: AtomicU64::new(0),
             answered_at: AtomicU64::new(0),
-            counted: Counted::default(),
+            counted: Arc::default(),
             kept: Mutex::new(kept),
             failure: Mutex::default(),
             wake: Notify::new(),
@@ -312,7 +309,7 @@ struct Passage {
     /// When the last answer came, likewise.
     answered_at: AtomicU64,
     /// The bytes that went each way.
-    counted: Counted,
+    counted: Arc<Counted>,
     /// What the client has sent, for another target if this one is not there. `None` once an
     /// answer has come, or more than is kept.
     kept: Mutex<Option<Vec<Box<[u8]>>>>,
@@ -487,7 +484,7 @@ impl Passage {
     }
 
     /// Passes on the answers that come over `socket` to `client`, until something else is to be
-    /// done. `timer` goes off when it may be time for something.
+    /// done, or `end` is cancelled. `timer` goes off when it may be time for something.
     async fn next_event(
         &self,
         socket: &UdpSocket,
@@ -495,6 +492,7 @@ impl Passage {
         progress: &mut Progress,
         mut timer: Pin<&mut Sleep>,
         shutdown: &mut Shutdown,
+        end: &CancellationToken,
     ) -> Event {
         if let Some(until) = progress.paused.take() {
             tokio::time::sleep_until(until).await;
@@ -508,6 +506,7 @@ impl Passage {
                     }
                     return Event::Moved;
                 }
+                () = end.cancelled() => return Event::Closed,
                 event = poll_fn(|cx| self.poll_answers(cx, socket, client, progress)) => {
                     return event;
                 }
@@ -607,6 +606,8 @@ enum Event {
     Overdue,
     /// The client belongs somewhere else by now.
     Moved,
+    /// Somebody has asked for the end of the flow.
+    Closed,
     /// The target cannot be reached.
     Failed(io::Error),
 }
@@ -624,6 +625,10 @@ struct Run {
     client: DatagramClient,
     /// How it went.
     outcome: Outcome,
+    /// Keeps the flow in the list of open connections.
+    listing: Option<Listing>,
+    /// Ends it.
+    end: CancellationToken,
 }
 
 impl Drop for Run {
@@ -641,6 +646,19 @@ impl Drop for Run {
 }
 
 impl Run {
+    /// Has the list of open connections show the flow as it is now.
+    fn list(&mut self) {
+        let Self {
+            passage,
+            trip,
+            outcome,
+            end,
+            ..
+        } = self;
+        let common = &passage.service.common;
+        self.listing = common.list(&passage.ends, trip, outcome, &passage.counted, end);
+    }
+
     /// Passes the answers of the target on until the flow is over, and tries another target when
     /// one turns out not to be there before it has answered.
     async fn until_over(mut self, mut shutdown: Shutdown) {
@@ -665,6 +683,7 @@ impl Run {
                     &mut progress,
                     timer.as_mut(),
                     &mut shutdown,
+                    &self.end,
                 )
                 .await;
             let (overdue, gone) = (
@@ -681,6 +700,11 @@ impl Run {
                 Event::Moved => {
                     timer.as_mut().reset(progress.linger());
                     continue;
+                }
+                Event::Closed => {
+                    self.end(progress.answers > 0, None);
+                    self.outcome.error = Some(CLOSED.into());
+                    return;
                 }
                 Event::Complete => break None,
                 Event::Silent if !passage.owes(progress.answers) => break None,
@@ -717,6 +741,7 @@ impl Run {
             };
             sent = Instant::now();
             passage.go_over(way);
+            self.list();
         };
         self.end(progress.answers > 0, failure.as_deref());
     }

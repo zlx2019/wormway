@@ -314,6 +314,17 @@ impl Session {
     pub async fn ended(&self) {
         self.end.cancelled().await;
     }
+
+    /// Whether the consumer may not be connected any longer.
+    pub fn is_over(&self) -> bool {
+        self.end.is_cancelled()
+    }
+
+    /// Returns what is cancelled when the consumer may not be connected any longer. It can also be
+    /// cancelled on its own, which does nothing to the session.
+    pub fn end(&self) -> CancellationToken {
+        self.end.child_token()
+    }
 }
 
 impl Meter for Session {

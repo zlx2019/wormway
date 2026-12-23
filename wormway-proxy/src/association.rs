@@ -2,7 +2,7 @@
 //! keeps the connection open that it asked for that on. Every datagram has its destination in
 //! front, and those that come back have where they come from.
 
-use std::future::{pending, poll_fn};
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
@@ -18,7 +18,7 @@ use wormway_outbound::address::{self, Header};
 use wormway_runtime::{Pass, Stream, bind_datagrams, connect_datagrams, send_datagram};
 
 use crate::datagrams::{Datagrams, with_scratch};
-use crate::tunnel::{CONSUMER_GONE, USED_UP};
+use crate::tunnel::USED_UP;
 
 /// How often an association looks for destinations that have become silent, and whether it is
 /// silent altogether.
@@ -83,16 +83,10 @@ struct Progress {
 
 impl Association {
     /// Passes datagrams on until the client closes its connection, nothing goes through for a
-    /// while, or the consumer may not be connected any longer.
+    /// while, or it has to end.
     pub(crate) async fn run(mut self) {
-        let session = self.datagrams.session();
-        let ended = async {
-            match &session {
-                Some(session) => session.ended().await,
-                None => pending().await,
-            }
-        };
-        let mut ended = pin!(ended);
+        let whole = self.datagrams.whole();
+        let mut ended = pin!(whole.ended());
         let mut progress = Progress {
             client: None,
             heard: Instant::now(),
@@ -101,8 +95,8 @@ impl Association {
         let mut looks = tokio::time::interval(LOOK_EVERY.min(self.idle));
         looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let reason = poll_fn(|cx| {
-            if ended.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Some(CONSUMER_GONE));
+            if let Poll::Ready(reason) = ended.as_mut().poll(cx) {
+                return Poll::Ready(Some(reason));
             }
             self.poll(cx, &mut progress, &mut looks)
         })

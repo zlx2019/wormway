@@ -14,7 +14,7 @@ use wormway_outbound::{Destination, Host};
 use wormway_runtime::Stream;
 
 use crate::association::Association;
-use crate::passage::{Client, Passage, Wish};
+use crate::passage::{Client, Passage, Tally, Wish};
 use crate::refusal::{Refusal, Reply};
 use crate::service::{Opened, ProxyService};
 use crate::tunnel::Tunnel;
@@ -66,7 +66,7 @@ pub(crate) async fn serve(
     let mut passage = Passage::new(service.clone(), client, "SOCKS5");
     let asked = timeout_at(deadline, wire.shake_hands(&service, &mut passage)).await;
     let refusal = match asked.unwrap_or_else(|_| Err(Refusal::late())) {
-        Ok(Command::Connect(destination)) => {
+        Ok((Command::Connect(destination), _)) => {
             match service.reach(&destination, &mut passage).await {
                 Ok(upstream) => {
                     wire.reply(Reply::Succeeded, NOWHERE).await.ok()?;
@@ -80,9 +80,8 @@ pub(crate) async fn serve(
                 Err(refusal) => refusal,
             }
         }
-        Ok(Command::Associate) => {
-            let session = passage.tally.as_ref().and_then(|tally| tally.session());
-            match service.open_port(client, session) {
+        Ok((Command::Associate, tally)) => {
+            match service.open_port(client, tally) {
                 Ok((told, socket, datagrams)) => {
                     wire.reply(Reply::Succeeded, told).await.ok()?;
                     // Each destination that the client sends to has a line of its own.
@@ -134,13 +133,13 @@ impl Wire {
         }
     }
 
-    /// Has the client show who it is, if `service` wants to know, and returns what it asks for.
-    /// `passage` gets to know both.
+    /// Has the client show who it is, if `service` wants to know, and returns what it asks for,
+    /// with what counts what goes through. `passage` gets to know both.
     async fn shake_hands(
         &mut self,
         service: &ProxyService,
         passage: &mut Passage,
-    ) -> Result<Command, Refusal> {
+    ) -> Result<(Command, Arc<Tally>), Refusal> {
         let [version, count] = self.read().await?;
         if version != VERSION {
             return Err(Refusal::malformed("not SOCKS5"));
@@ -160,8 +159,8 @@ impl Wire {
             None => return Err(Refusal::credentials("no credentials")),
         };
         let command = self.request(service, passage).await?;
-        passage.count(account?.as_ref())?;
-        Ok(command)
+        let tally = passage.count(account?.as_ref())?;
+        Ok((command, tally))
     }
 
     /// Reads the name and the password of the client, and returns the account that they belong

@@ -31,9 +31,9 @@ pub(crate) struct Tunnel {
 }
 
 impl Tunnel {
-    /// Passes bytes on until both sides are done, or one of them fails, or the consumer may not
-    /// be connected any longer.
+    /// Passes bytes on until both sides are done, or one of them fails, or the tunnel has to end.
     pub(crate) async fn run(mut self) {
+        let _listing = self.passage.list();
         self.passage.status = 200;
         self.passage.error = Some(CUT.into());
         let error = self.relay().await;
@@ -56,7 +56,7 @@ impl Tunnel {
         let end = tokio::select! {
             biased;
             end = relay(&mut self.client, &mut self.upstream, idle, tally) => end,
-            () = tally.ended() => return Some(CONSUMER_GONE.into()),
+            reason = tally.ended() => return Some(reason.into()),
         };
         match end {
             End::Finished => None,

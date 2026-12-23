@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::task::TaskTracker;
 use wormway_core::config::{Config, ConfigError, Listener, Name, Protocol};
 
+use crate::connections::Connections;
 use crate::consumers::ConsumerReport;
 use crate::engine::Staged;
 use crate::health::UpstreamReport;
@@ -207,6 +208,11 @@ impl Server {
         self.services
             .acme_report()
             .is_some_and(|report| report.renew(name))
+    }
+
+    /// Returns the connections that the services pass on.
+    pub fn connections(&self) -> &Connections {
+        self.services.connections()
     }
 
     /// Returns how the consumers are doing; none without a report of theirs.

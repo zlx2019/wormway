@@ -30,7 +30,7 @@ use wormway_accounts::Accounts;
 use wormway_core::config::Protocol;
 use wormway_dns::Resolver;
 use wormway_outbound::Outbounds;
-use wormway_runtime::{AccessLog, Services};
+use wormway_runtime::{AccessLog, Connections, Services};
 use wormway_tls::Certificates;
 
 use crate::guard::Guard;
@@ -63,6 +63,7 @@ impl Proxy {
                 resolver,
                 rules: Arc::new(ArcSwapOption::empty()),
                 guard: Guard::default(),
+                connections: Connections::default(),
                 access_log: None,
             },
         }
@@ -76,8 +77,9 @@ impl Proxy {
     }
 
     /// Registers the protocols of the proxies and the engine of their rules.
-    pub fn register(self, services: &mut Services) {
+    pub fn register(mut self, services: &mut Services) {
         telemetry::describe();
+        self.shared.connections = services.connections().clone();
         services.add_engine(Ruling {
             target: self.shared.rules.clone(),
             outbounds: self.outbounds,

@@ -16,12 +16,13 @@ use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tower::ServiceExt;
 use wormway_control::{Admin, AdminToken, Metrics, Store, UsageRecord};
-use wormway_core::config::{Config, HealthCheckKind, Listener, Name, Protocol};
+use wormway_core::config::{Config, HealthCheckKind, Listener, Name, Protocol, Transport};
 use wormway_runtime::{
     AccountsReport, AcmeCertificateReport, AcmeReport, BoxError, BoxFuture, CertificateReport,
-    Connection, ConsumerReport, ConsumerState, HealthReport, PeriodReport, SeriesReport, Server,
-    Service, ServiceFactory, Services, Shutdown, StatsReport, TargetReport, TargetState, TlsReport,
-    TrafficReport, UpstreamReport,
+    Connection, ConsumerReport, ConsumerState, Counted, Direction, Endpoint, HealthReport,
+    OpenConnection, PeriodReport, SeriesReport, Server, Service, ServiceFactory, Services,
+    Shutdown, StatsReport, TargetReport, TargetState, TlsReport, TrafficReport, UpstreamReport,
+    Way,
 };
 
 /// Token of the Admin API in these tests.
@@ -1379,4 +1380,116 @@ async fn adds_up_usage() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
         assert_eq!(body["error"]["code"], "invalid_request", "{query}");
     }
+}
+
+/// The open connections come with what is known about them, the latest first, and end on request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lists_and_closes_connections() {
+    let harness = Harness::start("db").await;
+    let name = |name: &str| -> Name { name.parse().expect("name") };
+    let counted = Arc::new(Counted::default());
+    counted.add(Direction::Up, 3);
+    counted.add(Direction::Down, 4);
+    let connections = harness.server.connections();
+    let tunnel = OpenConnection {
+        listener: name("home"),
+        protocol: "SOCKS5",
+        transport: Transport::Tcp,
+        client: "192.0.2.1:5000".parse().expect("address"),
+        consumer: Some(name("alice")),
+        destination: Some("example.com:443".to_owned()),
+        way: Way::Proxy {
+            rule: Some(name("work")),
+            outbound: name("office"),
+        },
+        target: Some(Endpoint::Name("proxy.internal:1080".to_owned())),
+        counted,
+        end: Default::default(),
+    };
+    let flow = OpenConnection {
+        listener: name("dns"),
+        protocol: "UDP",
+        transport: Transport::Udp,
+        client: "[2001:db8::1]:5000".parse().expect("address"),
+        consumer: None,
+        destination: None,
+        way: Way::Gateway {
+            route: name("dns"),
+            upstream: name("resolvers"),
+        },
+        target: None,
+        counted: Arc::default(),
+        end: Default::default(),
+    };
+    let ends = [tunnel.end.clone(), flow.end.clone()];
+    let ended = || ends.each_ref().map(|end| end.is_cancelled());
+    let tunnel = connections.list(tunnel);
+    let _flow = connections.list(flow);
+
+    let uri = "/api/v1/connections";
+    let (status, body) = harness.get(uri).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = &body["connections"];
+    let expected = json!({ "total": 2, "connections": [
+        {
+            "id": listed[0]["id"], "since": listed[0]["since"], "listener": "dns",
+            "protocol": "UDP", "transport": "udp", "client": "[2001:db8::1]:5000",
+            "consumer": null, "destination": null, "rule": null, "outbound": null,
+            "route": "dns", "upstream": "resolvers", "target": null, "upload": 0, "download": 0,
+        },
+        {
+            "id": listed[1]["id"], "since": listed[1]["since"], "listener": "home",
+            "protocol": "SOCKS5", "transport": "tcp", "client": "192.0.2.1:5000",
+            "consumer": "alice", "destination": "example.com:443", "rule": "work",
+            "outbound": "office", "route": null, "upstream": null,
+            "target": "proxy.internal:1080", "upload": 3, "download": 4,
+        },
+    ]});
+    assert_eq!(body, expected);
+    let id = listed[1]["id"].as_u64().expect("ID");
+    assert!(
+        listed[1]["since"]
+            .as_str()
+            .is_some_and(|since| since.ends_with('Z'))
+    );
+
+    for (query, total, returned) in [
+        ("?limit=1", 2, 1),
+        ("?consumer=alice", 1, 1),
+        ("?consumer=", 1, 1),
+        ("?listener=home&consumer=", 0, 0),
+    ] {
+        let (_, body) = harness.get(&format!("{uri}{query}")).await;
+        assert_eq!(body["total"], total, "{query}");
+        let listed = body["connections"].as_array().map(Vec::len);
+        assert_eq!(listed, Some(returned), "{query}");
+    }
+    let (status, _) = harness.get("/api/v1/connections?limit=all").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let close = async |target: &str| {
+        let (status, _, body) = harness.call("DELETE", target, None, &[]).await;
+        (status, body)
+    };
+    let (status, _) = close(&format!("{uri}/{id}")).await;
+    assert_eq!((status, ended()), (StatusCode::NO_CONTENT, [true, false]));
+    drop(tunnel);
+    let (status, body) = close(&format!("{uri}/{id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        close(&format!("{uri}/first")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        close(&format!("{uri}?limit=1")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for others in ["listener=home", "consumer=alice"] {
+        let none = close(&format!("{uri}?{others}")).await;
+        assert_eq!(none, (StatusCode::OK, json!({ "closed": 0 })), "{others}");
+    }
+    assert_eq!(ended(), [true, false]);
+    let all = close(uri).await;
+    assert_eq!(all, (StatusCode::OK, json!({ "closed": 1 })));
+    assert_eq!(ended(), [true, true]);
 }

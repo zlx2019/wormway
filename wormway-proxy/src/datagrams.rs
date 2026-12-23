@@ -17,11 +17,10 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Sleep};
-use wormway_accounts::Session;
 use wormway_core::config::{Name, Transport};
 use wormway_outbound::address::{self, NAME};
 use wormway_outbound::{Destination, Exit, Kind, Outbound, Received, Target};
-use wormway_runtime::{Direction, Meter, Pass};
+use wormway_runtime::{Direction, Listing, Meter, Pass};
 
 use crate::passage::{Client, Passage, Tally, Wish};
 use crate::refusal::Refusal;
@@ -71,8 +70,6 @@ pub(crate) struct Datagrams {
     protocol: &'static str,
     /// The consumer that it is.
     consumer: Option<Name>,
-    /// The connection of the consumer.
-    session: Option<Arc<Session>>,
     /// The rules that the routes come from.
     rules: Arc<Rules>,
     /// Where datagrams go, by their destination as the client writes it.
@@ -83,8 +80,8 @@ pub(crate) struct Datagrams {
     ways: Vec<Way>,
     /// Those that are being opened.
     openings: JoinSet<Opened>,
-    /// Counts what others send.
-    strangers: Tally,
+    /// What all of it is a part of. It counts what others send.
+    whole: Arc<Tally>,
     /// Holds back what comes in, while the limits of the consumer say so.
     pause: Option<Pin<Box<Sleep>>>,
 }
@@ -130,6 +127,8 @@ struct Peer {
     passage: Passage,
     /// Counts what goes there and what comes back.
     tally: Arc<Tally>,
+    /// Keeps it in the list of open connections.
+    _listing: Option<Listing>,
     /// When something last did.
     heard: Instant,
 }
@@ -153,34 +152,32 @@ struct Opened {
 }
 
 impl Datagrams {
-    /// The datagrams of `client`, a consumer with `session` if clients have to say who they are,
-    /// which speaks `protocol` with `service`.
+    /// The datagrams of `client`, which speaks `protocol` with `service`. They are a part of what
+    /// `whole` counts.
     pub(crate) fn new(
         service: Arc<ProxyService>,
         client: Client,
         protocol: &'static str,
-        session: Option<Arc<Session>>,
+        whole: Arc<Tally>,
     ) -> Result<Self, Refusal> {
-        let consumer = session.as_ref();
         Ok(Self {
             rules: service.rules()?,
             client,
             protocol,
-            consumer: consumer.map(|session| session.account().name().clone()),
+            consumer: whole.consumer().cloned(),
             routes: HashMap::new(),
             lookups: JoinSet::new(),
             ways: Vec::new(),
             openings: JoinSet::new(),
-            strangers: Tally::new(service.clone(), session.clone()),
+            whole,
             pause: None,
-            session,
             service,
         })
     }
 
-    /// Returns the connection of the consumer.
-    pub(crate) fn session(&self) -> Option<Arc<Session>> {
-        self.session.clone()
+    /// Returns what all of it is a part of.
+    pub(crate) fn whole(&self) -> Arc<Tally> {
+        self.whole.clone()
     }
 
     /// Passes `payload` on to the destination that the client writes as `written`. Datagrams get
@@ -364,7 +361,8 @@ impl Datagrams {
         passage.status = 200;
         passage.error = Some(CUT.into());
         let peer = Peer {
-            tally: passage.count_for(self.session.clone()),
+            tally: passage.count_with(self.whole.part()),
+            _listing: passage.list(),
             passage,
             heard: Instant::now(),
             target,
@@ -445,7 +443,7 @@ impl Datagrams {
             let counted = way.count(from, Direction::Down, payload.len());
             let pass = match counted {
                 Some(pass) => pass,
-                None => self.strangers.count(Direction::Down, payload.len()),
+                None => self.whole.count(Direction::Down, payload.len()),
             };
             match pass {
                 Pass::On => deliver(from, payload),
