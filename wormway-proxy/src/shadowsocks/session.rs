@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use wormway_accounts::Account;
 use wormway_protocols::shadowsocks::ServerSession;
 use wormway_runtime::{DatagramClient, Shutdown, StartedFlow};
 
@@ -62,7 +63,7 @@ fn open(
     let started = server.keys.start_session(first, client.address.ip());
     let started = started.map_err(|refused| Refusal::from(refused.problem))?;
     let account = started.user.and_then(|user| server.account(user));
-    let open = |account: &Arc<_>| {
+    let open = |account: &Arc<Account>| {
         service.admit(account)?;
         Ok::<_, Refusal>(account.open_uncounted(&service.listener)?)
     };

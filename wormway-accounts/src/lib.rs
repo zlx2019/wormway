@@ -659,6 +659,11 @@ mod tests {
         let open = || account.open(&web());
         let (one, two) = (open().unwrap(), open().unwrap());
         assert_eq!(open().err(), Some(Refusal::TooManyConnections));
+        // Some do not count, whether they are there or gone.
+        let uncounted = account.open_uncounted(&web()).unwrap();
+        assert_eq!(account.connections(), 2);
+        drop(uncounted);
+        assert_eq!(account.connections(), 2);
         assert_eq!(one.count(Direction::Up, 600), Pass::On);
         assert_eq!(two.count(Direction::Down, 400), Pass::On);
         assert_eq!(account.used(), 1000);
@@ -687,7 +692,7 @@ mod tests {
             matches!(two.count(Direction::Up, 500), Pass::After(wait) if wait.as_millis() <= 500)
         );
         let used = accounts.shared.ledger.take();
-        assert_eq!(used, [used_by(Some("a"), "web", (1100, 1401, 3))]);
+        assert_eq!(used, [used_by(Some("a"), "web", (1100, 1401, 4))]);
         assert_eq!(account.used(), 2501);
     }
 

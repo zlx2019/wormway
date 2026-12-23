@@ -489,6 +489,15 @@ async fn follows_clients_to_other_addresses() {
     for _ in 0..3 {
         thief.send(&datagram).await.expect("send again");
     }
+    // Not even what others send to the client.
+    tokio::time::sleep(MOMENT).await;
+    let other = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    other
+        .send_to(b"hello", ("127.0.0.1", seen))
+        .await
+        .expect("send");
+    let got = alice.receive(LIMIT).await.expect("a datagram");
+    assert!(got.ends_with(b"hello"));
     assert_eq!(alice.ask(&written(mirror), mirror, b"still").await, seen);
     for other in [&thief, &old] {
         let mut buffer = [0; 100];

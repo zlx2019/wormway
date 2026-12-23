@@ -341,6 +341,40 @@ async fn refuses_requests_that_tell_too_much() {
     }
 }
 
+/// Before 2022, chunks had no more than 0x3fff bytes, and other lengths were kept for later.
+#[tokio::test]
+async fn refuses_chunks_that_are_too_long() {
+    for (method, most) in [
+        (Method::Aes128Gcm, 0x3fff),
+        (Method::Blake3Aes128Gcm, 0xffff),
+    ] {
+        let (keys, password) = shared(method);
+        for length in [most, most + 1] {
+            let Ok(written) = u16::try_from(length) else {
+                continue;
+            };
+            let request = request_of(&password, b"hello").await;
+            let mut sent = &*request;
+            let replays = Replays::default();
+            let accepted = accept(&mut sent, &keys, &replays, CLIENT).await.unwrap();
+            // The request has taken two messages, and the client goes on with this one.
+            let salt = &request[..method.key_len()];
+            let mut sequence = Sequence::new(password.user.session(salt).unwrap());
+            let mut more = Vec::new();
+            for skipped in [&b""[..], b""] {
+                sequence.seal(skipped, &mut more).unwrap();
+            }
+            more.clear();
+            sequence.seal(&written.to_be_bytes(), &mut more).unwrap();
+            sequence.seal(&pattern(length), &mut more).unwrap();
+            let mut got = Vec::new();
+            let read = accepted.speech.over(&*more).read_to_end(&mut got).await;
+            assert_eq!(read.is_ok(), length == most, "{method} {length}");
+            assert_eq!(got.len(), if length == most { length } else { 0 });
+        }
+    }
+}
+
 /// Clocks may be half a minute apart, and what is wrong with others is told.
 #[tokio::test]
 async fn compares_clocks() {
@@ -601,9 +635,10 @@ fn tells_datagrams_of_others_apart() {
             server.seal(from, b"answer", &mut out).unwrap();
             out
         };
-        let early = answer(&mut first);
-        assert!(client.open(&mut answer(&mut first)).is_ok());
+        let (early, seen) = (answer(&mut first), answer(&mut first));
+        assert!(client.open(&mut seen.clone()).is_ok());
         assert!(client.open(&mut answer(&mut second)).is_ok());
+        assert_eq!(client.open(&mut seen.clone()).is_ok(), !method.is_2022());
         // One of the session before that was on its way for longer.
         assert!(client.open(&mut early.clone()).is_ok());
         assert_eq!(other.open(&mut early.clone()).is_ok(), !method.is_2022());
