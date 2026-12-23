@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Duration, TimeFormat};
+use super::{AccessLogFormat, Duration, HeaderName, TimeFormat};
 
 /// Process settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,22 +114,18 @@ pub enum TimeZone {
 pub struct AccessLogSettings {
     /// Format of the lines. Default: `"json"`.
     pub format: AccessLogFormat,
+    /// Headers of the requests to add to JSON lines, such as `["X-Tenant"]`, in the object
+    /// `request_headers`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub request_headers: Vec<HeaderName>,
+    /// Headers of the responses to add to JSON lines, such as `["Content-Type"]`, in the object
+    /// `response_headers`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub response_headers: Vec<HeaderName>,
     /// File that the lines are added to, relative to the configuration file; standard output
     /// when not set. SIGUSR1 opens it again, after a tool such as logrotate moved it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
-}
-
-/// Format of the access log.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
-pub enum AccessLogFormat {
-    /// One JSON object per line.
-    #[default]
-    Json,
-    /// The combined log format of Nginx and Apache, which log analyzers read.
-    Combined,
 }
 
 /// Log output format.

@@ -1,5 +1,5 @@
-//! The access log: one line per request, as JSON or in the combined log format, written by a
-//! thread of its own so that requests never wait for the output. Under load the thread writes
+//! The access log: one line per request, as JSON, in the combined log format or in one of its
+//! own, written by a thread of its own so that requests never wait for the output. Under load the thread writes
 //! the lines in batches, so that requests do not wake it for each line.
 
 use std::fmt::Write as _;
@@ -12,8 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant, SystemTime};
 
+use pingora::http::HMap;
 use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
-use wormway_core::config::{AccessLogFormat, AccessLogSettings, Name};
+use wormway_core::config::{
+    AccessLogFormat, AccessLogSettings, HeaderName, LogField, LogLine, Name, Part,
+};
 use wormway_core::time::{Fraction, LogTime};
 
 use crate::upstream::display;
@@ -39,6 +42,56 @@ pub struct AccessLog {
     queue: SyncSender<Entry>,
     /// Asks the writer to open the file again.
     reopen: Arc<AtomicBool>,
+    /// The headers that the lines hold.
+    headers: Arc<LoggedHeaders>,
+}
+
+/// The headers that the lines hold besides the fixed fields, in the order in which a record
+/// keeps their values.
+#[derive(Default)]
+struct LoggedHeaders {
+    /// Those of the requests.
+    request: Vec<HeaderName>,
+    /// Those of the responses.
+    response: Vec<HeaderName>,
+}
+
+impl LoggedHeaders {
+    /// Returns the headers that `settings` ask for: by name for JSON lines, and in the order of
+    /// the placeholders for a line of its own.
+    fn new(settings: &AccessLogSettings) -> Self {
+        let mut headers = Self::default();
+        match &settings.format {
+            AccessLogFormat::Json => {
+                headers.request.clone_from(&settings.request_headers);
+                headers.response.clone_from(&settings.response_headers);
+            }
+            AccessLogFormat::Combined => {}
+            AccessLogFormat::Line(line) => {
+                for part in line.parts() {
+                    match part {
+                        Part::Value(LogField::RequestHeader(name)) => {
+                            headers.request.push(name.clone());
+                        }
+                        Part::Value(LogField::ResponseHeader(name)) => {
+                            headers.response.push(name.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        headers
+    }
+}
+
+/// Returns the first value of each of `names` in `headers`.
+fn values(names: &[HeaderName], headers: Option<&HMap>) -> Box<[Option<String>]> {
+    let value = |name: &HeaderName| {
+        let value = headers?.get(name.as_str())?;
+        Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
+    };
+    names.iter().map(value).collect()
 }
 
 /// What the writer takes from the queue.
@@ -64,9 +117,11 @@ impl AccessLog {
         );
         let (queue, waiting) = mpsc::sync_channel(QUEUE);
         let reopen = Arc::new(AtomicBool::new(false));
+        let headers = Arc::new(LoggedHeaders::new(settings));
         let writer = Writer {
             output,
-            format: settings.format,
+            format: settings.format.clone(),
+            headers: headers.clone(),
             time,
             reopen: reopen.clone(),
             failing: false,
@@ -74,7 +129,21 @@ impl AccessLog {
         std::thread::Builder::new()
             .name("wormway-access-log".to_owned())
             .spawn(move || writer.run(waiting))?;
-        Ok(Self { queue, reopen })
+        Ok(Self {
+            queue,
+            reopen,
+            headers,
+        })
+    }
+
+    /// Returns the values that lines hold of the header of a request.
+    pub(crate) fn request_headers(&self, headers: &HMap) -> Box<[Option<String>]> {
+        values(&self.headers.request, Some(headers))
+    }
+
+    /// Returns the values that lines hold of the header of a response, if there was one.
+    pub(crate) fn response_headers(&self, headers: Option<&HMap>) -> Box<[Option<String>]> {
+        values(&self.headers.response, headers)
     }
 
     /// Opens the file again, for example after logrotate moved it, within a second. Lines go to
@@ -161,12 +230,17 @@ pub(crate) struct Record {
     pub(crate) tls: Option<String>,
     /// Why the request failed, if it did.
     pub(crate) error: Option<String>,
+    /// The headers of the request that the lines hold.
+    pub(crate) request_headers: Box<[Option<String>]>,
+    /// The headers of the response that the lines hold.
+    pub(crate) response_headers: Box<[Option<String>]>,
 }
 
 impl Record {
     /// Writes the record as one line of JSON, without the line break, with its time as `time`
-    /// says, to the millisecond without a pattern.
-    pub(crate) fn json(&self, line: &mut String, time: &LogTime) {
+    /// says, to the millisecond without a pattern, and with the values of `headers`, if there
+    /// are any.
+    fn json(&self, line: &mut String, time: &LogTime, headers: &LoggedHeaders) {
         let mut at = String::new();
         // Writing to a string does not fail.
         let _ = time.write(&mut at, self.time, Fraction::Millis);
@@ -200,14 +274,84 @@ impl Record {
         object.string("referer", self.referer.as_deref());
         object.string("tls", self.tls.as_deref());
         object.string("error", self.error.as_deref());
+        for (name, names, values) in [
+            ("request_headers", &headers.request, &self.request_headers),
+            (
+                "response_headers",
+                &headers.response,
+                &self.response_headers,
+            ),
+        ] {
+            if names.is_empty() {
+                continue;
+            }
+            object.name(name);
+            let mut inner = JsonObject::new(object.line);
+            for (name, value) in names.iter().zip(values) {
+                inner.string(name.as_str(), value.as_deref());
+            }
+            inner.close();
+        }
         object.close();
+    }
+
+    /// Writes the record the way `format` says, without the line break, with its time as `time`
+    /// says, to the millisecond without a pattern.
+    fn line(&self, line: &mut String, format: &LogLine, time: &LogTime) {
+        let mut request = self.request_headers.iter();
+        let mut response = self.response_headers.iter();
+        for part in format.parts() {
+            let field = match part {
+                Part::Text(text) => {
+                    line.push_str(text);
+                    continue;
+                }
+                Part::Value(field) => field,
+            };
+            match field {
+                LogField::Time => {
+                    let _ = time.write(line, self.time, Fraction::Millis);
+                }
+                LogField::ClientIp => push_value(line, self.client_ip),
+                LogField::ClientPort => push_value(line, self.client_port),
+                LogField::ProxyIp => push_value(line, self.proxy_ip),
+                LogField::Method => push_escaped(line, &self.method),
+                LogField::Host => push_text(line, self.host.as_deref()),
+                LogField::Uri => push_escaped(line, &self.uri),
+                LogField::Protocol => line.push_str(self.protocol),
+                LogField::Status => push_value(line, Some(self.status)),
+                LogField::RequestBytes => push_value(line, Some(self.request_bytes)),
+                LogField::ResponseBytes => push_value(line, Some(self.response_bytes)),
+                LogField::Duration => push_seconds(line, Some(self.duration)),
+                LogField::Listener => line.push_str(self.listener.as_str()),
+                LogField::Route => push_text(line, self.route.as_ref().map(Name::as_str)),
+                LogField::Upstream => push_text(line, self.upstream.as_ref().map(Name::as_str)),
+                LogField::Target => {
+                    push_text(line, self.target.as_ref().map(display).as_deref());
+                }
+                LogField::UpstreamDuration => push_seconds(line, self.upstream_duration),
+                LogField::Consumer => push_text(line, self.consumer.as_deref()),
+                LogField::RequestId => line.push_str(&self.request_id),
+                LogField::UserAgent => push_text(line, self.user_agent.as_deref()),
+                LogField::Referer => push_text(line, self.referer.as_deref()),
+                LogField::Tls => push_text(line, self.tls.as_deref()),
+                LogField::Error => push_text(line, self.error.as_deref()),
+                // In the order of the placeholders, see `LoggedHeaders`.
+                LogField::RequestHeader(_) => {
+                    push_text(line, request.next().and_then(Option::as_deref));
+                }
+                LogField::ResponseHeader(_) => {
+                    push_text(line, response.next().and_then(Option::as_deref));
+                }
+            }
+        }
     }
 
     /// Writes the record in the combined log format of Nginx, without the line break:
     /// `client - consumer [time] "request" status bytes "referer" "user agent"`, the consumer in
     /// the place of the user of Basic authentication. The time keeps the layout of Nginx, in the
     /// time zone of `time`.
-    pub(crate) fn combined(&self, line: &mut String, time: &LogTime) {
+    fn combined(&self, line: &mut String, time: &LogTime) {
         let client = self.client_ip.map(|ip| ip.to_string());
         line.push_str(client.as_deref().unwrap_or("-"));
         line.push_str(" - ");
@@ -294,6 +438,31 @@ impl<'a> JsonObject<'a> {
     }
 }
 
+/// Writes `value`, or `-` without one.
+fn push_value(line: &mut String, value: Option<impl std::fmt::Display>) {
+    match value {
+        Some(value) => {
+            let _ = write!(line, "{value}");
+        }
+        None => line.push('-'),
+    }
+}
+
+/// Writes `value` in seconds to the microsecond, or `-` without one.
+fn push_seconds(line: &mut String, value: Option<Duration>) {
+    match value {
+        Some(value) => {
+            let _ = write!(line, "{:.6}", value.as_secs_f64());
+        }
+        None => line.push('-'),
+    }
+}
+
+/// Writes `value` escaped, or `-` without one.
+fn push_text(line: &mut String, value: Option<&str>) {
+    push_escaped(line, value.unwrap_or("-"));
+}
+
 /// Writes `value` as a JSON string.
 fn push_json_string(line: &mut String, value: &str) {
     line.push('"');
@@ -331,6 +500,8 @@ struct Writer {
     output: Output,
     /// Format of the lines.
     format: AccessLogFormat,
+    /// The headers that the lines hold.
+    headers: Arc<LoggedHeaders>,
     /// How the lines write times.
     time: LogTime,
     /// Set when the file should be opened again.
@@ -394,9 +565,10 @@ impl Writer {
     /// Writes the line of `record`, using `line` as a buffer.
     fn write(&mut self, record: &Record, line: &mut String) {
         line.clear();
-        match self.format {
-            AccessLogFormat::Json => record.json(line, &self.time),
+        match &self.format {
+            AccessLogFormat::Json => record.json(line, &self.time, &self.headers),
             AccessLogFormat::Combined => record.combined(line, &self.time),
+            AccessLogFormat::Line(format) => record.line(line, format, &self.time),
         }
         line.push('\n');
         let written = self.output.write(line.as_bytes());
@@ -534,17 +706,73 @@ mod tests {
             referer: None,
             tls: Some("TLSv1.3".to_owned()),
             error: None,
+            request_headers: Box::default(),
+            response_headers: Box::default(),
         }
+    }
+
+    /// The headers of the lines of format `format` that also ask for `request` and `response`.
+    fn headers(format: &str, request: &[&str], response: &[&str]) -> LoggedHeaders {
+        let parse = |names: &[&str]| names.iter().map(|name| name.parse().unwrap()).collect();
+        LoggedHeaders::new(&AccessLogSettings {
+            format: format.parse().unwrap(),
+            request_headers: parse(request),
+            response_headers: parse(response),
+            path: None,
+        })
     }
 
     /// JSON lines hold every field, nulls for those not set, and escaped strings.
     #[test]
     fn writes_json_lines() {
         let mut line = String::new();
-        record().json(&mut line, &LogTime::default());
+        record().json(&mut line, &LogTime::default(), &LoggedHeaders::default());
         assert_eq!(
             line,
             r#"{"time":"2025-10-29T00:00:00.123Z","client_ip":"::1","client_port":52000,"proxy_ip":"10.0.0.9","method":"GET","host":"api.local","uri":"/v1/users?q=a b","protocol":"HTTP/1.1","status":200,"request_bytes":0,"response_bytes":1234,"duration":0.001500,"listener":"web","route":"api","upstream":"app","target":"10.0.0.1:80","upstream_duration":0.001200,"consumer":"alice","request_id":"0123abcd","user_agent":"say \"hi\"\t\\ é","referer":null,"tls":"TLSv1.3","error":null}"#
+        );
+    }
+
+    /// JSON lines take the headers asked for in objects of their own, null for those missing.
+    #[test]
+    fn adds_headers_to_json_lines() {
+        let headers = headers("json", &["X-Tenant", "X-None"], &["Age"]);
+        let mut request = HMap::new();
+        request.insert("x-tenant", "acme \"inc\"".parse().unwrap());
+        let record = Record {
+            request_headers: values(&headers.request, Some(&request)),
+            response_headers: values(&headers.response, None),
+            ..record()
+        };
+        let mut line = String::new();
+        record.json(&mut line, &LogTime::default(), &headers);
+        let expected = r#""error":null,"request_headers":{"X-Tenant":"acme \"inc\"","X-None":null},"response_headers":{"Age":null}}"#;
+        assert!(line.ends_with(expected), "{line}");
+    }
+
+    /// A line of its own holds what its placeholders name, each header at its place, `-` for
+    /// what is missing, and text from requests escaped.
+    #[test]
+    fn writes_lines_of_their_own() {
+        let format = "{time} {client_ip}:{client_port} {proxy_ip} \"{method} {uri} {protocol}\" {status} {request_bytes}/{response_bytes} {duration} {listener}/{route}/{upstream}/{target} {upstream_duration} {consumer} {request_id} \"{user_agent}\" {referer} {tls} {error} {response_header.Age} {header.B} {header.A} {host}";
+        let headers = headers(format, &[], &[]);
+        assert_eq!((headers.request.len(), headers.response.len()), (2, 1));
+        let mut request = HMap::new();
+        request.insert("a", "1".parse().unwrap());
+        request.insert("b", "x y\"".parse().unwrap());
+        let record = Record {
+            request_headers: values(&headers.request, Some(&request)),
+            response_headers: values(&headers.response, Some(&request)),
+            ..record()
+        };
+        let AccessLogFormat::Line(format) = format.parse().unwrap() else {
+            panic!("expected a line");
+        };
+        let mut line = String::new();
+        record.line(&mut line, &format, &LogTime::default());
+        assert_eq!(
+            line,
+            r#"2025-10-29T00:00:00.123Z ::1:52000 10.0.0.9 "GET /v1/users?q=a b HTTP/1.1" 200 0/1234 0.001500 web/api/app/10.0.0.1:80 0.001200 alice 0123abcd "say \x22hi\x22\x09\x5C \xC3\xA9" - TLSv1.3 - - x y\x22 1 api.local"#
         );
     }
 
@@ -568,7 +796,7 @@ mod tests {
         };
         let time = LogTime::new(&settings);
         let mut line = String::new();
-        record().json(&mut line, &time);
+        record().json(&mut line, &time, &LoggedHeaders::default());
         assert!(
             line.starts_with(r#"{"time":"2025/10/29 00:00:00.123","client_ip":"#),
             "{line}"
@@ -589,6 +817,7 @@ mod tests {
         let settings = AccessLogSettings {
             format: AccessLogFormat::Combined,
             path: Some(PathBuf::from("logs/access.log")),
+            ..AccessLogSettings::default()
         };
         let log = AccessLog::open(&settings, LogTime::default(), dir.path()).unwrap();
         let path = dir.path().join("logs/access.log");
@@ -611,6 +840,7 @@ mod tests {
         let settings = AccessLogSettings {
             format: AccessLogFormat::Combined,
             path: Some(PathBuf::from("access.log")),
+            ..AccessLogSettings::default()
         };
         let log = AccessLog::open(&settings, LogTime::default(), dir.path()).unwrap();
         for _ in 0..1000 {

@@ -10,8 +10,9 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    AccessRules, Action, ByteSize, ErrorPages, Files, HashKey, HeaderName, HeaderRules, IpNet,
-    Method, Name, RateLimit, Redirect, Respond, Rewrite, RouteAuth, RouteTimeouts, SplitPart,
+    AccessRules, Action, BandwidthLimit, ByteSize, ConcurrencyLimit, ErrorPages, Files, HashKey,
+    HeaderName, HeaderRules, IpNet, Method, Name, RateLimit, Redirect, Respond, Rewrite, RouteAuth,
+    RouteTimeouts, SplitPart,
 };
 
 /// A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of
@@ -107,10 +108,14 @@ pub struct Route {
     /// `{ requests = 100, per = "1s" }`; more are answered with 429.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimit>,
-    /// The most requests of the route in progress at once; more are answered with 503 right
-    /// away.
+    /// The most requests in progress at once, for the whole route, such as `500`, or for each
+    /// client or another key, such as `{ requests = 10, key = "client_ip" }`; more are answered
+    /// with 503 right away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub concurrency_limit: Option<u32>,
+    pub concurrency_limit: Option<ConcurrencyLimit>,
+    /// How fast each response is sent at most, such as `{ rate = "1MiB", after = "10MiB" }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_limit: Option<BandwidthLimit>,
     /// The largest request body, such as `"10MiB"`; larger ones are answered with 413. Without
     /// it, any size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -946,6 +951,7 @@ mod tests {
             upstream = "api"
             rate_limit = { requests = 100, per = "1s" }
             concurrency_limit = 50
+            bandwidth_limit = { rate = "1MiB", after = "10MiB" }
             max_body_size = "10MiB"
             "#,
         )
@@ -955,12 +961,17 @@ mod tests {
             (rate_limit.requests, rate_limit.per.get().as_secs()),
             (100, 1)
         );
-        assert_eq!(route.concurrency_limit, Some(50));
+        assert_eq!(route.concurrency_limit.as_ref().unwrap().requests, 50);
+        let bandwidth = route.bandwidth_limit.unwrap();
+        assert_eq!(
+            (bandwidth.rate.bytes(), bandwidth.after()),
+            (1 << 20, 10 << 20)
+        );
         assert_eq!(route.max_body_size.map(ByteSize::bytes), Some(10 << 20));
         let json = serde_json::to_string(&route).unwrap();
         assert_eq!(
             json,
-            r#"{"upstream":"api","rate_limit":{"requests":100,"per":"1s"},"concurrency_limit":50,"max_body_size":"10MiB"}"#
+            r#"{"upstream":"api","rate_limit":{"requests":100,"per":"1s"},"concurrency_limit":50,"bandwidth_limit":{"rate":"1MiB","after":"10MiB"},"max_body_size":"10MiB"}"#
         );
         assert_eq!(serde_json::from_str::<Route>(&json).unwrap(), route);
         let toml = toml::to_string(&route).unwrap();

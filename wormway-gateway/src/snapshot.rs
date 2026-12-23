@@ -396,6 +396,7 @@ mod tests {
     use wormway_core::routing::RequestHeaders;
 
     use super::*;
+    use crate::limit::Key;
 
     /// A request without headers.
     struct NoHeaders;
@@ -538,8 +539,14 @@ mod tests {
             one.rate_limit.as_ref().unwrap(),
             two.rate_limit.as_ref().unwrap()
         ));
-        assert!(Arc::ptr_eq(&one.inflight, &two.inflight));
-        assert_eq!(two.concurrency_limit, Some(6));
+        let enter = |route: &CompiledRoute| {
+            let limit = route.concurrency_limit.as_ref().unwrap();
+            limit.enter(&Key::Route)
+        };
+        let places: Vec<_> = (0..5).map(|_| enter(one)).collect();
+        assert!(places.iter().all(Option::is_some) && enter(one).is_none());
+        let sixth = enter(two);
+        assert!(sixth.is_some() && enter(two).is_none());
 
         let changed = unrelated.replace("requests = 2", "requests = 3");
         let third = second
@@ -551,7 +558,9 @@ mod tests {
             two.rate_limit.as_ref().unwrap(),
             three.rate_limit.as_ref().unwrap()
         ));
-        assert!(Arc::ptr_eq(&two.inflight, &three.inflight));
+        assert!(enter(three).is_none());
+        drop(sixth);
+        assert!(enter(three).is_some());
 
         let fourth = third
             .compile(&parse(BASE), &files(), &prober())

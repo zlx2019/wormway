@@ -125,6 +125,18 @@ export function ListenerForm() {
           hint={t("listeners.keepaliveRequestsHint")}
           placeholder="1000"
         />
+        <TextSetting
+          path="http.body_timeout"
+          label={t("listeners.bodyTimeout")}
+          hint={t("listeners.bodyTimeoutHint")}
+          placeholder="60s"
+        />
+        <TextSetting
+          path="http.send_timeout"
+          label={t("listeners.sendTimeout")}
+          hint={t("listeners.sendTimeoutHint")}
+          placeholder="60s"
+        />
         <SwitchSetting
           path="http.h2c"
           label={t("listeners.h2c")}

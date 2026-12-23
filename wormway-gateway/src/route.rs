@@ -3,14 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use bytes::Bytes;
 use http::HeaderValue;
 use pingora::http::RequestHeader;
 use wormway_core::config::{
-    Action, ByteSize, HashKey, Issue, Name, Placeholder, Redirect, Respond, Route, RouteTimeouts,
-    SplitPart, Template, TextRegex,
+    Action, BandwidthLimit, ByteSize, HashKey, Issue, Name, Placeholder, Redirect, Respond, Route,
+    RouteTimeouts, SplitPart, Template, TextRegex,
 };
 use wormway_core::net::AccessList;
 
@@ -20,7 +19,7 @@ use crate::fetch::Fetcher;
 use crate::files::FileServer;
 use crate::forward_auth::ForwardAuth;
 use crate::headers::HeaderEdits;
-use crate::limit::RateLimiter;
+use crate::limit::{ConcurrencyLimiter, RateLimiter};
 use crate::request;
 use crate::stats::Window;
 use crate::telemetry::RequestMetrics;
@@ -55,11 +54,11 @@ pub(crate) struct CompiledRoute {
     pub(crate) stats: Arc<Window>,
     /// The rate limit, whose buckets are kept while its settings stay the same.
     pub(crate) rate_limit: Option<Arc<RateLimiter>>,
-    /// The most requests in progress at once, if limited.
-    pub(crate) concurrency_limit: Option<usize>,
-    /// The requests in progress while the route limits them, counted across configurations
-    /// while the route keeps its name.
-    pub(crate) inflight: Arc<AtomicUsize>,
+    /// The limit on the requests in progress, which are counted across configurations while the
+    /// route keeps its name and counts by the same key.
+    pub(crate) concurrency_limit: Option<ConcurrencyLimiter>,
+    /// How fast responses are sent, if limited.
+    pub(crate) bandwidth_limit: Option<BandwidthLimit>,
     /// The largest request body in bytes, if limited.
     pub(crate) max_body_size: Option<u64>,
     /// Which client addresses may use the route.
@@ -195,8 +194,11 @@ impl CompiledRoute {
             access_log: route.access_log(),
             stats: running.map_or_else(Arc::default, |running| running.stats.clone()),
             rate_limit,
-            concurrency_limit: route.concurrency_limit.map(|limit| limit as usize),
-            inflight: running.map_or_else(Arc::default, |running| running.inflight.clone()),
+            concurrency_limit: route.concurrency_limit.as_ref().map(|settings| {
+                let running = running.and_then(|running| running.concurrency_limit.as_ref());
+                ConcurrencyLimiter::new(settings, running)
+            }),
+            bandwidth_limit: route.bandwidth_limit,
             max_body_size: route.max_body_size.map(ByteSize::bytes),
             access: route.access.list(),
             auth,
@@ -362,7 +364,7 @@ mod tests {
             tls: false,
             id: &RequestId::new(),
             consumer: None,
-            cookies: &[],
+            own: &[],
             regexes: &[],
         };
         let target = RedirectTarget::new(&redirect).unwrap();

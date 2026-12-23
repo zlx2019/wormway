@@ -79,15 +79,15 @@ impl HeaderEdits {
         self.set.len() + self.add.len()
     }
 
-    /// Completes `response`, the answer to `request`: adds the cookies that the authentication
-    /// service of the route set, then makes the changes.
+    /// Completes `response`, the answer to `request`: adds what Wormway tells the client itself,
+    /// then makes the changes.
     pub(crate) fn finish(
         &self,
         response: &mut ResponseHeader,
         request: &RequestHeader,
         facts: &Facts<'_>,
     ) -> pingora::Result<()> {
-        add_cookies(response, facts.cookies)?;
+        add_own(response, facts.own)?;
         self.apply(response, request, facts)
     }
 
@@ -146,13 +146,18 @@ impl HeaderEdits {
     }
 }
 
-/// Adds `cookies`, those that the authentication service of the route set, to `response`.
-pub(crate) fn add_cookies(
+/// Puts `own`, the headers that Wormway tells the client itself, into `response`: cookies next to
+/// those that are there, and the others in place of what is.
+pub(crate) fn add_own(
     response: &mut ResponseHeader,
-    cookies: &[HeaderValue],
+    own: &[(CasedHeaderName, HeaderValue)],
 ) -> pingora::Result<()> {
-    for cookie in cookies {
-        response.append_header(http::header::SET_COOKIE, cookie.clone())?;
+    for (name, value) in own {
+        if *name.name() == http::header::SET_COOKIE {
+            response.append_header(name, value.clone())?;
+        } else {
+            response.insert_header(name, value.clone())?;
+        }
     }
     Ok(())
 }
@@ -439,7 +444,7 @@ mod tests {
             tls: true,
             id: &RequestId::new(),
             consumer: Some("alice"),
-            cookies: &[],
+            own: &[],
             regexes: &[],
         };
         HeaderEdits::new(rules)

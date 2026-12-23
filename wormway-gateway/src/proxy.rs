@@ -12,12 +12,12 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode, Version};
-use pingora::http::{Method, RequestHeader, ResponseHeader};
+use pingora::http::{CasedHeaderName, Method, RequestHeader, ResponseHeader};
 use pingora::lb::Backend;
 use pingora::proxy::{FailToProxy, ProxyHttp, ProxyWarnLogContext, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorSource, ErrorType, HTTPStatus, RetryType};
-use wormway_core::config::{HashKey, Name, RateLimitKey};
+use wormway_core::config::{HashKey, LimitKey, Listener, Name};
 use wormway_core::routing::{self, Request};
 use wormway_tls::{Challenges, ClientIdentity};
 
@@ -28,7 +28,7 @@ use crate::compress;
 use crate::errors::{self, Page};
 use crate::files;
 use crate::headers::{self, HeaderEdits, RequestId};
-use crate::limit::{self, Key};
+use crate::limit::{self, Key, Pace, Place};
 use crate::probe::describe;
 use crate::request::{self, Headers};
 use crate::route::{CompiledRoute, FixedResponse, Handler, RedirectTarget};
@@ -38,8 +38,15 @@ use crate::telemetry::{self, RequestMetrics};
 use crate::template::Facts;
 use crate::upstream::{CompiledUpstream, Inflight, Picked};
 
+/// The header that sets cookies.
+static SET_COOKIE: CasedHeaderName = CasedHeaderName::from_static("set-cookie", "Set-Cookie");
 /// Where HTTP-01 challenges of ACME ask for the answer to a token.
 const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
+
+/// How long the rest of a request body may take to arrive after an answer that did not need it,
+/// before the connection closes instead of taking the next request, as `lingering_time` of
+/// Nginx.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Serves the requests of one listener.
 pub(crate) struct Proxy {
@@ -50,6 +57,10 @@ pub(crate) struct Proxy {
     /// Seconds a kept-alive HTTP/1.1 connection waits for its next request; `None` turns
     /// keep-alive off.
     keepalive: Option<u64>,
+    /// How long a client may pause while it sends a request body.
+    body_timeout: Duration,
+    /// How long a client may take in nothing more of a response.
+    send_timeout: Duration,
     /// Whether the listener has TLS, for `X-Forwarded-Proto`.
     tls: bool,
     /// Tells the clients behind the trusted proxies.
@@ -102,15 +113,18 @@ pub(crate) struct RequestContext {
     /// progress.
     challenge: Option<String>,
     /// The request counted among those of its route in progress, while the route limits them.
-    admitted: Option<Inflight>,
+    admitted: Option<Place>,
     /// Bytes of the request body read so far, while the route limits its size.
     body_bytes: u64,
     /// Why the limits or the authentication of the route turned the request away, if they did.
     turned_away: Option<Cow<'static, str>>,
     /// The consumer that the authentication of the route found.
     consumer: Option<String>,
-    /// Cookies that the authentication service of the route set, for the client.
-    cookies: Vec<HeaderValue>,
+    /// Headers for the client besides those of the response: the cookies of the authentication
+    /// service of the route, and where the client stands with its rate limit.
+    own_headers: Vec<(CasedHeaderName, HeaderValue)>,
+    /// Slows the response down, if the route limits how fast responses are sent.
+    pace: Option<Pace>,
     /// The error page to send in place of the content of the upstream.
     replacement: Option<Bytes>,
     /// Whether the error of the upstream gives way to an error page that `fail_to_proxy` sends.
@@ -118,28 +132,30 @@ pub(crate) struct RequestContext {
 }
 
 impl Proxy {
-    /// Creates the application of `listener`, which has TLS if `tls` and the clients that
-    /// `clients` tells, writing a line for every request to `access_log` if set, and answering
-    /// the HTTP-01 challenges of `challenges`.
+    /// Creates the application of listener `name` with `settings`, keeping HTTP/1.1 connections
+    /// for `keepalive` seconds, writing a line for every request to `access_log` if set, and
+    /// answering the HTTP-01 challenges of `challenges`. The settings passed validation, so this
+    /// fails only if the validation rules miss a case.
     pub(crate) fn new(
-        listener: Name,
-        snapshot: Arc<ArcSwap<GatewaySnapshot>>,
+        name: Name,
+        settings: &Listener,
         keepalive: Option<u64>,
-        tls: bool,
-        clients: Clients,
+        snapshot: Arc<ArcSwap<GatewaySnapshot>>,
         access_log: Option<AccessLog>,
         challenges: Challenges,
-    ) -> Self {
-        Self {
-            unrouted: RequestMetrics::new(listener.clone(), None),
-            listener,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            unrouted: RequestMetrics::new(name.clone(), None),
+            listener: name,
             snapshot,
             keepalive,
-            tls,
-            clients,
+            body_timeout: settings.http.body_timeout().get(),
+            send_timeout: settings.http.send_timeout().get(),
+            tls: settings.tls.is_some(),
+            clients: Clients::new(settings)?,
             access_log,
             challenges,
-        }
+        })
     }
 
     /// Finds the route of `request`, sent by `client`, in `snapshot`, by its normalized path.
@@ -169,7 +185,7 @@ impl Proxy {
             tls: self.tls,
             id: &ctx.request_id,
             consumer: ctx.consumer.as_deref(),
-            cookies: &ctx.cookies,
+            own: &ctx.own_headers,
             regexes: ctx.route.as_ref().map_or(&[], |route| &route.regexes),
         }
     }
@@ -204,15 +220,16 @@ impl ProxyHttp for Proxy {
             body_bytes: 0,
             turned_away: None,
             consumer: None,
-            cookies: Vec::new(),
+            own_headers: Vec::new(),
+            pace: None,
             replacement: None,
             intercepted: false,
         }
     }
 
-    /// Applies the keep-alive timeout of the listener, tells who sent the request and finds its
-    /// route, unless it asks for the answer to an HTTP-01 challenge in progress, which comes before every
-    /// route. The route decides on compression, which has to be on before the compression
+    /// Applies the time limits of the listener, tells who sent the request and finds its route,
+    /// unless it asks for the answer to an HTTP-01 challenge in progress, which comes before
+    /// every route. The route decides on compression, which has to be on before the compression
     /// module reads the request headers, right after this.
     async fn early_request_filter(
         &self,
@@ -224,6 +241,9 @@ impl ProxyHttp for Proxy {
         if session.get_keepalive().is_some() {
             session.set_keepalive(self.keepalive);
         }
+        session.set_read_timeout(Some(self.body_timeout));
+        session.set_write_timeout(Some(self.send_timeout));
+        session.set_total_drain_timeout(Some(DRAIN_TIMEOUT));
         let request = session.req_header();
         ctx.client = self.clients.identify(peer(session), request);
         ctx.identity = identity(session);
@@ -248,6 +268,7 @@ impl ProxyHttp for Proxy {
         if route.compress {
             compress::enable(session);
         }
+        ctx.pace = route.bandwidth_limit.as_ref().map(Pace::new);
         Ok(())
     }
 
@@ -469,6 +490,11 @@ impl ProxyHttp for Proxy {
     ) -> pingora::Result<()> {
         let status = upstream_response.status;
         if !status.is_informational() || status == StatusCode::SWITCHING_PROTOCOLS {
+            if status == StatusCode::SWITCHING_PROTOCOLS {
+                // A client that only listens is not one that stopped sending a body: the time
+                // limits of the upstream decide how long the connection may be silent.
+                session.set_read_timeout(None);
+            }
             ctx.answered = true;
             ctx.upstream_duration = ctx.upstream_started.map(|started| started.elapsed());
             if self.pass_over(session, status.as_u16(), ctx) {
@@ -533,7 +559,7 @@ impl ProxyHttp for Proxy {
         if let Some(access_log) = &self.access_log
             && route.is_none_or(|route| route.access_log)
         {
-            access_log.write(self.record(session, error, ctx, status, duration));
+            access_log.write(self.record(access_log, session, error, ctx, status));
         }
     }
 
@@ -634,7 +660,8 @@ impl ProxyHttp for Proxy {
     }
 
     /// Sends the error page that takes the place of the content of the upstream, once that has
-    /// arrived in full, so that the connection to the upstream can be used again.
+    /// arrived in full, so that the connection to the upstream can be used again, and tells how
+    /// long to wait before the content goes out under the bandwidth limit of the route.
     async fn response_body_filter(
         &self,
         _session: &mut Session,
@@ -645,15 +672,18 @@ impl ProxyHttp for Proxy {
         if ctx.replacement.is_some() {
             *body = ctx.replacement.take_if(|_| end_of_stream);
         }
-        Ok(None)
+        let (Some(pace), Some(content)) = (&mut ctx.pace, body) else {
+            return Ok(None);
+        };
+        Ok(pace.wait(content.len(), Instant::now()))
     }
 }
 
 impl Proxy {
     /// Checks the access rules, the limits and the authentication of `route` for the request, in
-    /// this order: the address of the client, the requests in progress, the length of the body,
-    /// the rate unless it counts by consumer, the credentials, the consumers that the route lets
-    /// through, and the rate by consumer. Returns why the request is turned away, if it is.
+    /// this order: the address of the client, the length of the body, the requests in progress
+    /// and the rate, the credentials, the consumers that the route lets through, and the limits
+    /// that count by consumer. Returns why the request is turned away, if it is.
     async fn admit(
         &self,
         session: &mut Session,
@@ -663,33 +693,21 @@ impl Proxy {
         if !route.access.is_open() && !ctx.client.ip.is_some_and(|ip| route.access.admits(ip)) {
             return Some(Rejection::Refused);
         }
-        if let Some(limit) = route.concurrency_limit {
-            ctx.admitted = Inflight::within(&route.inflight, limit);
-            if ctx.admitted.is_none() {
-                return Some(Rejection::Busy);
-            }
-        }
         if let Some(limit) = route.max_body_size
             && request::content_length(session.req_header()).is_some_and(|length| length > limit)
         {
             return Some(Rejection::TooLarge);
         }
-        let by_consumer = route
-            .rate_limit
-            .as_ref()
-            .is_some_and(|limiter| *limiter.key() == RateLimitKey::Consumer);
-        if !by_consumer && let Some(rejection) = limit_rate(session, &ctx.client, route, None) {
+        // Limits that count by consumer come after the authentication, the others before it.
+        let rejection = limit_requests(session, ctx, route, false);
+        if rejection.is_some() {
+            return rejection;
+        }
+        let auth = route.auth.as_ref()?;
+        if let Err(rejection) = self.authenticate(session, ctx, auth).await {
             return Some(rejection);
         }
-        if let Some(auth) = &route.auth
-            && let Err(rejection) = self.authenticate(session, ctx, auth).await
-        {
-            return Some(rejection);
-        }
-        if by_consumer {
-            return limit_rate(session, &ctx.client, route, ctx.consumer.as_deref());
-        }
-        None
+        limit_requests(session, ctx, route, true)
     }
 
     /// Checks the request against `auth`, the authentication of its route, and notes its
@@ -712,7 +730,9 @@ impl Proxy {
             .await
             .map_err(|refusal| Rejection::from_auth(refusal, auth))?;
         ctx.consumer = grant.consumer;
-        ctx.cookies = grant.cookies;
+        let cookies = grant.cookies.into_iter();
+        ctx.own_headers
+            .extend(cookies.map(|cookie| (SET_COOKIE.clone(), cookie)));
         let request = session.req_header_mut();
         for (name, value) in grant.headers {
             request
@@ -782,8 +802,8 @@ impl Proxy {
     }
 
     /// Completes `response`, an answer that Wormway gives in place of what the route is for: with
-    /// the cookies of its authentication service and its header changes, except on routes with
-    /// files, whose changes are for the files.
+    /// what it tells the client itself and the header changes of the route, except on routes
+    /// with files, whose changes are for the files.
     fn finish_answer(
         &self,
         session: &Session,
@@ -795,7 +815,7 @@ impl Proxy {
                 let (request, facts) = (session.req_header(), self.facts(ctx));
                 route.response_headers.finish(response, request, &facts)
             }
-            _ => headers::add_cookies(response, &ctx.cookies),
+            _ => headers::add_own(response, &ctx.own_headers),
         }
     }
 
@@ -920,15 +940,15 @@ impl Proxy {
         }
     }
 
-    /// Returns the access log line of a request that ended with `status` after `duration`, and
-    /// with `error` if it failed.
+    /// Returns what `access_log` keeps of a request that ended with `status`, and with `error`
+    /// if it failed.
     fn record(
         &self,
+        access_log: &AccessLog,
         session: &Session,
         error: Option<&Error>,
         ctx: &RequestContext,
         status: u16,
-        duration: Duration,
     ) -> Record {
         let request = session.req_header();
         let header = |name: &str| {
@@ -955,7 +975,7 @@ impl Proxy {
             status,
             request_bytes: session.body_bytes_read(),
             response_bytes: session.body_bytes_sent(),
-            duration,
+            duration: ctx.started.elapsed(),
             listener: self.listener.clone(),
             route: ctx.route.as_ref().map(|route| route.name.clone()),
             upstream: ctx
@@ -969,6 +989,9 @@ impl Proxy {
             user_agent: header("user-agent"),
             referer: header("referer"),
             tls,
+            request_headers: access_log.request_headers(&request.headers),
+            response_headers: access_log
+                .response_headers(session.response_written().map(|response| &response.headers)),
             error: match &ctx.turned_away {
                 Some(reason) => Some(reason.clone().into_owned()),
                 None => error.map(describe),
@@ -1118,22 +1141,35 @@ impl Rejection {
     }
 }
 
-/// Counts the request of `client` against the rate limit of `route`, if it has one, with
-/// `consumer` as the consumer of the request. Returns the rejection when its key has used up its
-/// requests.
-fn limit_rate(
+/// Counts the request against the limits of `route` on the requests in progress and on their
+/// rate: those that count by consumer if `by_consumer`, otherwise the others. Returns the
+/// rejection when one of them is reached.
+fn limit_requests(
     session: &Session,
-    client: &Client,
+    ctx: &mut RequestContext,
     route: &CompiledRoute,
-    consumer: Option<&str>,
+    by_consumer: bool,
 ) -> Option<Rejection> {
+    let counts_now = |key: &LimitKey| (*key == LimitKey::Consumer) == by_consumer;
+    if let Some(limiter) = &route.concurrency_limit
+        && counts_now(limiter.key())
+    {
+        let consumer = ctx.consumer.as_deref();
+        let key = limit_key(session, &ctx.client, limiter.key(), consumer);
+        ctx.admitted = Some(match limiter.enter(&key) {
+            Some(place) => place,
+            None => return Some(Rejection::Busy),
+        });
+    }
     let limiter = route.rate_limit.as_ref()?;
-    let wait = limiter
-        .check(
-            &rate_key(session, client, limiter.key(), consumer),
-            Instant::now(),
-        )
-        .err()?;
+    if !counts_now(limiter.key()) {
+        return None;
+    }
+    let consumer = ctx.consumer.as_deref();
+    let key = limit_key(session, &ctx.client, limiter.key(), consumer);
+    let standing = limiter.check(&key, Instant::now());
+    ctx.own_headers.extend(limiter.headers(&standing));
+    let wait = standing.wait?;
     telemetry::rate_limited(&route.name);
     Some(Rejection::Limited(wait))
 }
@@ -1177,23 +1213,23 @@ fn content_follows(session: &Session, response: &ResponseHeader) -> bool {
     response.version != Version::HTTP_2 && length.is_none_or(|length| length != "0")
 }
 
-/// Returns what the rate limit counts the request by: the client IP address, the value of a
-/// header, `consumer`, or the client IP address when the request has no such value.
-fn rate_key<'a>(
+/// Returns what a limit counts the request by: the client IP address, the value of a header,
+/// `consumer`, or the client IP address when the request has no such value.
+fn limit_key<'a>(
     session: &'a Session,
     client: &Client,
-    key: &RateLimitKey,
+    key: &LimitKey,
     consumer: Option<&'a str>,
 ) -> Key<'a> {
     let value = match key {
-        RateLimitKey::Route => return Key::Route,
-        RateLimitKey::Header(name) => session
+        LimitKey::Route => return Key::Route,
+        LimitKey::Header(name) => session
             .req_header()
             .headers
             .get(name.as_str())
             .map(HeaderValue::as_bytes),
-        RateLimitKey::Consumer => consumer.map(str::as_bytes),
-        RateLimitKey::ClientIp => None,
+        LimitKey::Consumer => consumer.map(str::as_bytes),
+        LimitKey::ClientIp => None,
     };
     match value {
         Some(value) => Key::Value(value),
@@ -1212,6 +1248,8 @@ pub(crate) fn error_status(e: &Error) -> u16 {
             ErrorSource::Upstream,
         ) => 504,
         (_, ErrorSource::Upstream) => 502,
+        // The rest of the request did not come in time.
+        (ErrorType::ReadTimedout, ErrorSource::Downstream) => 408,
         (
             ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed,
             ErrorSource::Downstream,

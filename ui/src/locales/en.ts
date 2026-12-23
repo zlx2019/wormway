@@ -244,6 +244,9 @@ export const en = {
       "Relative to the configuration file. Files under a segment that starts with a dot are never sent, except under .well-known.",
     index: "Index files",
     indexHint: "Tried in order for a path that ends with /. Empty: index.html.",
+    extensions: "Extensions to try",
+    extensionsHint:
+      "One per line, such as html: /about then sends about.html when no file has that name.",
     fallback: "Fallback",
     fallbackHint:
       "A file in the directory, such as /index.html, sent with 200 for paths without a file: the page of a single-page application.",
@@ -291,9 +294,22 @@ export const en = {
     keyHeader: "Header",
     keyConsumer: "Consumer",
     keyRoute: "Whole route",
+    burst: "At once",
+    burstHint:
+      "The most requests that may come at once. Empty: as many as per period.",
+    rateHeaders: "Tell clients where they stand",
+    rateHeadersHint:
+      "In X-RateLimit-Limit, X-RateLimit-Remaining and X-RateLimit-Reset.",
+    bandwidth: "Bandwidth limit",
+    bandwidthHint: "How fast each response is sent at most.",
+    bandwidthRate: "Per second",
+    bandwidthAfter: "Full speed until",
+    bandwidthAfterHint:
+      "How much of each response goes out at full speed first. Empty: nothing.",
     limits: "Limits",
     concurrency: "Requests in progress",
-    concurrencyHint: "The most requests in progress at once; more get 503.",
+    concurrencyHint:
+      "The most requests in progress at once, of the whole route or of each client; more get 503.",
     maxBody: "Largest request body",
     maxBodyHint: "Such as 10MiB; larger ones get 413.",
     compress: "Compress answers",
@@ -413,6 +429,12 @@ export const en = {
     keepaliveRequests: "Requests per connection",
     keepaliveRequestsHint:
       "An HTTP/1.1 connection closes after this many requests; HTTP/2 has no such limit.",
+    bodyTimeout: "Request body time limit",
+    bodyTimeoutHint:
+      "How long a client may pause while it sends a request body over HTTP/1.1; then it gets 408.",
+    sendTimeout: "Response time limit",
+    sendTimeoutHint:
+      "How long a client may take in nothing more of a response before its connection closes.",
     h2c: "HTTP/2 without TLS (h2c)",
     h2cHint: "Takes HTTP/2 from clients that start with it, besides HTTP/1.1.",
     proxies: "Behind proxies",

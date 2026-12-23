@@ -15,7 +15,9 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
+use bytes::Bytes;
 use http::HeaderValue;
 use pingora::http::{Method, RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
@@ -27,7 +29,8 @@ use self::lookup::{Body, Found, Reply};
 pub(crate) use self::mime::content_type;
 use self::request::Ask;
 use crate::compress;
-use crate::headers::add_cookies;
+use crate::headers::add_own;
+use crate::limit::Pace;
 use crate::route::CompiledRoute;
 use crate::template::Facts;
 
@@ -38,6 +41,8 @@ pub(crate) struct FileServer {
     root: PathBuf,
     /// The index files, tried in order.
     index: Vec<String>,
+    /// The extensions tried in order for paths that name no file.
+    extensions: Vec<String>,
     /// The file for paths without one.
     fallback: Option<Fallback>,
     /// Whether copies compressed ahead of time are sent.
@@ -100,6 +105,7 @@ impl FileServer {
         Ok(Self {
             root,
             index: files.index().into_iter().map(str::to_owned).collect(),
+            extensions: files.extensions.clone(),
             fallback,
             precompressed: files.precompressed(),
         })
@@ -312,30 +318,58 @@ async fn send(
             .response_headers
             .finish(&mut response, session.req_header(), facts)?;
     } else {
-        add_cookies(&mut response, facts.cookies)?;
+        add_own(&mut response, facts.own)?;
     }
     let empty = matches!(reply.body, Body::Empty);
     session
         .write_response_header(Box::new(response), empty)
         .await?;
+    let pace = route.bandwidth_limit.as_ref().map(Pace::new);
     match reply.body {
         Body::Empty => Ok(()),
-        Body::Whole(content) => session.write_response_body(Some(content), true).await,
-        Body::Stream { file, remaining } => stream(session, route, file, remaining).await,
+        Body::Whole(content) => write(session, content, pace).await,
+        Body::Stream { file, remaining } => stream(session, route, file, remaining, pace).await,
+    }
+}
+
+/// Sends all of `content`, in pieces under `pace`.
+async fn write(
+    session: &mut Session,
+    mut content: Bytes,
+    pace: Option<Pace>,
+) -> pingora::Result<()> {
+    if let Some(mut pace) = pace {
+        let most = usize::try_from(pace.piece()).unwrap_or(usize::MAX);
+        while content.len() > most {
+            let piece = content.split_to(most);
+            wait(&mut pace, piece.len()).await;
+            session.write_response_body(Some(piece), false).await?;
+        }
+        wait(&mut pace, content.len()).await;
+    }
+    session.write_response_body(Some(content), true).await
+}
+
+/// Waits until `pace` lets the next `count` bytes go out.
+async fn wait(pace: &mut Pace, count: usize) {
+    if let Some(wait) = pace.wait(count, Instant::now()) {
+        tokio::time::sleep(wait).await;
     }
 }
 
 /// Sends the next `remaining` bytes of `file` a chunk at a time, each read on the blocking pool
-/// once the previous one is written. A read that fails ends the response early, and the
-/// connection with it.
+/// once the previous one is written, under `pace`. A read that fails ends the response early,
+/// and the connection with it.
 async fn stream(
     session: &mut Session,
     route: &CompiledRoute,
     mut file: File,
     mut remaining: u64,
+    mut pace: Option<Pace>,
 ) -> pingora::Result<()> {
+    let most = pace.as_ref().map_or(u64::MAX, Pace::piece);
     while remaining > 0 {
-        let count = remaining.min(lookup::CHUNK);
+        let count = remaining.min(lookup::CHUNK).min(most);
         let (back, read) = tokio::task::spawn_blocking(move || {
             let read = lookup::read_chunk(&mut file, count);
             (file, read)
@@ -348,6 +382,9 @@ async fn stream(
             Error::because(ErrorType::FileReadError, "cannot read the file", error)
         })?;
         remaining -= count;
+        if let Some(pace) = &mut pace {
+            wait(pace, chunk.len()).await;
+        }
         session
             .write_response_body(Some(chunk), remaining == 0)
             .await?;

@@ -200,14 +200,38 @@ export function RouteForm() {
           label={t("routes.per")}
           placeholder="1s"
         />
+        <NumberSetting
+          path="rate_limit.burst"
+          label={t("routes.burst")}
+          hint={t("routes.burstHint")}
+        />
         <RateKeySetting />
+        <SwitchSetting
+          path="rate_limit.headers"
+          label={t("routes.rateHeaders")}
+          hint={t("routes.rateHeadersHint")}
+        />
+      </Section>
+      <Section
+        path="bandwidth_limit"
+        title={t("routes.bandwidth")}
+        hint={t("routes.bandwidthHint")}
+        initial={{ rate: "1MiB" }}
+      >
+        <TextSetting
+          path="bandwidth_limit.rate"
+          label={t("routes.bandwidthRate")}
+          placeholder="1MiB"
+        />
+        <TextSetting
+          path="bandwidth_limit.after"
+          label={t("routes.bandwidthAfter")}
+          hint={t("routes.bandwidthAfterHint")}
+          placeholder="10MiB"
+        />
       </Section>
       <Group title={t("routes.limits")}>
-        <NumberSetting
-          path="concurrency_limit"
-          label={t("routes.concurrency")}
-          hint={t("routes.concurrencyHint")}
-        />
+        <ConcurrencySetting />
         <TextSetting
           path="max_body_size"
           label={t("routes.maxBody")}
@@ -641,6 +665,12 @@ function ActionSetting() {
             hint={t("routes.indexHint")}
             placeholder="index.html"
           />
+          <LinesSetting
+            path="files.extensions"
+            label={t("routes.extensions")}
+            hint={t("routes.extensionsHint")}
+            placeholder="html"
+          />
           <TextSetting
             path="files.fallback"
             label={t("routes.fallback")}
@@ -705,17 +735,21 @@ function ApiKeySetting() {
   )
 }
 
-/** What the rate limit counts by: the client IP address unless set, a header, the consumer, or
- * the whole route. */
-function RateKeySetting() {
+/** What a limit counts by: the client IP address, a header, the consumer, or nothing, so that the
+ * whole route counts together. */
+function LimitKeyInput({
+  id,
+  value,
+  disabled,
+  onChange,
+}: {
+  id?: string
+  value: Json
+  disabled: boolean
+  onChange: (next: Json) => void
+}) {
   const { t } = useTranslation()
-  const id = useId()
-  const { value, set, messages, readOnly } = useSetting("rate_limit.key")
-  const kind = isObject(value)
-    ? "header"
-    : typeof value === "string"
-      ? value
-      : "client_ip"
+  const kind = isObject(value) ? "header" : String(value)
   const header =
     isObject(value) && typeof value.header === "string" ? value.header : ""
   const kinds = [
@@ -725,42 +759,99 @@ function RateKeySetting() {
     { value: "route", label: t("routes.keyRoute") },
   ]
   return (
+    <>
+      <NativeSelect
+        id={id}
+        value={kind}
+        className="shrink-0"
+        disabled={disabled}
+        aria-label={t("routes.key")}
+        onChange={(event) => {
+          const next = event.target.value
+          onChange(next === "header" ? { header } : next)
+        }}
+      >
+        {kinds.map((option) => (
+          <NativeSelectOption key={option.value} value={option.value}>
+            {option.label}
+          </NativeSelectOption>
+        ))}
+      </NativeSelect>
+      {kind === "header" && (
+        <Input
+          value={header}
+          placeholder="X-Tenant"
+          className="font-mono"
+          disabled={disabled}
+          aria-label={t("routes.keyHeader")}
+          onChange={(event) => onChange({ header: event.target.value })}
+        />
+      )}
+    </>
+  )
+}
+
+/** What the rate limit counts by: the client IP address unless set. */
+function RateKeySetting() {
+  const { t } = useTranslation()
+  const id = useId()
+  const { value, set, messages, readOnly } = useSetting("rate_limit.key")
+  return (
     <Field data-invalid={messages.length > 0}>
       <FieldLabel htmlFor={id}>{t("routes.key")}</FieldLabel>
       <div className="flex gap-2">
-        <NativeSelect
+        <LimitKeyInput
           id={id}
-          value={kind}
-          className="shrink-0"
+          value={value ?? "client_ip"}
           disabled={readOnly}
-          onChange={(event) => {
-            const next = event.target.value
-            set(
-              next === "client_ip"
-                ? undefined
-                : next === "header"
-                  ? { header }
-                  : next
-            )
-          }}
-        >
-          {kinds.map((option) => (
-            <NativeSelectOption key={option.value} value={option.value}>
-              {option.label}
-            </NativeSelectOption>
-          ))}
-        </NativeSelect>
-        {kind === "header" && (
-          <Input
-            value={header}
-            placeholder="X-API-Key"
-            className="font-mono"
-            disabled={readOnly}
-            aria-label={t("routes.keyHeader")}
-            onChange={(event) => set({ header: event.target.value })}
-          />
-        )}
+          onChange={(next) => set(next === "client_ip" ? undefined : next)}
+        />
       </div>
+      <FieldError errors={messages.map((message) => ({ message }))} />
+    </Field>
+  )
+}
+
+/** The requests in progress at once: a number for the whole route, or a table with a key. */
+function ConcurrencySetting() {
+  const { t } = useTranslation()
+  const id = useId()
+  const { value, set, messages, readOnly } = useSetting("concurrency_limit")
+  const requests = isObject(value) ? value.requests : value
+  const key = (isObject(value) ? value.key : undefined) ?? "route"
+  /** Writes the limit in its short form if it is for the whole route. */
+  const write = (count: Json | undefined, by: Json) =>
+    set(
+      count === undefined || by === "route"
+        ? count
+        : { requests: count, key: by }
+    )
+  return (
+    <Field data-invalid={messages.length > 0}>
+      <FieldLabel htmlFor={id}>{t("routes.concurrency")}</FieldLabel>
+      <div className="flex gap-2">
+        <Input
+          id={id}
+          type="number"
+          value={typeof requests === "number" ? requests : ""}
+          className="w-32 shrink-0"
+          disabled={readOnly}
+          onChange={(event) =>
+            write(
+              event.target.value === ""
+                ? undefined
+                : Number(event.target.value),
+              key
+            )
+          }
+        />
+        <LimitKeyInput
+          value={key}
+          disabled={readOnly || requests === undefined}
+          onChange={(next) => write(requests, next)}
+        />
+      </div>
+      <FieldDescription>{t("routes.concurrencyHint")}</FieldDescription>
       <FieldError errors={messages.map((message) => ({ message }))} />
     </Field>
   )

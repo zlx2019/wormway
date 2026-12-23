@@ -602,7 +602,7 @@ mod tests {
             tls: true,
             id: &RequestId::new(),
             consumer: None,
-            cookies: &[],
+            own: &[],
             regexes: &[],
         };
         match auth.check(request, &facts).await {

@@ -25,7 +25,6 @@ use wormway_runtime::{BoxError, BoxFuture, Connection, Service, ServiceFactory, 
 use wormway_tls::{Certificates, ClientIdentity};
 
 use crate::access_log::AccessLog;
-use crate::client::Clients;
 use crate::proxy::Proxy;
 use crate::snapshot::GatewaySnapshot;
 
@@ -83,13 +82,12 @@ impl ServiceFactory for HttpListeners {
         let keepalive = KeepAlive::new(listener.http.keepalive_timeout().get());
         let app = Proxy::new(
             name.clone(),
-            self.snapshot.clone(),
+            listener,
             keepalive.http1,
-            listener.tls.is_some(),
-            Clients::new(listener)?,
+            self.snapshot.clone(),
             self.access_log.clone(),
             self.certificates.challenges().clone(),
-        );
+        )?;
         // Pingora loads the system root certificates for its upstream connector here, and
         // panics when that fails, for example when SSL_CERT_FILE names a missing file.
         let mut proxy = panic::catch_unwind(AssertUnwindSafe(|| http_proxy(&self.conf, app)))

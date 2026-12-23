@@ -24,8 +24,13 @@ time_zone = "utc"           # utc | local (the TZ variable, otherwise the system
 
 # The access log, off unless this table is set: one line per request.
 [log.access]
-format = "json"             # json | combined (the format of Nginx and Apache)
+format = "json"             # json | combined (the format of Nginx and Apache) | a line of its own
+                            # with the fields of json as placeholders and any header, such as
+                            # '{client_ip} "{method} {uri}" {status} {duration} {header.X-Tenant}
+                            # {response_header.Content-Type}'
 path = "logs/access.log"    # relative to this file; standard output if not set; SIGUSR1 reopens it
+request_headers = ["X-Tenant"]        # headers to add to json lines; default: none
+response_headers = ["Content-Type"]
 
 [admin]
 listen = "127.0.0.1:9872"   # Admin API and dashboard
@@ -51,8 +56,9 @@ directory = "letsencrypt"   # letsencrypt-staging, or the https:// URL of anothe
 listen = ["0.0.0.0:8080"]   # add "[::]:8080" for IPv6: IPv6 addresses take IPv6 only
 protocol = "http"
 # Defaults. "0s" turns keep-alive off; an HTTP/1.1 connection closes after keepalive_requests
-# requests; h2c accepts HTTP/2 without TLS.
-http = { keepalive_timeout = "75s", keepalive_requests = 1000, h2c = false }
+# requests; a client may pause for body_timeout while it sends a request body, and take in nothing
+# of a response for send_timeout; h2c accepts HTTP/2 without TLS.
+http = { keepalive_timeout = "75s", keepalive_requests = 1000, body_timeout = "60s", send_timeout = "60s", h2c = false }
 
 # Behind a load balancer or a CDN, trusted_proxies tells whom to believe about the address of the
 # client; everyone else is taken for the client. It counts for rate limits, access rules, logs
@@ -108,10 +114,14 @@ timeouts = { read = "5m" }               # read and write, in place of those of 
 # error_pages = { 404 = "errors/404.html", 5xx = "errors/50x.html" }
 intercept_errors = false                 # default
 # Each client may send 100 requests at once and gets them back evenly over the second; more get
-# 429 with Retry-After. key: "client_ip" (default), "route" (all together), { header = "X-Tenant" },
-# or "consumer", which counts after auth.
-rate_limit = { requests = 100, per = "1s", key = "client_ip" }
-concurrency_limit = 500                  # more requests in progress get 503 right away
+# 429 with Retry-After. burst sets another number that may come at once. key: "client_ip"
+# (default), "route" (all together), { header = "X-Tenant" }, or "consumer", which counts after
+# auth. headers tells clients where they stand in X-RateLimit-Limit, -Remaining and -Reset.
+rate_limit = { requests = 100, per = "1s", burst = 100, key = "client_ip", headers = false }
+# More requests in progress get 503 right away: 500 for the whole route, or, by the same keys, a
+# number for each client and so on.
+concurrency_limit = { requests = 20, key = "client_ip" }
+bandwidth_limit = { rate = "1MiB", after = "10MiB" }         # per second for each response, after the first 10 MiB
 max_body_size = "10MiB"                  # B, KiB, MiB or GiB; larger bodies get 413
 # Requests must show the credentials of a consumer, looked for in this order: an API key in
 # X-API-Key (api_key = { header = "..." } for another header), a JWT in "Authorization: Bearer",
@@ -162,17 +172,18 @@ match = { paths = ["/maintenance"] }
 respond = { status = 503, body = "down for maintenance" }
 access_log = false                       # default true; leaves the route out of the access log
 
-# Or with files from a directory, as Nginx with root and try_files. The path of the request names
-# a file under root, which is relative to this file; a directory gets its index file when the
-# path ends with "/", or else a redirect to the path with it. Paths without a file get fallback
-# with 200, such as the page of a single-page application, or not_found with 404. precompressed
-# sends the .br, .zst or .gz copy next to a file to the clients that accept it. Files under a
-# segment that starts with "." are never sent, except under .well-known, and root may not hold
-# this file, the data directory or the access log. response_headers go to the files, 304 and
-# redirects, not to errors. rewrite = { strip_prefix = "/docs" } works as alias of Nginx.
+# Or with files from a directory, as Nginx with root and try_files. The path of the request names a
+# file under root, which is relative to this file; a directory gets its index file when the path
+# ends with "/", or else a redirect to the path with it. Paths without a file get fallback with
+# 200, such as the page of a single-page application, or not_found with 404. extensions finds
+# about.html for /about. precompressed sends the .br, .zst or .gz copy next to a file to the
+# clients that accept it. Files under a segment that starts with "." are never sent, except under
+# .well-known, and root may not hold this file, the data directory or the access log.
+# response_headers go to the files, 304 and redirects, not to errors. rewrite = { strip_prefix =
+# "/docs" } works as alias of Nginx.
 [routes.site]
 match = { hosts = ["www.example.com"] }
-files = { root = "dist", index = ["index.html"], fallback = "/index.html", precompressed = false }
+files = { root = "dist", index = ["index.html"], extensions = ["html"], fallback = "/index.html", precompressed = false }
 response_headers = { set = { "Cache-Control" = "no-cache" } }
 
 # Several upstreams can share the requests of a route by weight, for example to try a new version

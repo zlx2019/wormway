@@ -372,6 +372,7 @@ async fn logs_the_tls_and_http_versions() {
     let settings = AccessLogSettings {
         format: AccessLogFormat::Json,
         path: Some(log.clone()),
+        ..AccessLogSettings::default()
     };
     let access_log = AccessLog::open(&settings, LogTime::default(), Path::new("."))
         .expect("open the access log");

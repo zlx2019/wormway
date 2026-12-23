@@ -188,6 +188,7 @@ async fn authenticates_consumers() {
     let settings = AccessLogSettings {
         format: AccessLogFormat::Json,
         path: Some(log.clone()),
+        ..AccessLogSettings::default()
     };
     let access_log =
         AccessLog::open(&settings, LogTime::default(), Path::new(".")).expect("access log");

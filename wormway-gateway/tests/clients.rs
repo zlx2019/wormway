@@ -31,6 +31,7 @@ async fn start(settings: &str, routes: &str, dir: &Path) -> Server {
     let log = AccessLogSettings {
         format: AccessLogFormat::Json,
         path: Some(dir.join("access.log")),
+        ..AccessLogSettings::default()
     };
     let access_log = AccessLog::open(&log, LogTime::default(), dir).expect("access log");
     let config = format!(

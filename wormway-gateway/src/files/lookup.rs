@@ -84,9 +84,10 @@ enum Place {
     Nothing,
 }
 
-/// Finds what `ask` names under the root of `server`: a regular file, the first index file of
-/// a directory named with `/` at the end, or a directory named without it. Paths with a NUL
-/// byte or a hidden segment name nothing.
+/// Finds what `ask` names under the root of `server`: a regular file, the first one there with
+/// one of the extensions of the route after its name, the first index file of a directory named
+/// with `/` at the end, or a directory named without it. Paths with a NUL byte or a hidden
+/// segment name nothing.
 fn locate(server: &FileServer, ask: &Ask) -> Result<Place, Found> {
     let wanted = ask.path.as_slice();
     if !wanted.starts_with(b"/") || wanted.contains(&0) || is_hidden(wanted) {
@@ -94,14 +95,24 @@ fn locate(server: &FileServer, ask: &Ask) -> Result<Place, Found> {
     }
     let path = server.root.join(relative(wanted));
     let meta = match stat(&path) {
-        Ok(Some(meta)) => meta,
-        Ok(None) => return Ok(Place::Nothing),
+        Ok(meta) => meta,
         Err(error) => return Err(Found::Failed(error, path)),
     };
-    if meta.is_file() {
+    if meta.as_ref().is_some_and(Metadata::is_file) {
         return Ok(Place::File(path));
     }
-    if !meta.is_dir() {
+    if !ask.slash {
+        // Before the directory: sites are exported with both `blog.html` and `blog/`.
+        for extension in &server.extensions {
+            let file = with_extension(&path, extension);
+            match stat(&file) {
+                Ok(Some(meta)) if meta.is_file() => return Ok(Place::File(file)),
+                Ok(_) => {}
+                Err(error) => return Err(Found::Failed(error, file)),
+            }
+        }
+    }
+    if !meta.is_some_and(|meta| meta.is_dir()) {
         return Ok(Place::Nothing);
     }
     if !ask.slash {

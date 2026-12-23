@@ -112,6 +112,10 @@ pub struct Files {
     /// redirected to the path with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<Vec<String>>,
+    /// Extensions to try, in order, for a path that names no file, such as `["html"]`: `/about`
+    /// is `about.html` then, before a directory `about` is looked at. Default: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
     /// A file under `root`, such as `"/index.html"`, sent with status 200 for paths that have
     /// no file: the page of a single-page application, which routes them in the browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]

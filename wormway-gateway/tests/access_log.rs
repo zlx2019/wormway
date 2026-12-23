@@ -33,6 +33,7 @@ fn json_log(path: &Path) -> AccessLog {
     let settings = AccessLogSettings {
         format: AccessLogFormat::Json,
         path: Some(path.to_owned()),
+        ..AccessLogSettings::default()
     };
     AccessLog::open(&settings, LogTime::default(), Path::new(".")).expect("open the access log")
 }
@@ -155,4 +156,43 @@ async fn writes_a_line_per_request() {
         "{}",
         lines[0]
     );
+}
+
+/// Lines of a format of their own, and JSON lines that ask for them, hold headers of the
+/// request and of the response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_headers_and_lines_of_their_own() {
+    let dir = tempfile::tempdir().expect("directory");
+    let own = AccessLogSettings {
+        format: "{method} {uri} {status} {header.User-Agent} {response_header.X-Served-By}"
+            .parse()
+            .expect("format"),
+        ..AccessLogSettings::default()
+    };
+    let json = AccessLogSettings {
+        request_headers: vec!["User-Agent".parse().expect("name")],
+        response_headers: vec!["X-Served-By".parse().expect("name")],
+        ..AccessLogSettings::default()
+    };
+    let expected = [
+        r#"GET /?a=1 204 tester \x22one\x22 wormway"#,
+        r#""request_headers":{"User-Agent":"tester \"one\""},"response_headers":{"X-Served-By":"wormway"}}"#,
+    ];
+    for (name, settings, end) in [("own", own, expected[0]), ("json", json, expected[1])] {
+        let log = dir.path().join(name);
+        let settings = AccessLogSettings {
+            path: Some(log.clone()),
+            ..settings
+        };
+        let access_log = AccessLog::open(&settings, LogTime::default(), Path::new("."))
+            .expect("open the access log");
+        let config = "[listeners.web]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"http\"\n\
+             [routes.all]\nrespond = { status = 204 }\n\
+             response_headers = { set = { \"X-Served-By\" = \"wormway\" } }\n";
+        let server = start_logged(config, Path::new("."), Some(access_log)).await;
+        let web = addr(&server, "web").await;
+        assert_eq!(get(web, "/?a=1").await, 204);
+        let lines = lines(&log, 1).await;
+        assert!(lines[0].ends_with(end), "{}", lines[0]);
+    }
 }

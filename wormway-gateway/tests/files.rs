@@ -1,5 +1,5 @@
 //! Integration tests of routes that answer with files: index files and redirects for
-//! directories, pages for paths without a file, hidden files and paths outside the root,
+//! directories, extensions left out, pages for paths without a file, hidden files and paths outside the root,
 //! conditional and range requests, copies compressed ahead of time and compression on the fly,
 //! large files over HTTP/1.1 and HTTP/2, and the checks of the roots when a configuration is
 //! applied.
@@ -638,4 +638,49 @@ async fn checks_roots_when_applying() {
         }
     }
     assert_eq!(get(web, "any", "/").await.text(), HOME);
+}
+
+/// Paths that name no file get the first one there with an extension of the route, also when a
+/// directory has the same name, and never a hidden file or one past a `/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finds_files_by_their_name_without_the_extension() {
+    let site = site();
+    for (path, content) in [
+        ("about.html", "about page"),
+        ("blog.html", "blog page"),
+        ("blog/first.html", "first post"),
+        ("feed.xml", "feed"),
+        ("feed.html", "not the feed"),
+        (".hidden.html", "hidden"),
+    ] {
+        write(&site.path().join("site").join(path), content.as_bytes());
+    }
+    let route = r#"
+        [routes.pages]
+        files = { root = "site", extensions = ["xml", "html"] }
+        "#;
+    let server = common::start(&format!("{WEB}{route}"), site.path()).await;
+    let web = addr(&server, "web").await;
+    for (path, status, content) in [
+        ("/about", 200, "about page"),
+        ("/about.html", 200, "about page"),
+        ("/about/", 200, "about"),
+        ("/blog", 200, "blog page"),
+        ("/blog/first", 200, "first post"),
+        ("/feed", 200, "feed"),
+        ("/assets/app.js", 200, SCRIPT),
+        ("/", 200, HOME),
+    ] {
+        let got = get(web, "any", path).await;
+        assert_eq!((got.status, got.text()), (status, content), "{path}");
+    }
+    let page = get(web, "any", "/about").await;
+    assert_eq!(
+        page.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    for path in ["/none", "/.hidden", "/blog/", "/about.html/"] {
+        assert_eq!(get(web, "any", path).await.status, 404, "{path}");
+    }
+    assert_eq!(get(web, "any", "/docs").await.status, 301);
 }

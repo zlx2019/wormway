@@ -19,6 +19,7 @@ mod error_pages;
 mod http;
 mod limit;
 mod listener;
+mod log_line;
 mod name;
 mod route;
 mod secret;
@@ -49,8 +50,9 @@ pub use error_pages::{ErrorPages, ErrorStatus, InvalidErrorStatus};
 pub use http::{
     HeaderName, HeaderValue, InvalidHeaderName, InvalidHeaderValue, InvalidMethod, Method,
 };
-pub use limit::{RateLimit, RateLimitKey};
+pub use limit::{BandwidthLimit, ConcurrencyLimit, LimitKey, RateLimit};
 pub use listener::{ClientAuth, HttpSettings, Listener, ListenerTls, Protocol, UnknownSni};
+pub use log_line::{AccessLogFormat, InvalidLogFormat, LogField, LogLine};
 pub use name::{InvalidName, Name};
 pub use route::{
     HostPattern, InvalidHostPattern, InvalidRegex, PathPattern, Route, RouteMatch, TextRegex,
@@ -58,8 +60,8 @@ pub use route::{
 };
 pub use secret::Secret;
 pub use settings::{
-    AccessLogFormat, AccessLogSettings, AcmeSettings, AdminSettings, ConfigSettings, ConfigSource,
-    LogFormat, LogSettings, ServerSettings, StorageSettings, TimeZone,
+    AccessLogSettings, AcmeSettings, AdminSettings, ConfigSettings, ConfigSource, LogFormat,
+    LogSettings, ServerSettings, StorageSettings, TimeZone,
 };
 pub use size::{ByteSize, ParseByteSizeError};
 pub use template::{CertField, Part, Placeholder, Template, UnknownPlaceholder};
@@ -434,6 +436,14 @@ mod tests {
         assert_eq!(access.path, Some(PathBuf::from("logs/access.log")));
         let error = parse_error("version = 1\n[log.access]\nformat = \"apache\"\n");
         assert!(error.to_string().contains("apache"), "{error}");
+        let text = "version = 1\n[log.access]\nformat = \"{client_ip} {status}\"\n";
+        let config = Config::from_toml(text).unwrap();
+        assert!(matches!(
+            config.log.access.as_ref().unwrap().format,
+            AccessLogFormat::Line(_)
+        ));
+        let written = toml::to_string(&config).unwrap();
+        assert_eq!(Config::from_toml(&written).unwrap(), config);
     }
 
     /// The logs write times in RFC 3339 and UTC unless `log` sets a strftime pattern or the

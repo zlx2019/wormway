@@ -230,6 +230,9 @@ export const zh: Messages = {
       "相对配置文件所在目录。以「.」开头的路径段下的文件不会发出，.well-known 除外。",
     index: "索引文件",
     indexHint: "路径以 / 结尾时依次尝试。留空为 index.html。",
+    extensions: "补全的扩展名",
+    extensionsHint:
+      "每行一个，如 html：没有名为 about 的文件时，/about 发送 about.html。",
     fallback: "回退页面",
     fallbackHint:
       "目录里的一个文件，如 /index.html：没有对应文件的路径都回答它，状态 200，用于单页应用。",
@@ -275,9 +278,20 @@ export const zh: Messages = {
     keyHeader: "请求头",
     keyConsumer: "调用方",
     keyRoute: "整条路由",
+    burst: "瞬时上限",
+    burstHint: "最多同时到来多少个请求。留空与周期内的请求数相同。",
+    rateHeaders: "告诉客户端剩余额度",
+    rateHeadersHint:
+      "写在 X-RateLimit-Limit、X-RateLimit-Remaining、X-RateLimit-Reset 里。",
+    bandwidth: "响应限速",
+    bandwidthHint: "每个响应最快以多大速度发送。",
+    bandwidthRate: "每秒",
+    bandwidthAfter: "全速部分",
+    bandwidthAfterHint: "每个响应开头多少内容不限速。留空为不预留。",
     limits: "上限",
     concurrency: "并发请求数",
-    concurrencyHint: "同时处理的请求数上限，超过的返回 503。",
+    concurrencyHint:
+      "同时处理的请求数上限，可按整条路由或按客户端等计算；超过的返回 503。",
     maxBody: "请求体上限",
     maxBodyHint: "如 10MiB，超过的返回 413。",
     compress: "压缩响应",
@@ -388,6 +402,11 @@ export const zh: Messages = {
     keepaliveRequests: "每个连接的请求数",
     keepaliveRequestsHint:
       "一个 HTTP/1.1 连接处理这么多请求后关闭；HTTP/2 不受限制。",
+    bodyTimeout: "请求体超时",
+    bodyTimeoutHint:
+      "HTTP/1.1 客户端发送请求体时最长可以停顿多久，超过则返回 408。",
+    sendTimeout: "响应超时",
+    sendTimeoutHint: "客户端多久不接收响应数据就断开连接。",
     h2c: "不加密的 HTTP/2（h2c）",
     h2cHint: "除 HTTP/1.1 外，也接受直接以 HTTP/2 开始的客户端。",
     proxies: "前面有代理时",

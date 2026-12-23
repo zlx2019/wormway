@@ -147,6 +147,14 @@ pub struct HttpSettings {
     /// limit. Default: 1000, as in Nginx.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepalive_requests: Option<NonZeroU32>,
+    /// How long a client may pause while it sends the body of a request over HTTP/1.1, before
+    /// the request gets 408. Default: `"60s"`, as in Nginx.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_timeout: Option<Duration>,
+    /// How long a client may take in nothing more of a response before its connection is
+    /// closed. Default: `"60s"`, as in Nginx.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_timeout: Option<Duration>,
     /// Accept HTTP/2 without TLS from clients that start with it (prior knowledge), next to
     /// HTTP/1.1. Only for listeners without TLS: those agree on HTTP/2 during the handshake
     /// (ALPN). Default: `false`.
@@ -170,6 +178,10 @@ impl HttpSettings {
     pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(75);
     /// Default of `keepalive_requests`.
     pub const DEFAULT_KEEPALIVE_REQUESTS: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
+    /// Default of `body_timeout`.
+    pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+    /// Default of `send_timeout`.
+    pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(60);
     /// Default of `client_ip_header`.
     pub const DEFAULT_CLIENT_IP_HEADER: &str = "X-Forwarded-For";
 
@@ -183,6 +195,16 @@ impl HttpSettings {
     pub fn keepalive_requests(&self) -> NonZeroU32 {
         self.keepalive_requests
             .unwrap_or(Self::DEFAULT_KEEPALIVE_REQUESTS)
+    }
+
+    /// Returns how long a client may pause while it sends a request body.
+    pub fn body_timeout(&self) -> Duration {
+        self.body_timeout.unwrap_or(Self::DEFAULT_BODY_TIMEOUT)
+    }
+
+    /// Returns how long a client may take in nothing more of a response.
+    pub fn send_timeout(&self) -> Duration {
+        self.send_timeout.unwrap_or(Self::DEFAULT_SEND_TIMEOUT)
     }
 
     /// Whether HTTP/2 without TLS is accepted.

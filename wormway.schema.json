@@ -3,19 +3,19 @@
   "additionalProperties": false,
   "definitions": {
     "AccessLogFormat": {
-      "description": "Format of the access log.",
-      "oneOf": [
+      "anyOf": [
         {
-          "const": "json",
-          "description": "One JSON object per line.",
-          "type": "string"
+          "enum": [
+            "json",
+            "combined"
+          ]
         },
         {
-          "const": "combined",
-          "description": "The combined log format of Nginx and Apache, which log analyzers read.",
-          "type": "string"
+          "pattern": "\\{[a-z_]+(\\.[^}]+)?\\}"
         }
-      ]
+      ],
+      "description": "\"json\" for an object per line, \"combined\" for the format of Nginx and Apache, or a line with placeholders for the fields of JSON lines and any header, such as \"{client_ip} \\\"{method} {uri}\\\" {status} {duration} {header.X-Tenant} {response_header.Content-Type}\".",
+      "type": "string"
     },
     "AccessLogSettings": {
       "additionalProperties": false,
@@ -36,6 +36,22 @@
             "string",
             "null"
           ]
+        },
+        "request_headers": {
+          "description": "Headers of the requests to add to JSON lines, such as `[\"X-Tenant\"]`, in the object\n`request_headers`.",
+          "items": {
+            "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "response_headers": {
+          "description": "Headers of the responses to add to JSON lines, such as `[\"Content-Type\"]`, in the object\n`response_headers`.",
+          "items": {
+            "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "type": "object"
@@ -206,6 +222,29 @@
         }
       ]
     },
+    "BandwidthLimit": {
+      "additionalProperties": false,
+      "description": "A limit on how fast each response is sent, such as `{ rate = \"1MiB\", after = \"10MiB\" }`. It\ncounts the content before `compress`.",
+      "properties": {
+        "after": {
+          "description": "How much of each response goes out at full speed first, such as `\"10MiB\"`. Default:\nnothing.",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rate": {
+          "description": "The most per second, such as `\"512KiB\"`.",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB)$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rate"
+      ],
+      "type": "object"
+    },
     "Certificate": {
       "additionalProperties": false,
       "description": "A TLS certificate: a chain and its private key read from PEM files, or one that Wormway gets\nand renews through ACME. Set `cert` and `key`, or `acme`.\n\nRelative paths are resolved against the directory of the configuration file. The files are\nread again whenever the configuration is applied, so that replaced files take effect on\nreload.",
@@ -256,6 +295,44 @@
       },
       "required": [
         "ca"
+      ],
+      "type": "object"
+    },
+    "ConcurrencyLimit": {
+      "anyOf": [
+        {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "$ref": "#/definitions/ConcurrencyTable"
+        }
+      ],
+      "description": "The most requests in progress at once, as a number for all of them together, or as { requests = 10, key = \"client_ip\" } for each key."
+    },
+    "ConcurrencyTable": {
+      "additionalProperties": false,
+      "description": "The table form of [`ConcurrencyLimit`].",
+      "properties": {
+        "key": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LimitKey"
+            }
+          ],
+          "description": "What they are counted by."
+        },
+        "requests": {
+          "description": "The most requests in progress at once.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "requests",
+        "key"
       ],
       "type": "object"
     },
@@ -345,6 +422,13 @@
       "additionalProperties": false,
       "description": "Files from a directory, as a web server sends them. The path of a request, after `rewrite`,\nnames a file under `root`: `/css/site.css` is `css/site.css` in it. Paths with a segment that\nstarts with `.`, such as `/.git/config` or `/.env`, have no file, except under `.well-known`.\nGET and HEAD requests only, with conditional and range requests.",
       "properties": {
+        "extensions": {
+          "description": "Extensions to try, in order, for a path that names no file, such as `[\"html\"]`: `/about`\nis `about.html` then, before a directory `about` is looked at. Default: none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "fallback": {
           "description": "A file under `root`, such as `\"/index.html\"`, sent with status 200 for paths that have\nno file: the page of a single-page application, which routes them in the browser.",
           "type": [
@@ -629,6 +713,14 @@
       "additionalProperties": false,
       "description": "HTTP settings of a listener. Settings left out follow the defaults of the running Wormway.",
       "properties": {
+        "body_timeout": {
+          "description": "How long a client may pause while it sends the body of a request over HTTP/1.1, before\nthe request gets 408. Default: `\"60s\"`, as in Nginx.",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "client_ip_header": {
           "description": "The header in which the trusted proxies tell the address of the client, such as\n`CF-Connecting-IP`. In a list of addresses, as `X-Forwarded-For` holds, the client is the\nlast one that is not a trusted proxy. Default: `X-Forwarded-For`.",
           "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
@@ -665,6 +757,14 @@
         },
         "keepalive_timeout": {
           "description": "How long a kept-alive HTTP/1.1 connection, or an idle HTTP/2 connection, may wait for its\nnext request before it is closed, rounded up to whole seconds. `\"0s\"` turns HTTP/1.1\nkeep-alive off and closes idle HTTP/2 connections after one second. Default: `\"75s\"`, as\nin Nginx.",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "send_timeout": {
+          "description": "How long a client may take in nothing more of a response before its connection is\nclosed. Default: `\"60s\"`, as in Nginx.",
           "pattern": "^([0-9]+(ms|s|m|h|d))+$",
           "type": [
             "string",
@@ -792,6 +892,40 @@
         {
           "const": "EdDSA",
           "description": "Ed25519, with an Ed25519 public key.",
+          "type": "string"
+        }
+      ]
+    },
+    "LimitKey": {
+      "description": "What the requests of a limit are counted by.",
+      "oneOf": [
+        {
+          "const": "client_ip",
+          "description": "The IP address of the client.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The value of a request header, such as `{ header = \"X-Tenant\" }`. Requests without the\nheader count by the IP address of the client.",
+          "properties": {
+            "header": {
+              "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "header"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "consumer",
+          "description": "The consumer that the authentication of the route found. The limit then counts after the\nauthentication, and the others before it. Requests that pass without a consumer count by\nthe IP address of the client.",
+          "type": "string"
+        },
+        {
+          "const": "route",
+          "description": "Nothing: the requests of the route count together.",
           "type": "string"
         }
       ]
@@ -1038,12 +1172,28 @@
     },
     "RateLimit": {
       "additionalProperties": false,
-      "description": "A limit on the rate of the requests of a route, counted by key: each key may make `requests`\nrequests at once and gets them back evenly over `per`, so that on average it makes at most\n`requests` requests per `per`. Requests over the limit are answered with 429 and a\n`Retry-After` header. Each instance of Wormway counts on its own.",
+      "description": "A limit on the rate of the requests of a route, counted by key: each key may make `burst`\nrequests at once and gets them back evenly, `requests` of them over `per`, so that on average\nit makes at most `requests` requests per `per`. Requests over the limit are answered with 429\nand a `Retry-After` header. Each instance of Wormway counts on its own.",
       "properties": {
+        "burst": {
+          "description": "The most requests that may come at once. Lower than `requests`, it spreads them out;\nhigher, it lets a key that was quiet catch up. Default: `requests`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "headers": {
+          "description": "Tell clients where they stand, in the headers `X-RateLimit-Limit`, the most requests at\nonce, `X-RateLimit-Remaining`, how many of them are left, and `X-RateLimit-Reset`, the\nseconds until all are back. Default: `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "key": {
           "anyOf": [
             {
-              "$ref": "#/definitions/RateLimitKey"
+              "$ref": "#/definitions/LimitKey"
             },
             {
               "type": "null"
@@ -1057,7 +1207,7 @@
           "type": "string"
         },
         "requests": {
-          "description": "Requests per period, which is also the most that may come at once.",
+          "description": "Requests per period.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -1068,40 +1218,6 @@
         "per"
       ],
       "type": "object"
-    },
-    "RateLimitKey": {
-      "description": "What the requests of a rate limit are counted by.",
-      "oneOf": [
-        {
-          "const": "client_ip",
-          "description": "The IP address of the client.",
-          "type": "string"
-        },
-        {
-          "additionalProperties": false,
-          "description": "The value of a request header, such as `{ header = \"X-Tenant\" }`. Requests without the\nheader count by the IP address of the client.",
-          "properties": {
-            "header": {
-              "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
-              "type": "string"
-            }
-          },
-          "required": [
-            "header"
-          ],
-          "type": "object"
-        },
-        {
-          "const": "consumer",
-          "description": "The consumer that the authentication of the route found. The limit then counts after the\nauthentication, and the others before it.",
-          "type": "string"
-        },
-        {
-          "const": "route",
-          "description": "Nothing: the requests of the route count together.",
-          "type": "string"
-        }
-      ]
     },
     "Redirect": {
       "additionalProperties": false,
@@ -1206,6 +1322,17 @@
           ],
           "description": "Who may use the route: requests must show the credentials of a consumer, such as\n`{ api_key = true, jwt = \"main\" }`, or get 401."
         },
+        "bandwidth_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BandwidthLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How fast each response is sent at most, such as `{ rate = \"1MiB\", after = \"10MiB\" }`."
+        },
         "compress": {
           "description": "Compress responses with gzip, Brotli or zstd, the first that the client accepts, when\ntheir type is text-like. Streams of server-sent events and gRPC are left alone. Default:\n`false`.",
           "type": [
@@ -1214,13 +1341,15 @@
           ]
         },
         "concurrency_limit": {
-          "description": "The most requests of the route in progress at once; more are answered with 503 right\naway.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ConcurrencyLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The most requests in progress at once, for the whole route, such as `500`, or for each\nclient or another key, such as `{ requests = 10, key = \"client_ip\" }`; more are answered\nwith 503 right away."
         },
         "error_pages": {
           "additionalProperties": false,

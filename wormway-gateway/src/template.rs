@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::HeaderValue;
-use pingora::http::RequestHeader;
+use pingora::http::{CasedHeaderName, RequestHeader};
 use regex::bytes::Captures;
 use wormway_core::config::{CertField, Part, Placeholder, Rewrite, Template, TextRegex};
 use wormway_core::routing::{encode_path, normalize_path, raw_param, rewrite_path};
@@ -30,8 +30,9 @@ pub(crate) struct Facts<'a> {
     pub(crate) id: &'a RequestId,
     /// The consumer that the authentication of the route found.
     pub(crate) consumer: Option<&'a str>,
-    /// Cookies that the authentication service of the route set, for the client.
-    pub(crate) cookies: &'a [HeaderValue],
+    /// Headers for the client besides those of the response: the cookies of the authentication
+    /// service of the route, and where the client stands with its rate limit.
+    pub(crate) own: &'a [(CasedHeaderName, HeaderValue)],
     /// The regular expressions among the path conditions of its route.
     pub(crate) regexes: &'a [TextRegex],
 }
@@ -262,7 +263,7 @@ mod tests {
             tls: true,
             id: &RequestId::new(),
             consumer: Some("alice"),
-            cookies: &[],
+            own: &[],
             regexes: &regexes,
         })
     }

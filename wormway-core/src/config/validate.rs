@@ -6,10 +6,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use super::http::{is_header_value, is_token};
 use super::upstream::is_host_name;
 use super::{
-    AcmeChallenge, ApiKeyHash, Balance, Config, ConfigSource, Duration, Files, HashKey, HeaderName,
-    HeaderRules, HealthCheckKind, Issue, Name, PathPattern, Placeholder, RateLimitKey, Redirect,
-    Rewrite, Route, Target, TargetAddress, Template, TextRegex, Upstream, UpstreamProtocol,
-    ValueCondition,
+    AccessLogFormat, AcmeChallenge, ApiKeyHash, Balance, Config, ConfigSource, Duration, Files,
+    HashKey, HeaderName, HeaderRules, HealthCheckKind, Issue, LimitKey, Name, PathPattern,
+    Placeholder, Redirect, Rewrite, Route, Target, TargetAddress, Template, TextRegex, Upstream,
+    UpstreamProtocol, ValueCondition,
 };
 use crate::routing::{is_hidden, normalize_path};
 
@@ -32,6 +32,7 @@ const MANAGED_PROBLEM: &str =
 /// Returns every rule violation in `config`.
 pub(super) fn errors(config: &Config) -> Vec<Issue> {
     let mut issues = Vec::new();
+    check_access_log(config, &mut issues);
     check_listeners(config, &mut issues);
     check_address_conflicts(config, &mut issues);
     check_routes(config, &mut issues);
@@ -41,6 +42,31 @@ pub(super) fn errors(config: &Config) -> Vec<Issue> {
     check_consumers(config, &mut issues);
     check_jwt(config, &mut issues);
     issues
+}
+
+/// Headers are listed only for lines that take them: those of JSON.
+fn check_access_log(config: &Config, issues: &mut Vec<Issue>) {
+    let Some(access) = &config.log.access else {
+        return;
+    };
+    if access.format == AccessLogFormat::Json {
+        return;
+    }
+    for (field, headers, example) in [
+        ("request_headers", &access.request_headers, "{header.NAME}"),
+        (
+            "response_headers",
+            &access.response_headers,
+            "{response_header.NAME}",
+        ),
+    ] {
+        if !headers.is_empty() {
+            issues.push(Issue::new(
+                format!("log.access.{field}"),
+                format!("only for format \"json\"; a line of its own names them as {example}"),
+            ));
+        }
+    }
 }
 
 /// Returns settings that are accepted but have no effect.
@@ -202,6 +228,14 @@ fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
                 "must list at least one address",
             ));
         }
+        check_timeouts(
+            &format!("listeners.{name}.http"),
+            [
+                ("body_timeout", listener.http.body_timeout),
+                ("send_timeout", listener.http.send_timeout),
+            ],
+            issues,
+        );
         if listener.trusted_proxies.is_empty() {
             // Otherwise anyone who can connect could claim any address.
             let needs = "needs trusted_proxies, the networks of the proxies to believe";
@@ -404,18 +438,23 @@ fn check_limits(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
         if limit.per.get().is_zero() {
             issues.push(Issue::new(format!("{at}.per"), "must be longer than 0s"));
         }
-        if limit.key == Some(RateLimitKey::Consumer) && route.auth.is_none() {
-            issues.push(Issue::new(
-                format!("{at}.key"),
-                "\"consumer\" needs auth on the route",
-            ));
+        if limit.burst == Some(0) {
+            issues.push(Issue::new(format!("{at}.burst"), "must be at least 1"));
         }
+        check_limit_key(&at, &limit.key(), route, issues);
     }
-    if route.concurrency_limit == Some(0) {
-        issues.push(Issue::new(
-            format!("routes.{name}.concurrency_limit"),
-            "must be at least 1",
-        ));
+    if let Some(limit) = &route.concurrency_limit {
+        let at = format!("routes.{name}.concurrency_limit");
+        if limit.requests == 0 {
+            issues.push(Issue::new(&at, "must be at least 1"));
+        }
+        check_limit_key(&at, &limit.key, route, issues);
+    }
+    if let Some(limit) = &route.bandwidth_limit
+        && limit.rate.bytes() == 0
+    {
+        let at = format!("routes.{name}.bandwidth_limit.rate");
+        issues.push(Issue::new(at, "must be at least 1B"));
     }
     if let Some(size) = route.max_body_size {
         let at = format!("routes.{name}.max_body_size");
@@ -425,6 +464,16 @@ fn check_limits(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
         if size.bytes() == 0 {
             issues.push(Issue::new(&at, "must be at least 1B"));
         }
+    }
+}
+
+/// The key of the limit at `at` is there to count by.
+fn check_limit_key(at: &str, key: &LimitKey, route: &Route, issues: &mut Vec<Issue>) {
+    if *key == LimitKey::Consumer && route.auth.is_none() {
+        issues.push(Issue::new(
+            format!("{at}.key"),
+            "\"consumer\" needs auth on the route",
+        ));
     }
 }
 
@@ -519,6 +568,14 @@ fn check_files(name: &Name, files: &Files, issues: &mut Vec<Issue>) {
             issues.push(Issue::new(
                 format!("{at}.index[{i}]"),
                 "must be a file name, without \"/\", that does not start with \".\"",
+            ));
+        }
+    }
+    for (i, extension) in files.extensions.iter().enumerate() {
+        if extension.is_empty() || extension.contains(['/', '\0']) || extension.starts_with('.') {
+            issues.push(Issue::new(
+                format!("{at}.extensions[{i}]"),
+                "must be the end of a file name after its \".\", such as \"html\"",
             ));
         }
     }
@@ -1350,7 +1407,7 @@ mod tests {
             [routes.both]
             files = { root = "dist", fallback = "/index.html", not_found = "/404.html" }
             [routes.empty]
-            files = { root = "", index = ["", "a/b.html", ".index.html", "index.html"] }
+            files = { root = "", index = ["", "a/b.html", ".index.html", "index.html"], extensions = ["html", ".html", ""] }
             [routes.fine]
             files = { root = "/srv/site", index = [], fallback = "/app/index.html", precompressed = true }
             rewrite = { strip_prefix = "/app" }
@@ -1373,6 +1430,8 @@ mod tests {
                 "routes.empty.files.index[0]",
                 "routes.empty.files.index[1]",
                 "routes.empty.files.index[2]",
+                "routes.empty.files.extensions[1]",
+                "routes.empty.files.extensions[2]",
                 "routes.hidden.files.not_found",
                 "routes.odd.files.fallback",
                 "routes.pages.files.not_found",
@@ -1385,15 +1444,15 @@ mod tests {
             "must be a file name, without \"/\", that does not start with \".\""
         );
         assert_eq!(
-            issues[5].message,
+            issues[7].message,
             "must not have a segment that starts with \".\": those files are never sent"
         );
         assert_eq!(
-            issues[6].message,
+            issues[8].message,
             "must be written without %XX, \".\" or \"..\" segments and repeated slashes"
         );
         assert_eq!(
-            issues[7].message,
+            issues[9].message,
             "must start with \"/\" and name a file, so not end with \"/\""
         );
     }
@@ -1662,8 +1721,9 @@ mod tests {
             max_body_size = "10MiB"
             [routes.closed]
             upstream = "app"
-            rate_limit = { requests = 0, per = "0s" }
+            rate_limit = { requests = 0, per = "0s", burst = 0 }
             concurrency_limit = 0
+            bandwidth_limit = { rate = "0B" }
             max_body_size = "0B"
             [routes.fixed]
             respond = { status = 204 }
@@ -1672,11 +1732,14 @@ mod tests {
             max_body_size = "1KiB"
             [routes.signed-in]
             upstream = "app"
-            rate_limit = { requests = 1, per = "1m", key = "consumer" }
+            rate_limit = { requests = 1, per = "1m", burst = 5, key = "consumer" }
+            concurrency_limit = { requests = 1, key = "consumer" }
+            bandwidth_limit = { rate = "1KiB" }
             auth = { basic = true }
             [routes.anonymous]
             upstream = "app"
             rate_limit = { requests = 1, per = "1m", key = "consumer" }
+            concurrency_limit = { requests = 1, key = "consumer" }
             [upstreams.app]
             targets = ["127.0.0.1:9000"]
             "#,
@@ -1686,16 +1749,19 @@ mod tests {
             paths(&issues),
             [
                 "routes.anonymous.rate_limit.key",
+                "routes.anonymous.concurrency_limit.key",
                 "routes.closed.rate_limit.requests",
                 "routes.closed.rate_limit.per",
+                "routes.closed.rate_limit.burst",
                 "routes.closed.concurrency_limit",
+                "routes.closed.bandwidth_limit.rate",
                 "routes.closed.max_body_size",
                 "routes.fixed.max_body_size",
             ]
         );
         assert_eq!(issues[0].message, "\"consumer\" needs auth on the route");
-        assert_eq!(issues[4].message, "must be at least 1B");
-        assert_eq!(issues[5].message, "only for routes with an upstream");
+        assert_eq!(issues[7].message, "must be at least 1B");
+        assert_eq!(issues[8].message, "only for routes with an upstream");
     }
 
     /// The SHA-256 of `test`, of `test2` and of `test3`.
@@ -1857,5 +1923,33 @@ mod tests {
                 "routes.unnamed.auth.forward.consumer_header",
             ]
         );
+    }
+
+    /// Clients get some time to send and to take in data, and headers are listed only for JSON
+    /// lines of the access log.
+    #[test]
+    fn checks_client_timeouts_and_access_logs() {
+        let text = r#"
+            version = 1
+            [log.access]
+            format = "{status}"
+            request_headers = ["X-Tenant"]
+            response_headers = ["Age"]
+            [listeners.web]
+            listen = ["127.0.0.1:80"]
+            protocol = "http"
+            http = { body_timeout = "0s", send_timeout = "0s" }
+            "#;
+        assert_eq!(
+            paths(&errors(&parse(text))),
+            [
+                "log.access.request_headers",
+                "log.access.response_headers",
+                "listeners.web.http.body_timeout",
+                "listeners.web.http.send_timeout",
+            ]
+        );
+        let fine = text.replace("{status}", "json").replace("\"0s\"", "\"5s\"");
+        assert!(errors(&parse(&fine)).is_empty());
     }
 }

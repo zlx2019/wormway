@@ -28,13 +28,13 @@ use super::http::is_token;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Template(Vec<Part>);
 
-/// A piece of a [`Template`].
+/// A piece of a text with placeholders, such as a [`Template`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Part {
+pub enum Part<T = Placeholder> {
     /// Text, written as it is.
     Text(String),
     /// A value of the request.
-    Value(Placeholder),
+    Value(T),
 }
 
 /// What a placeholder stands for, see [`Template`].
@@ -123,39 +123,49 @@ impl FromStr for Template {
 
     /// Splits `text` into its pieces, see [`Template`].
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let mut parts = Vec::new();
-        let mut plain = String::new();
-        let mut rest = text;
-        while let Some(start) = rest.find('{') {
-            let (before, from) = rest.split_at(start);
-            plain.push_str(before);
-            let escaped = from.starts_with("{{");
-            let open = if escaped { 2 } else { 1 };
-            let Some(name) = name(&from[open..]) else {
-                plain.push('{');
-                rest = &from[1..];
-                continue;
-            };
-            rest = &from[open + name.len() + 1..];
-            if escaped {
-                plain.push('{');
-                plain.push_str(name);
-                plain.push('}');
-                continue;
-            }
-            let placeholder =
-                Placeholder::named(name).ok_or_else(|| UnknownPlaceholder(name.to_owned()))?;
-            if !plain.is_empty() {
-                parts.push(Part::Text(std::mem::take(&mut plain)));
-            }
-            parts.push(Part::Value(placeholder));
-        }
-        plain.push_str(rest);
-        if !plain.is_empty() {
-            parts.push(Part::Text(plain));
-        }
-        Ok(Self(parts))
+        split(text, Placeholder::named)
+            .map(Self)
+            .map_err(UnknownPlaceholder)
     }
+}
+
+/// Splits `text` into text and the placeholders that `named` knows by name, or returns the name
+/// of one that it does not know.
+pub(super) fn split<T>(
+    text: &str,
+    named: impl Fn(&str) -> Option<T>,
+) -> Result<Vec<Part<T>>, String> {
+    let mut parts = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        let (before, from) = rest.split_at(start);
+        plain.push_str(before);
+        let escaped = from.starts_with("{{");
+        let open = if escaped { 2 } else { 1 };
+        let Some(name) = name(&from[open..]) else {
+            plain.push('{');
+            rest = &from[1..];
+            continue;
+        };
+        rest = &from[open + name.len() + 1..];
+        if escaped {
+            plain.push('{');
+            plain.push_str(name);
+            plain.push('}');
+            continue;
+        }
+        let value = named(name).ok_or_else(|| name.to_owned())?;
+        if !plain.is_empty() {
+            parts.push(Part::Text(std::mem::take(&mut plain)));
+        }
+        parts.push(Part::Value(value));
+    }
+    plain.push_str(rest);
+    if !plain.is_empty() {
+        parts.push(Part::Text(plain));
+    }
+    Ok(parts)
 }
 
 /// Returns what `text`, which follows a `{`, starts with if it is the name of a placeholder and
