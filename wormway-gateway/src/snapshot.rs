@@ -388,13 +388,8 @@ mod tests {
     struct NoHeaders;
 
     impl RequestHeaders for NoHeaders {
-        /// No header is present.
-        fn contains(&self, _name: &str) -> bool {
-            false
-        }
-
         /// No header has a value.
-        fn has_value(&self, _name: &str, _value: &[u8]) -> bool {
+        fn any(&self, _name: &str, _test: &mut dyn FnMut(&[u8]) -> bool) -> bool {
             false
         }
     }
@@ -425,6 +420,8 @@ mod tests {
             path: b"/",
             method: "GET",
             headers: &NoHeaders,
+            query: b"",
+            client: None,
         };
         snapshot.route(listener, &request)
     }

@@ -10,13 +10,13 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode, Version};
-use pingora::http::{HMap, Method, RequestHeader, ResponseHeader};
+use pingora::http::{Method, RequestHeader, ResponseHeader};
 use pingora::lb::Backend;
 use pingora::proxy::{FailToProxy, ProxyHttp, ProxyWarnLogContext, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorSource, ErrorType, HTTPStatus, RetryType};
-use wormway_core::config::{HashKey, Name, RateLimitKey, Rewrite};
-use wormway_core::routing::{self, Request, RequestHeaders};
+use wormway_core::config::{HashKey, Name, RateLimitKey};
+use wormway_core::routing::{self, Request};
 use wormway_tls::Challenges;
 
 use crate::access_log::{AccessLog, Record};
@@ -27,10 +27,12 @@ use crate::files;
 use crate::headers::{self, HeaderEdits, RequestId};
 use crate::limit::{self, Key};
 use crate::probe::describe;
+use crate::request::{self, Headers};
 use crate::route::{CompiledRoute, FixedResponse, Handler, RedirectTarget};
 use crate::snapshot::GatewaySnapshot;
 use crate::stats;
 use crate::telemetry::{self, RequestMetrics};
+use crate::template::Facts;
 use crate::upstream::{CompiledUpstream, Inflight};
 
 /// Where HTTP-01 challenges of ACME ask for the answer to a token.
@@ -129,20 +131,34 @@ impl Proxy {
         }
     }
 
-    /// Finds the route of `request` in `snapshot`, by its normalized path.
+    /// Finds the route of `request`, sent by `client`, in `snapshot`, by its normalized path.
     fn find_route(
         &self,
         request: &RequestHeader,
+        client: &Client,
         snapshot: &GatewaySnapshot,
     ) -> Option<Arc<CompiledRoute>> {
         let path = routing::normalize_path(request.uri.path().as_bytes());
         let request = Request {
-            host: request_host(request),
+            host: request::host(request),
             path: &path,
             method: request.method.as_str(),
             headers: &Headers(&request.headers),
+            query: request::query(request),
+            client: client.ip,
         };
         snapshot.route(self.listener.as_str(), &request).cloned()
+    }
+
+    /// Returns what Wormway knows about the request of `ctx` besides its header.
+    fn facts<'a>(&self, ctx: &'a RequestContext) -> Facts<'a> {
+        Facts {
+            client: &ctx.client,
+            tls: self.tls,
+            id: &ctx.request_id,
+            consumer: ctx.consumer.as_deref(),
+            regexes: ctx.route.as_ref().map_or(&[], |route| &route.regexes),
+        }
     }
 }
 
@@ -201,7 +217,7 @@ impl ProxyHttp for Proxy {
                 return Ok(());
             }
         }
-        ctx.route = self.find_route(session.req_header(), &ctx.snapshot);
+        ctx.route = self.find_route(session.req_header(), &ctx.client, &ctx.snapshot);
         if ctx.route.as_ref().is_some_and(|route| route.compress) {
             compress::enable(session);
         }
@@ -240,13 +256,21 @@ impl ProxyHttp for Proxy {
         }
         match &route.handler {
             Handler::Upstream(_) => return Ok(false),
-            Handler::Redirect(target) => match location(session.req_header(), target) {
-                Some(to) => redirect(session, target, to, &route.response_headers).await?,
-                None => self.answer_error(session, ctx, 400, Vec::new()).await?,
-            },
-            Handler::Respond(fixed) => respond(session, fixed, &route.response_headers).await?,
+            Handler::Redirect(target) => {
+                let facts = self.facts(ctx);
+                match target.location(session.req_header(), &facts) {
+                    Some(to) => {
+                        redirect(session, target, to, &route.response_headers, &facts).await?;
+                    }
+                    None => self.answer_error(session, ctx, 400, Vec::new()).await?,
+                }
+            }
+            Handler::Respond(fixed) => {
+                respond(session, fixed, &route.response_headers, &self.facts(ctx)).await?;
+            }
             Handler::Files(files) => {
-                if let Some(refusal) = files::serve(session, &route, files).await? {
+                let refusal = files::serve(session, &route, files, &self.facts(ctx)).await?;
+                if let Some(refusal) = refusal {
                     let headers = refusal.header.into_iter().collect();
                     self.answer_error(session, ctx, refusal.status, headers)
                         .await?;
@@ -519,7 +543,7 @@ impl ProxyHttp for Proxy {
     /// the route asks.
     async fn upstream_request_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut RequestContext,
     ) -> pingora::Result<()> {
@@ -540,10 +564,13 @@ impl ProxyHttp for Proxy {
         let Some(route) = &ctx.route else {
             return Ok(());
         };
+        let (request, facts) = (session.req_header(), self.facts(ctx));
         if let Some(rewrite) = &route.rewrite {
-            rewrite_target(upstream_request, rewrite)?;
+            upstream_request.set_raw_path(&rewrite.target(request, &facts))?;
         }
-        route.request_headers.apply(upstream_request)
+        route
+            .request_headers
+            .apply(upstream_request, request, &facts)
     }
 
     /// Asks the client to close the connection when the listener drains, puts the error page of
@@ -573,7 +600,9 @@ impl ProxyHttp for Proxy {
         if route.compress {
             compress::skip_unsuitable(session, response);
         }
-        route.response_headers.apply(response)
+        route
+            .response_headers
+            .apply(response, session.req_header(), &self.facts(ctx))
     }
 
     /// Sends the error page that takes the place of the content of the upstream, once that has
@@ -616,7 +645,10 @@ impl Proxy {
         if let Some(route) = &ctx.route
             && !matches!(route.handler, Handler::Files(_))
         {
-            route.response_headers.apply(&mut response)?;
+            let facts = self.facts(ctx);
+            route
+                .response_headers
+                .apply(&mut response, session.req_header(), &facts)?;
         }
         errors::send(session, response, body).await
     }
@@ -741,7 +773,7 @@ impl Proxy {
             proxy_ip: ctx.client.proxy.as_ref().map(|proxy| proxy.ip),
             method: request.method.as_str().to_owned(),
             host,
-            uri: String::from_utf8_lossy(request_target(request)).into_owned(),
+            uri: String::from_utf8_lossy(request::target(request)).into_owned(),
             protocol: protocol(request.version),
             status,
             request_bytes: session.body_bytes_read(),
@@ -802,55 +834,49 @@ fn protocol(version: Version) -> &'static str {
     }
 }
 
-/// Returns where `target` sends `request`, or `None` if it needs a host name and the request
-/// has no usable one.
-fn location(request: &RequestHeader, target: &RedirectTarget) -> Option<HeaderValue> {
-    let location = target.location(request_host(request), request_target(request))?;
-    HeaderValue::from_bytes(&location).ok()
-}
-
-/// Answers with the redirect of `target` to `location`.
+/// Answers with the redirect of `target` to `location`, with the changes of `response_headers`.
 async fn redirect(
     session: &mut Session,
     target: &RedirectTarget,
     location: HeaderValue,
     response_headers: &HeaderEdits,
+    facts: &Facts<'_>,
 ) -> pingora::Result<()> {
     let mut response = ResponseHeader::build(target.status, Some(3))?;
     response.insert_header("Location", location)?;
     response.insert_header("Content-Length", "0")?;
-    response_headers.apply(&mut response)?;
+    response_headers.apply(&mut response, session.req_header(), facts)?;
     session
         .write_response_header(Box::new(response), true)
         .await
 }
 
-/// Answers with `fixed`. A body goes as plain text unless the header rules set another type,
+/// Answers with `fixed`. A body goes as plain text unless `response_headers` set another type,
 /// and not at all for a HEAD request.
 async fn respond(
     session: &mut Session,
     fixed: &FixedResponse,
     response_headers: &HeaderEdits,
+    facts: &Facts<'_>,
 ) -> pingora::Result<()> {
+    let request = session.req_header();
+    let body = fixed.body(request, facts);
     let mut response = ResponseHeader::build(fixed.status, Some(3))?;
     // 204 and 304 have no body, and 204 no length either.
     let bodiless = matches!(fixed.status, 204 | 304);
     if !bodiless {
-        response.insert_header("Content-Length", fixed.body.len().to_string())?;
+        response.insert_header("Content-Length", body.len())?;
     }
-    if !fixed.body.is_empty() {
+    if !body.is_empty() {
         response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
     }
-    response_headers.apply(&mut response)?;
-    let send_body =
-        !bodiless && !fixed.body.is_empty() && session.req_header().method != Method::HEAD;
+    response_headers.apply(&mut response, request, facts)?;
+    let send_body = !bodiless && !body.is_empty() && request.method != Method::HEAD;
     session
         .write_response_header(Box::new(response), !send_body)
         .await?;
     if send_body {
-        session
-            .write_response_body(Some(fixed.body.to_vec().into()), true)
-            .await?;
+        session.write_response_body(Some(body), true).await?;
     }
     Ok(())
 }
@@ -916,7 +942,7 @@ async fn admit(
         }
     }
     if let Some(limit) = route.max_body_size
-        && content_length(session.req_header()).is_some_and(|length| length > limit)
+        && request::content_length(session.req_header()).is_some_and(|length| length > limit)
     {
         return Some(Rejection::TooLarge);
     }
@@ -1030,30 +1056,6 @@ fn rate_key<'a>(
     }
 }
 
-/// Returns the length of the request body that `Content-Length` announces, if it does.
-fn content_length(request: &RequestHeader) -> Option<u64> {
-    request
-        .headers
-        .get(http::header::CONTENT_LENGTH)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-}
-
-/// Rewrites the path of `request` as `rewrite` asks, from its normalized path, and keeps the
-/// query as sent.
-fn rewrite_target(request: &mut RequestHeader, rewrite: &Rewrite) -> pingora::Result<()> {
-    let path = routing::normalize_path(request.uri.path().as_bytes());
-    let mut target = routing::encode_path(&routing::rewrite_path(&path, rewrite)).into_bytes();
-    let raw = request.raw_path();
-    if let Some(query) = raw.iter().position(|&b| b == b'?') {
-        target.extend_from_slice(&raw[query..]);
-    }
-    request.set_raw_path(&target)
-}
-
 /// Returns the status of the answer to a request that failed with `e`, or 0 when the client is
 /// gone: Pingora's choice, except 504 for upstream timeouts.
 fn error_status(e: &Error) -> u16 {
@@ -1152,12 +1154,12 @@ fn selection_key(session: &Session, ctx: &RequestContext, upstream: &CompiledUps
     let request = session.req_header();
     let found = match key {
         HashKey::ClientIp => None,
-        HashKey::Uri => Some(request_target(request)),
+        HashKey::Uri => Some(request::target(request)),
         HashKey::Header(name) => request
             .headers
             .get(name.as_str())
             .map(|value| value.as_bytes()),
-        HashKey::Cookie(name) => cookie(&request.headers, name),
+        HashKey::Cookie(name) => request::cookie(&request.headers, name),
     };
     match found {
         Some(key) => key.to_vec(),
@@ -1175,58 +1177,4 @@ fn peer(session: &Session) -> Option<SocketAddr> {
         .client_addr()
         .and_then(|addr| addr.as_inet())
         .copied()
-}
-
-/// Returns the value of cookie `name` in `headers`, as sent.
-fn cookie<'a>(headers: &'a HMap, name: &str) -> Option<&'a [u8]> {
-    headers
-        .get_all("cookie")
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|&b| b == b';'))
-        .find_map(|pair| {
-            let pair = pair.trim_ascii();
-            let (key, value) = pair.split_at(pair.iter().position(|&b| b == b'=')?);
-            (key == name.as_bytes()).then_some(&value[1..])
-        })
-}
-
-/// Returns the host name of a request: from the request target in absolute form or the
-/// `:authority` of HTTP/2, otherwise from the `Host` header.
-fn request_host(request: &RequestHeader) -> Option<&str> {
-    let authority = match request.uri.host() {
-        Some(host) => host,
-        None => request.headers.get("host")?.to_str().ok()?,
-    };
-    Some(routing::host_name(authority))
-}
-
-/// Returns the path and the query of a request as sent.
-fn request_target(request: &RequestHeader) -> &[u8] {
-    let raw = request.raw_path();
-    if raw.starts_with(b"/") {
-        return raw;
-    }
-    // An absolute-form target: its path and query only.
-    request
-        .uri
-        .path_and_query()
-        .map_or(b"/", |target| target.as_str().as_bytes())
-}
-
-/// The headers of a request, as the router reads them.
-struct Headers<'a>(&'a HMap);
-
-impl RequestHeaders for Headers<'_> {
-    /// Whether the request has the header.
-    fn contains(&self, name: &str) -> bool {
-        self.0.contains_key(name)
-    }
-
-    /// Whether one of the values of the header is `value`.
-    fn has_value(&self, name: &str, value: &[u8]) -> bool {
-        self.0
-            .get_all(name)
-            .iter()
-            .any(|candidate| candidate.as_bytes() == value)
-    }
 }

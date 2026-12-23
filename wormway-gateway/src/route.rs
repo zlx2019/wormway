@@ -5,8 +5,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use bytes::Bytes;
+use http::HeaderValue;
+use pingora::http::RequestHeader;
 use wormway_core::config::{
-    Action, ByteSize, Issue, Name, Redirect, RedirectPart, Respond, Rewrite, Route, RouteTimeouts,
+    Action, ByteSize, Issue, Name, Placeholder, Redirect, Respond, Route, RouteTimeouts, Template,
+    TextRegex,
 };
 use wormway_core::net::AccessList;
 
@@ -15,8 +19,10 @@ use crate::errors::ErrorPages;
 use crate::files::FileServer;
 use crate::headers::HeaderEdits;
 use crate::limit::RateLimiter;
+use crate::request;
 use crate::stats::Window;
 use crate::telemetry::RequestMetrics;
+use crate::template::{Facts, PathRewrite};
 use crate::upstream::CompiledUpstream;
 
 /// A route ready to serve requests.
@@ -25,8 +31,10 @@ pub(crate) struct CompiledRoute {
     pub(crate) name: Name,
     /// What the route does with a request.
     pub(crate) handler: Handler,
-    /// Changes to the path of the requests sent to the upstream.
-    pub(crate) rewrite: Option<Rewrite>,
+    /// The regular expressions among the path conditions, whose groups placeholders name.
+    pub(crate) regexes: Box<[TextRegex]>,
+    /// Changes to the path of the requests sent to the upstream, or of the files looked up.
+    pub(crate) rewrite: Option<PathRewrite>,
     /// Changes to the headers of the requests sent to the upstream.
     pub(crate) request_headers: HeaderEdits,
     /// Changes to the headers of the responses.
@@ -108,7 +116,10 @@ impl CompiledRoute {
                 RedirectTarget::new(redirect)
                     .map_err(|problem| Issue::new(at(".redirect.to"), problem))?,
             ),
-            Some(Action::Respond(respond)) => Handler::Respond(FixedResponse::new(respond)),
+            Some(Action::Respond(respond)) => Handler::Respond(
+                FixedResponse::new(respond)
+                    .map_err(|problem| Issue::new(at(".respond.body"), problem))?,
+            ),
             Some(Action::Files(_)) => match loaded.files {
                 Some(files) => Handler::Files(files),
                 None => return Err(Issue::new(at(".files"), "the files were not loaded")),
@@ -118,6 +129,12 @@ impl CompiledRoute {
                 return Err(Issue::new(at(""), problem));
             }
         };
+        let rewrite = route
+            .rewrite
+            .as_ref()
+            .map(PathRewrite::new)
+            .transpose()
+            .map_err(|problem| Issue::new(at(".rewrite.path"), problem))?;
         let request_headers = HeaderEdits::new(&route.request_headers)
             .map_err(|problem| Issue::new(at(".request_headers"), problem))?;
         let response_headers = HeaderEdits::new(&route.response_headers)
@@ -137,7 +154,8 @@ impl CompiledRoute {
         Ok(Self {
             name: name.clone(),
             handler,
-            rewrite: route.rewrite.clone(),
+            regexes: route.r#match.path_regexes().cloned().collect(),
+            rewrite,
             request_headers,
             response_headers,
             error_pages: loaded.error_pages,
@@ -177,71 +195,38 @@ impl CompiledRoute {
 
 /// Where a redirect sends the client, and with which status.
 pub(crate) struct RedirectTarget {
-    /// The target, in pieces.
-    parts: Vec<Part>,
+    /// The target.
+    to: Template,
+    /// Whether the target names the host of the request.
+    needs_host: bool,
     /// The status code.
     pub(crate) status: u16,
 }
 
-/// A piece of the target of a redirect.
-enum Part {
-    /// Text, written as it is.
-    Text(Box<str>),
-    /// The host name of the request, without the port.
-    Host,
-    /// The path and the query of the request, as sent.
-    Uri,
-}
-
 impl RedirectTarget {
-    /// Splits the target of `redirect` into its pieces.
+    /// Takes the target and the status of `redirect`.
     fn new(redirect: &Redirect) -> Result<Self, String> {
-        let parts = redirect
-            .parts()?
-            .into_iter()
-            .map(|part| match part {
-                RedirectPart::Text(text) => Part::Text(text.into()),
-                RedirectPart::Host => Part::Host,
-                RedirectPart::Uri => Part::Uri,
-            })
-            .collect();
+        let to = redirect.target()?;
+        let needs_host = to.placeholders().any(|part| *part == Placeholder::Host);
         Ok(Self {
-            parts,
+            needs_host,
+            to,
             status: redirect.status(),
         })
     }
 
-    /// Returns the location for a request to `host` with request target `uri`, or `None` if
-    /// the target needs a host name and the request has no usable one.
-    pub(crate) fn location(&self, host: Option<&str>, uri: &[u8]) -> Option<Vec<u8>> {
-        let mut location = Vec::new();
-        for part in &self.parts {
-            match part {
-                Part::Text(text) => location.extend_from_slice(text.as_bytes()),
-                Part::Host => {
-                    // The Host header comes from the client: only a host name may go into the
-                    // location, not a path, a query or another URL.
-                    let host = host.filter(|host| is_host_name(host))?;
-                    location.extend_from_slice(host.as_bytes());
-                }
-                Part::Uri => location.extend_from_slice(uri),
-            }
+    /// Returns the location for `request`, or `None` if the target needs a host name and the
+    /// request has no usable one.
+    pub(crate) fn location(
+        &self,
+        request: &RequestHeader,
+        facts: &Facts<'_>,
+    ) -> Option<HeaderValue> {
+        if self.needs_host && request::plain_host(request).is_none() {
+            return None;
         }
-        Some(location)
+        HeaderValue::from_bytes(&facts.fill_url(&self.to, request)).ok()
     }
-}
-
-/// Whether `host` can stand in a URL as a host: letters, digits, `-`, `.` and `_`, or an IPv6
-/// address in brackets.
-fn is_host_name(host: &str) -> bool {
-    let ipv6 = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .is_some_and(|address| address.parse::<std::net::Ipv6Addr>().is_ok());
-    ipv6 || (!host.is_empty()
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')))
 }
 
 /// A fixed answer.
@@ -249,15 +234,35 @@ pub(crate) struct FixedResponse {
     /// The status code.
     pub(crate) status: u16,
     /// The body.
-    pub(crate) body: Box<[u8]>,
+    body: Body,
+}
+
+/// The body of a fixed answer.
+enum Body {
+    /// The same for every request.
+    Fixed(Bytes),
+    /// Filled in for each request.
+    Filled(Template),
 }
 
 impl FixedResponse {
     /// Takes the status and the body of `respond`.
-    fn new(respond: &Respond) -> Self {
-        Self {
+    fn new(respond: &Respond) -> Result<Self, String> {
+        let body: Template = respond.body.parse().map_err(|error| format!("{error}"))?;
+        Ok(Self {
             status: respond.status,
-            body: respond.body.as_bytes().into(),
+            body: match body.as_text() {
+                Some(text) => Body::Fixed(text.to_owned().into()),
+                None => Body::Filled(body),
+            },
+        })
+    }
+
+    /// Returns the body for `request`.
+    pub(crate) fn body(&self, request: &RequestHeader, facts: &Facts<'_>) -> Bytes {
+        match &self.body {
+            Body::Fixed(body) => body.clone(),
+            Body::Filled(template) => facts.fill(template, request).into(),
         }
     }
 }
@@ -265,54 +270,56 @@ impl FixedResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Client;
+    use crate::headers::RequestId;
 
-    /// The redirect to `to`.
-    fn target(to: &str) -> RedirectTarget {
+    /// The location of the redirect to `to` for a request for `host` and `uri`.
+    fn location(to: &str, host: Option<&str>, uri: &str) -> Option<String> {
         let redirect = Redirect {
             to: to.to_owned(),
             status: Some(301),
         };
-        RedirectTarget::new(&redirect).unwrap()
+        let mut request = RequestHeader::build("GET", uri.as_bytes(), None).unwrap();
+        if let Some(host) = host {
+            request.insert_header("Host", host).unwrap();
+        }
+        let facts = Facts {
+            client: &Client::default(),
+            tls: false,
+            id: &RequestId::new(),
+            consumer: None,
+            regexes: &[],
+        };
+        let target = RedirectTarget::new(&redirect).unwrap();
+        assert_eq!(target.status, 301);
+        let location = target.location(&request, &facts)?;
+        Some(location.to_str().unwrap().to_owned())
     }
 
-    /// The location as text.
-    fn location(target: &RedirectTarget, host: Option<&str>, uri: &str) -> Option<String> {
-        let location = target.location(host, uri.as_bytes())?;
-        Some(String::from_utf8(location).unwrap())
-    }
-
-    /// Placeholders take the host name and the request target; the status stays.
+    /// Placeholders take the host name and the request target.
     #[test]
     fn builds_locations() {
-        let https = target("https://{host}{uri}");
-        assert_eq!(https.status, 301);
+        let https = "https://{host}{uri}";
         assert_eq!(
-            location(&https, Some("example.com"), "/a?b=1").as_deref(),
+            location(https, Some("example.com:80"), "/a?b=1").as_deref(),
             Some("https://example.com/a?b=1")
         );
         assert_eq!(
-            location(&https, Some("[::1]"), "/").as_deref(),
+            location(https, Some("[::1]"), "/").as_deref(),
             Some("https://[::1]/")
         );
-        let fixed = target("https://example.org/new");
         assert_eq!(
-            location(&fixed, None, "/old").as_deref(),
+            location("https://example.org/new", None, "/old").as_deref(),
             Some("https://example.org/new")
         );
     }
 
-    /// Without a host name, or with one that is not a plain host name, there is no location.
+    /// Without a plain host name there is no location that needs one.
     #[test]
     fn needs_plain_host_names() {
-        let https = target("https://{host}{uri}");
-        for host in [
-            None,
-            Some(""),
-            Some("evil.com/x"),
-            Some("a b"),
-            Some("[nope]"),
-        ] {
-            assert_eq!(location(&https, host, "/"), None, "{host:?}");
+        for host in [None, Some("evil.com/x"), Some("a b")] {
+            assert_eq!(location("https://{host}{uri}", host, "/"), None, "{host:?}");
+            assert!(location("/login?from={uri}", host, "/a").is_some());
         }
     }
 }

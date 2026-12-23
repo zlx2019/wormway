@@ -361,59 +361,64 @@ export function Group({
   )
 }
 
-/** The files sent with error statuses, set at `path`: a status or a class, and its file. */
-export function ErrorPagesSetting({
+/** A setting that maps names to texts, such as headers to values, edited row by row. */
+export function PairsSetting({
   path,
+  label,
   hint,
-}: {
-  path: string
-  hint: string
+  nameLabel,
+  valueLabel,
+  placeholders,
+}: SettingProps & {
+  nameLabel: string
+  valueLabel: string
+  placeholders?: [string, string]
 }) {
   const { t } = useTranslation()
   const id = useId()
   const { value, set, messages, readOnly } = useSetting(path)
-  const [rows, setRows] = useState<[string, string][]>(() => pageRows(value))
+  const [rows, setRows] = useState<[string, string][]>(() => pairsOf(value))
   const written = JSON.stringify(value ?? null)
   // Takes changes made elsewhere, such as in the JSON tab, unless the rows say the same.
   useEffect(() => {
     setRows((current) =>
-      JSON.stringify(pagesOf(current) ?? null) === written
+      JSON.stringify(mapOf(current) ?? null) === written
         ? current
-        : pageRows(JSON.parse(written) as Json)
+        : pairsOf(JSON.parse(written) as Json)
     )
   }, [written])
-  /** Replaces the rows and the pages they make. */
+  /** Replaces the rows and the map they make. */
   function replace(next: [string, string][]) {
     setRows(next)
-    set(pagesOf(next))
+    set(mapOf(next))
   }
   return (
-    <Row id={id} label={t("form.errorPages")} hint={hint} messages={messages}>
+    <Row id={id} label={label} hint={hint} messages={messages}>
       <div id={id} className="flex flex-col gap-2">
-        {rows.map(([status, file], index) => (
+        {rows.map(([name, text], index) => (
           <div
             // biome-ignore lint/suspicious/noArrayIndexKey: rows have no identity but their place
             key={index}
             className="flex items-center gap-2"
           >
             <Input
-              value={status}
-              placeholder="404"
-              className="w-24 shrink-0 font-mono"
+              value={name}
+              placeholder={placeholders?.[0]}
+              className="w-2/5 shrink-0 font-mono"
               disabled={readOnly}
-              aria-label={t("form.errorStatus")}
+              aria-label={nameLabel}
               onChange={(event) =>
-                replace(rows.with(index, [event.target.value, file]))
+                replace(rows.with(index, [event.target.value, text]))
               }
             />
             <Input
-              value={file}
-              placeholder="errors/404.html"
+              value={text}
+              placeholder={placeholders?.[1]}
               className="font-mono"
               disabled={readOnly}
-              aria-label={t("form.file")}
+              aria-label={valueLabel}
               onChange={(event) =>
-                replace(rows.with(index, [status, event.target.value]))
+                replace(rows.with(index, [name, event.target.value]))
               }
             />
             <Button
@@ -442,17 +447,38 @@ export function ErrorPagesSetting({
   )
 }
 
-/** Turns the error pages of a setting into rows. */
-function pageRows(pages: Json | undefined): [string, string][] {
-  return isObject(pages)
-    ? Object.entries(pages).map(([status, file]) => [status, String(file)])
+/** Turns a map of names to texts into rows. */
+function pairsOf(map: Json | undefined): [string, string][] {
+  return isObject(map)
+    ? Object.entries(map).map(([name, text]) => [name, String(text)])
     : []
 }
 
-/** Turns rows back into error pages; rows without a status are left out. */
-function pagesOf(rows: [string, string][]): JsonObject | undefined {
-  const named = rows.filter(([status]) => status !== "")
+/** Turns rows back into a map; rows without a name are left out. */
+function mapOf(rows: [string, string][]): JsonObject | undefined {
+  const named = rows.filter(([name]) => name !== "")
   return named.length === 0 ? undefined : Object.fromEntries(named)
+}
+
+/** The files sent with error statuses, set at `path`: a status or a class, and its file. */
+export function ErrorPagesSetting({
+  path,
+  hint,
+}: {
+  path: string
+  hint: string
+}) {
+  const { t } = useTranslation()
+  return (
+    <PairsSetting
+      path={path}
+      label={t("form.errorPages")}
+      hint={hint}
+      nameLabel={t("form.errorStatus")}
+      valueLabel={t("form.file")}
+      placeholders={["404", "errors/404.html"]}
+    />
+  )
 }
 
 /** Which addresses a listener or a route lets through, with `hint` telling whose. */

@@ -10,8 +10,7 @@ use http::header::{
     RANGE,
 };
 use pingora::http::{Method, RequestHeader};
-use wormway_core::config::Rewrite;
-use wormway_core::routing::{normalize_path, rewrite_path};
+use wormway_core::routing::normalize_path;
 
 /// The last time an HTTP date can name: the end of the year 9999.
 const LAST_DATE: Duration = Duration::from_secs(253_402_300_799);
@@ -33,19 +32,16 @@ pub(super) struct Ask {
 }
 
 impl Ask {
-    /// Reads what `request`, a GET or HEAD request, asks, with its path rewritten by `rewrite`.
-    /// The codings are read only if the route sends copies compressed ahead of time.
+    /// Reads what `request`, a GET or HEAD request, asks, with `rewritten` in place of its path
+    /// if set. The codings are read only if the route sends copies compressed ahead of time.
     pub(super) fn new(
         request: &RequestHeader,
-        rewrite: Option<&Rewrite>,
+        rewritten: Option<Vec<u8>>,
         precompressed: bool,
     ) -> Self {
         let normal = normalize_path(request.uri.path().as_bytes());
         let slash = normal.ends_with(b"/");
-        let path = match rewrite {
-            Some(rewrite) => rewrite_path(&normal, rewrite),
-            None => normal.into_owned(),
-        };
+        let path = rewritten.unwrap_or_else(|| normal.into_owned());
         let headers = &request.headers;
         let head = request.method == Method::HEAD;
         let range = match headers.get(RANGE) {

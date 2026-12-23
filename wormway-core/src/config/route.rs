@@ -1,5 +1,6 @@
 //! Routes: which requests of the HTTP listeners go to which upstream.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -8,9 +9,8 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::http::is_header_value;
 use super::{
-    AccessRules, Action, ByteSize, ErrorPages, Files, HeaderName, HeaderRules, Method, Name,
+    AccessRules, Action, ByteSize, ErrorPages, Files, HeaderName, HeaderRules, IpNet, Method, Name,
     RateLimit, Redirect, Respond, Rewrite, RouteAuth, RouteTimeouts,
 };
 
@@ -26,7 +26,7 @@ use super::{
 /// 3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then
 ///    any path;
 /// 4. a route with methods before one without;
-/// 5. the route with more header conditions;
+/// 5. the route with more conditions on headers, parameters of the query and client addresses;
 /// 6. the route name in alphabetical order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -169,9 +169,18 @@ pub struct RouteMatch {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<Method>,
     /// Conditions on headers, by name: a value that one of the values of the header must equal,
-    /// `true` for a header that must be present, or `false` for one that must be absent.
+    /// `{ regex = "..." }` for one that it must match, `true` for a header that must be present,
+    /// or `false` for one that must be absent.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub headers: BTreeMap<HeaderName, HeaderCondition>,
+    pub headers: BTreeMap<HeaderName, ValueCondition>,
+    /// Conditions on the parameters of the query, by name, such as `{ page = true }` for
+    /// `/list?page=2`, written like those on headers. Names and values are compared after
+    /// decoding `%XX` and `+`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query: BTreeMap<String, ValueCondition>,
+    /// Networks of the client addresses, such as `["10.0.0.0/8"]`. Without it, any client.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_ips: Vec<IpNet>,
 }
 
 impl RouteMatch {
@@ -181,6 +190,16 @@ impl RouteMatch {
             && self.paths.is_empty()
             && self.methods.is_empty()
             && self.headers.is_empty()
+            && self.query.is_empty()
+            && self.client_ips.is_empty()
+    }
+
+    /// Returns the regular expressions among the paths, in order.
+    pub fn path_regexes(&self) -> impl Iterator<Item = &TextRegex> {
+        self.paths.iter().filter_map(|path| match path {
+            PathPattern::Regex(regex) => Some(regex),
+            PathPattern::Prefix(_) | PathPattern::Exact(_) => None,
+        })
     }
 }
 
@@ -194,7 +213,7 @@ pub enum PathPattern {
     Exact(String),
     /// Paths in which this regular expression finds a match, written as `{ regex = "..." }`. It
     /// is not anchored: `^` and `$` tie it to the start and the end of the path.
-    Regex(PathRegex),
+    Regex(TextRegex),
 }
 
 /// The table form of a path condition.
@@ -206,7 +225,7 @@ struct PathTable {
     exact: Option<String>,
     /// A regular expression.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    regex: Option<PathRegex>,
+    regex: Option<TextRegex>,
 }
 
 impl Serialize for PathPattern {
@@ -305,52 +324,83 @@ impl schemars::JsonSchema for PathPattern {
     }
 }
 
-/// A regular expression over request paths, in the syntax of the Rust `regex` crate. It runs in
-/// time linear in the length of the path, whatever the expression.
+/// A regular expression over the bytes of a path or a value, in the syntax of the Rust `regex`
+/// crate. It runs in time linear in the length of the text, whatever the expression.
+///
+/// Texts come from clients and need not be UTF-8, so `.` and `[^/]` stand for any byte, line
+/// breaks included: otherwise `/admin/%FF` or `/admin/%0A` would escape a route for
+/// `^/admin/.*$`. `(?i)` and classes such as `\w` know ASCII only, unless `(?u)` asks for Unicode.
 #[derive(Clone, Debug)]
-pub struct PathRegex(regex::bytes::Regex);
+pub struct TextRegex(regex::bytes::Regex);
 
-impl PathRegex {
+impl TextRegex {
     /// Returns the expression as written.
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
 
-    /// Whether the expression finds a match in `path`, a normalized path that may hold bytes
-    /// that are not UTF-8.
-    pub fn is_match(&self, path: &[u8]) -> bool {
-        self.0.is_match(path)
+    /// Whether the expression finds a match in `text`, which may hold bytes that are not UTF-8.
+    pub fn is_match(&self, text: &[u8]) -> bool {
+        self.0.is_match(text)
+    }
+
+    /// Returns the groups of the first match in `text`, if there is one.
+    pub fn captures<'t>(&self, text: &'t [u8]) -> Option<regex::bytes::Captures<'t>> {
+        self.0.captures(text)
+    }
+
+    /// Returns `text` with what `replacement` writes for the groups of each match in its place;
+    /// `text` itself if nothing matches.
+    pub fn replace_all<'t>(
+        &self,
+        text: &'t [u8],
+        replacement: impl FnMut(&regex::bytes::Captures<'_>) -> Vec<u8>,
+    ) -> Cow<'t, [u8]> {
+        self.0.replace_all(text, replacement)
+    }
+
+    /// Whether the expression has a group with number `group`; the whole match is number 0.
+    pub fn has_group(&self, group: usize) -> bool {
+        group < self.0.captures_len()
+    }
+
+    /// Whether the expression has a group called `name`.
+    pub fn has_group_named(&self, name: &str) -> bool {
+        self.0.capture_names().any(|group| group == Some(name))
     }
 }
 
-impl PartialEq for PathRegex {
+impl PartialEq for TextRegex {
     /// Compares the expressions as written.
     fn eq(&self, other: &Self) -> bool {
         self.as_str() == other.as_str()
     }
 }
 
-impl Eq for PathRegex {}
+impl Eq for TextRegex {}
 
-impl FromStr for PathRegex {
+impl FromStr for TextRegex {
     type Err = InvalidRegex;
 
     /// Compiles the expression.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        regex::bytes::Regex::new(s)
+        regex::bytes::RegexBuilder::new(s)
+            .unicode(false)
+            .dot_matches_new_line(true)
+            .build()
             .map(Self)
             .map_err(|error| InvalidRegex(error.to_string()))
     }
 }
 
-impl Serialize for PathRegex {
+impl Serialize for TextRegex {
     /// Writes the expression as written.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
     }
 }
 
-impl<'de> Deserialize<'de> for PathRegex {
+impl<'de> Deserialize<'de> for TextRegex {
     /// Reads and compiles the expression, so that a mistake is reported where it is written.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
@@ -363,77 +413,116 @@ impl<'de> Deserialize<'de> for PathRegex {
 #[error("invalid regular expression: {0}")]
 pub struct InvalidRegex(pub String);
 
-/// A condition on a request header.
+/// A condition on the values of a header or of a parameter of the query.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HeaderCondition {
-    /// One of the values of the header equals this text, written as a string. The comparison
-    /// is exact, case included.
+pub enum ValueCondition {
+    /// One of the values equals this text, written as a string. The comparison is exact, case
+    /// included.
     Equals(String),
-    /// The header is present, written as `true`, or absent, written as `false`.
+    /// This regular expression finds a match in one of the values, written as
+    /// `{ regex = "..." }`. It is not anchored.
+    Regex(TextRegex),
+    /// There is a value, written as `true`, or there is none, written as `false`.
     Present(bool),
 }
 
-impl Serialize for HeaderCondition {
-    /// Writes the value or the boolean.
+impl ValueCondition {
+    /// Whether the condition holds, given `any`, which tells whether one of the values passes a
+    /// test.
+    pub fn holds(&self, any: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> bool) -> bool {
+        match self {
+            Self::Equals(text) => any(&mut |value| value == text.as_bytes()),
+            Self::Regex(regex) => any(&mut |value| regex.is_match(value)),
+            Self::Present(present) => any(&mut |_| true) == *present,
+        }
+    }
+}
+
+/// The table form of a condition on values.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValueTable {
+    /// The regular expression.
+    regex: TextRegex,
+}
+
+impl Serialize for ValueCondition {
+    /// Writes the value, the table or the boolean.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Equals(value) => serializer.serialize_str(value),
+            Self::Regex(regex) => ValueTable {
+                regex: regex.clone(),
+            }
+            .serialize(serializer),
             Self::Present(present) => serializer.serialize_bool(*present),
         }
     }
 }
 
-impl<'de> Deserialize<'de> for HeaderCondition {
-    /// Reads either form.
+impl<'de> Deserialize<'de> for ValueCondition {
+    /// Reads any of the forms.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(HeaderConditionVisitor)
+        deserializer.deserialize_any(ValueConditionVisitor)
     }
 }
 
-/// Reads a header condition from a string or a boolean.
-struct HeaderConditionVisitor;
+/// Reads a condition on values from a string, a table or a boolean.
+struct ValueConditionVisitor;
 
-impl<'de> Visitor<'de> for HeaderConditionVisitor {
-    type Value = HeaderCondition;
+impl<'de> Visitor<'de> for ValueConditionVisitor {
+    type Value = ValueCondition;
 
-    /// Describes both forms for error messages.
+    /// Describes the forms for error messages.
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a header value, or true or false for a header that is present or absent")
+        f.write_str(
+            "a value, a table with regex, or true or false for a value that is present or absent",
+        )
     }
 
-    /// A value that the header must have.
-    fn visit_str<E: de::Error>(self, text: &str) -> Result<HeaderCondition, E> {
-        if is_header_value(text) {
-            Ok(HeaderCondition::Equals(text.to_owned()))
-        } else {
-            Err(E::custom(format!(
-                "invalid header value {text:?}, expected visible ASCII characters, spaces and tabs"
-            )))
-        }
+    /// A value to equal.
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<ValueCondition, E> {
+        Ok(ValueCondition::Equals(text.to_owned()))
     }
 
-    /// Whether the header must be present.
-    fn visit_bool<E: de::Error>(self, present: bool) -> Result<HeaderCondition, E> {
-        Ok(HeaderCondition::Present(present))
+    /// A regular expression to match.
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<ValueCondition, A::Error> {
+        let table = ValueTable::deserialize(MapAccessDeserializer::new(map))?;
+        Ok(ValueCondition::Regex(table.regex))
+    }
+
+    /// Whether there must be a value.
+    fn visit_bool<E: de::Error>(self, present: bool) -> Result<ValueCondition, E> {
+        Ok(ValueCondition::Present(present))
     }
 }
 
 #[cfg(feature = "schema")]
-impl schemars::JsonSchema for HeaderCondition {
-    /// Inlined: a named definition would add nothing to two plain types.
-    fn inline_schema() -> bool {
-        true
-    }
-
+impl schemars::JsonSchema for ValueCondition {
     /// Name of the schema.
     fn schema_name() -> std::borrow::Cow<'static, str> {
-        "HeaderCondition".into()
+        "ValueCondition".into()
     }
 
-    /// A value, or a boolean.
+    /// A value, a table with a regular expression, or a boolean.
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "anyOf": [{ "type": "string" }, { "type": "boolean" }]
+            "description": "A value to equal, { regex = \"...\" } for one to match, or true or false for a value that is present or absent.",
+            "anyOf": [
+                { "type": "string" },
+                { "type": "boolean" },
+                {
+                    "type": "object",
+                    "properties": {
+                        "regex": {
+                            "description": "A regular expression that finds a match in the value; ^ and $ anchor it.",
+                            "type": "string"
+                        }
+                    },
+                    "required": ["regex"],
+                    "additionalProperties": false
+                }
+            ]
         })
     }
 }
@@ -625,6 +714,29 @@ mod tests {
         assert_eq!(serde_json::from_str::<RouteMatch>(&json).unwrap(), read);
     }
 
+    /// Regular expressions see bytes: no byte that a client may send escapes `.` or a negated
+    /// class. Text beyond ASCII still matches as written, and `(?u)` turns Unicode on.
+    #[test]
+    fn matches_any_bytes() {
+        let matches = |regex: &str, text: &[u8]| {
+            let regex: TextRegex = regex.parse().unwrap();
+            assert_eq!(serde_json::to_value(&regex).unwrap(), regex.as_str());
+            regex.is_match(text)
+        };
+        for path in [
+            &b"/admin/\xFF"[..],
+            b"/admin/x\ny",
+            b"/admin/\n",
+            b"/admin/\xE4\xBD",
+        ] {
+            assert!(matches("^/admin/.*$", path), "{path:?}");
+            assert!(matches("^/admin/[^/]+$", path), "{path:?}");
+        }
+        assert!(matches("^/été$", "/été".as_bytes()));
+        assert!(matches(r"(?u)^/\w{3}$", "/été".as_bytes()));
+        assert!(!matches(r"^/\w{3}$", "/été".as_bytes()));
+    }
+
     /// A table needs exactly one kind, and regular expressions must compile.
     #[test]
     fn rejects_malformed_paths() {
@@ -644,8 +756,8 @@ mod tests {
         assert!(error.span().is_some(), "{error}");
     }
 
-    /// Methods are uppercased; header conditions are values or booleans, and values must be
-    /// valid header values.
+    /// Methods are uppercased; conditions on headers and on the query are values, regular
+    /// expressions or booleans, written back in the form they were read.
     #[test]
     fn reads_methods_and_headers() {
         let read = conditions(
@@ -654,7 +766,7 @@ mod tests {
         .unwrap();
         let methods: Vec<&str> = read.methods.iter().map(Method::as_str).collect();
         assert_eq!(methods, ["GET", "POST"]);
-        let headers: Vec<(&str, &HeaderCondition)> = read
+        let headers: Vec<(&str, &ValueCondition)> = read
             .headers
             .iter()
             .map(|(name, condition)| (name.as_str(), condition))
@@ -662,9 +774,9 @@ mod tests {
         assert_eq!(
             headers,
             [
-                ("Authorization", &HeaderCondition::Present(true)),
-                ("X-Canary", &HeaderCondition::Equals("1".to_owned())),
-                ("X-Debug", &HeaderCondition::Present(false)),
+                ("Authorization", &ValueCondition::Present(true)),
+                ("X-Canary", &ValueCondition::Equals("1".to_owned())),
+                ("X-Debug", &ValueCondition::Present(false)),
             ]
         );
         assert_eq!(
@@ -672,8 +784,21 @@ mod tests {
             r#"{"Authorization":true,"X-Canary":"1","X-Debug":false}"#
         );
 
+        let read = conditions(
+            r#"match = { headers = { "User-Agent" = { regex = "(?i)bot" } }, query = { page = true, lang = "zh CN" }, client_ips = ["10.0.0.0/8"] }"#,
+        )
+        .unwrap();
+        assert!(!read.is_any());
+        let json = serde_json::to_string(&read).unwrap();
+        assert_eq!(
+            json,
+            r#"{"headers":{"User-Agent":{"regex":"(?i)bot"}},"query":{"lang":"zh CN","page":true},"client_ips":["10.0.0.0/8"]}"#
+        );
+        assert_eq!(serde_json::from_str::<RouteMatch>(&json).unwrap(), read);
+
         for text in [
-            r#"match = { headers = { "X-Canary" = "a\nb" } }"#,
+            r#"match = { headers = { "X-Canary" = { regex = "(" } } }"#,
+            r#"match = { headers = { "X-Canary" = { exact = "1" } } }"#,
             r#"match = { headers = { "X Canary" = "1" } }"#,
             r#"match = { headers = { "X-Canary" = 1 } }"#,
             r#"match = { methods = ["GET POST"] }"#,

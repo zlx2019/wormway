@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{HeaderName, HeaderValue, Name};
+use super::{HeaderName, HeaderValue, Name, Template, TextRegex};
 
 /// What a route does with a request, from [`super::Route::action`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,8 +26,9 @@ pub enum Action<'a> {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Redirect {
-    /// Where to: a URL or a path. `{host}` stands for the host name of the request, without the
-    /// port, and `{uri}` for its path and query as sent, as in `"https://{host}{uri}"`.
+    /// Where to: a URL or a path, with placeholders for what the request holds, such as
+    /// `"https://{host}{uri}"`, or `"/new/{1}"` for the first group of the regular expression that
+    /// the path matched. A request without a usable host name gets 400 if `{host}` is needed.
     pub to: String,
     /// Status code: 301 or 308 for a permanent move, 302, 303 or 307 for a temporary one; 307
     /// and 308 keep the method and the body. Default: 302.
@@ -46,48 +47,25 @@ impl Redirect {
         self.status.unwrap_or(Self::DEFAULT_STATUS)
     }
 
-    /// Splits `to` into text and placeholders, or tells what is wrong with it.
-    pub fn parts(&self) -> Result<Vec<RedirectPart<'_>>, String> {
-        let mut parts = Vec::new();
-        let mut rest = self.to.as_str();
-        while let Some(start) = rest.find(['{', '}']) {
-            if rest[start..].starts_with('}') {
-                return Err("has a \"}\" without \"{\"".to_owned());
-            }
-            if start > 0 {
-                parts.push(RedirectPart::Text(&rest[..start]));
-            }
-            let after = &rest[start + 1..];
-            let end = after
-                .find('}')
-                .ok_or_else(|| "has a \"{\" without \"}\"".to_owned())?;
-            parts.push(match &after[..end] {
-                "host" => RedirectPart::Host,
-                "uri" => RedirectPart::Uri,
-                other => {
-                    return Err(format!(
-                        "has an unknown placeholder {{{other}}}, expected {{host}} or {{uri}}"
-                    ));
-                }
-            });
-            rest = &after[end + 1..];
-        }
-        if !rest.is_empty() {
-            parts.push(RedirectPart::Text(rest));
-        }
-        Ok(parts)
+    /// Returns `to` with its placeholders, or tells what is wrong with it.
+    pub fn target(&self) -> Result<Template, String> {
+        url_template(&self.to, "must be a URL or a path")
     }
 }
 
-/// A piece of the target of a redirect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RedirectPart<'a> {
-    /// Text, written as it is.
-    Text(&'a str),
-    /// The host name of the request, without the port.
-    Host,
-    /// The path and the query of the request, as sent.
-    Uri,
+/// Parses `text`, a URL or a path with placeholders, which `expected` describes, or tells what is
+/// wrong with it.
+fn url_template(text: &str, expected: &str) -> Result<Template, String> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "{expected}, in visible ASCII characters without spaces"
+        ));
+    }
+    let template: Template = text.parse().map_err(|error| format!("{error}"))?;
+    if template.has_braces() {
+        return Err("has a \"{\" or \"}\" that is not part of a placeholder".to_owned());
+    }
+    Ok(template)
 }
 
 /// A fixed answer.
@@ -97,8 +75,9 @@ pub enum RedirectPart<'a> {
 pub struct Respond {
     /// Status code, from 200 to 599.
     pub status: u16,
-    /// Body, empty by default. A body is sent as `text/plain; charset=utf-8` unless
-    /// `response_headers` set another `Content-Type`.
+    /// Body, empty by default, with placeholders such as `{client_ip}`; `{{host}` stands for the
+    /// text `{host}`. A body is sent as `text/plain; charset=utf-8` unless `response_headers` set
+    /// another `Content-Type`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
 }
@@ -153,9 +132,10 @@ impl Files {
     }
 }
 
-/// Changes to the path of the requests sent to the upstream, or of the files looked up. They
-/// apply to the normalized path, which is then encoded again; the query stays as it is.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Changes to the path of the requests sent to the upstream, or of the files looked up: either
+/// `strip_prefix` and `add_prefix`, which apply to the normalized path and leave the query, or
+/// `path`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Rewrite {
@@ -167,9 +147,30 @@ pub struct Rewrite {
     /// `/api/users`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add_prefix: Option<String>,
+    /// The new path, with placeholders, such as `"/article.php?id={1}"` for the first group of the
+    /// regular expression that the path matched. The query of the request comes after the one
+    /// written here, unless this ends with `?`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
-/// Changes to the headers of a message, made in this order: `remove`, `set`, `add`.
+impl Rewrite {
+    /// Returns `path` with its placeholders, if it is set, or tells what is wrong with it.
+    pub fn template(&self) -> Option<Result<Template, String>> {
+        let path = self.path.as_ref()?;
+        let expected = "must be a path that starts with \"/\" or {path}";
+        if !path.starts_with('/') && !path.starts_with("{path}") {
+            return Some(Err(expected.to_owned()));
+        }
+        Some(url_template(path, expected))
+    }
+}
+
+/// Changes to the headers of a message, made in this order: `remove`, `replace`, `set`, `add`.
+///
+/// The values to set and add may hold placeholders for what the request holds, such as
+/// `{client_ip}` or `{header.X-Tenant}`; `{{host}` stands for the text `{host}`. A value that comes
+/// out empty is not sent.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -177,6 +178,10 @@ pub struct HeaderRules {
     /// Headers to remove.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove: Vec<HeaderName>,
+    /// Parts of values to replace, by header, such as
+    /// `{ Location = { regex = "^http://app.internal/", with = "https://{host}/" } }`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replace: BTreeMap<HeaderName, HeaderReplace>,
     /// Headers to set, replacing the values they have.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub set: BTreeMap<HeaderName, HeaderValue>,
@@ -188,8 +193,23 @@ pub struct HeaderRules {
 impl HeaderRules {
     /// Whether there is no change.
     pub fn is_empty(&self) -> bool {
-        self.remove.is_empty() && self.set.is_empty() && self.add.is_empty()
+        self.remove.is_empty()
+            && self.replace.is_empty()
+            && self.set.is_empty()
+            && self.add.is_empty()
     }
+}
+
+/// A change to the values that a header has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct HeaderReplace {
+    /// What to replace: every match of this regular expression, in each value of the header.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub regex: TextRegex,
+    /// What takes its place, with placeholders; `{1}` stands for the first group of `regex`.
+    pub with: HeaderValue,
 }
 
 #[cfg(test)]
@@ -204,32 +224,35 @@ mod tests {
         }
     }
 
-    /// Targets split into text and the two placeholders.
+    /// Targets are URLs or paths with placeholders.
     #[test]
-    fn splits_redirect_targets() {
-        use RedirectPart::{Host, Text, Uri};
-        assert_eq!(
-            redirect("https://{host}{uri}").parts().unwrap(),
-            [Text("https://"), Host, Uri]
-        );
-        assert_eq!(
-            redirect("https://{host}:8443/new{uri}").parts().unwrap(),
-            [Text("https://"), Host, Text(":8443/new"), Uri]
-        );
-        assert_eq!(redirect("/").parts().unwrap(), [Text("/")]);
-        assert_eq!(redirect("").parts().unwrap(), []);
+    fn reads_redirect_targets() {
+        let target = redirect("https://{host}:8443{uri}").target().unwrap();
+        assert_eq!(target.placeholders().count(), 2);
+        assert_eq!(redirect("/").target().unwrap().as_text(), Some("/"));
         assert_eq!(redirect("https://example.com").status(), 302);
+        for to in ["", "/a b", "/é", "https://{host", "https://host}/", "{}"] {
+            assert!(redirect(to).target().is_err(), "{to}");
+        }
+        let error = redirect("https://{hots}/").target().unwrap_err();
+        assert!(
+            error.starts_with("has an unknown placeholder {hots}"),
+            "{error}"
+        );
     }
 
-    /// Unknown placeholders and unbalanced braces are reported.
+    /// New paths start with a slash or the path of the request.
     #[test]
-    fn rejects_malformed_targets() {
-        assert_eq!(
-            redirect("https://{hots}/").parts().unwrap_err(),
-            "has an unknown placeholder {hots}, expected {host} or {uri}"
-        );
-        assert!(redirect("https://{host").parts().is_err());
-        assert!(redirect("https://host}/").parts().is_err());
-        assert!(redirect("{}").parts().is_err());
+    fn reads_new_paths() {
+        let rewrite = |path: &str| Rewrite {
+            path: Some(path.to_owned()),
+            ..Rewrite::default()
+        };
+        for path in ["/", "/new/{1}", "/a.php?id={path.id}", "{path}/index.html"] {
+            assert!(matches!(rewrite(path).template(), Some(Ok(_))), "{path}");
+        }
+        for path in ["", "new", "{1}", "https://example.com/", "/a b", "/{"] {
+            assert!(matches!(rewrite(path).template(), Some(Err(_))), "{path}");
+        }
     }
 }

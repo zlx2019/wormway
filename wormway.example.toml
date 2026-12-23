@@ -78,8 +78,9 @@ tls = { certificates = ["example"], unknown_sni = "default" }
 
 # Requests go to the matching route with the highest priority; among equal ones, the most
 # specific: exact host, then wildcard host, then any host; then exact path, then regex, then the
-# longest prefix; then a route with methods; then the one with more header conditions. Paths
-# are compared after decoding %XX, resolving "." and ".." and merging slashes.
+# longest prefix; then a route with methods; then the one with more conditions on headers, the
+# query and clients. Paths are compared after decoding %XX, resolving "." and ".." and merging
+# slashes.
 [routes.app]
 listeners = ["web"]                      # default: every HTTP listener
 match = { hosts = ["app.example.com", "*.app.example.com"], paths = ["/"] }
@@ -90,7 +91,7 @@ upstream = "app"
 # request_headers run after them.
 [routes.app-api]
 priority = 0                             # default; higher wins over every other rule
-match = { hosts = ["app.example.com"], paths = ["/api/", { exact = "/health" }, { regex = "^/v[0-9]+/" }], methods = ["GET", "POST"], headers = { "X-Canary" = "1", "Authorization" = true } }
+match = { hosts = ["app.example.com"], paths = ["/api/", { exact = "/health" }, { regex = "^/v[0-9]+/" }], methods = ["GET", "POST"], headers = { "X-Canary" = "1", "Authorization" = true, "User-Agent" = { regex = "(?i)mobile" } }, query = { debug = false }, client_ips = ["0.0.0.0/0", "::/0"] }
 upstream = "app"
 rewrite = { strip_prefix = "/api", add_prefix = "/v2" }      # /api/users goes upstream as /v2/users
 request_headers = { remove = ["X-Debug"], set = { "X-Env" = "prod" }, add = { "X-Via" = "wormway" } }
@@ -117,8 +118,22 @@ max_body_size = "10MiB"                  # B, KiB, MiB or GiB; larger bodies get
 auth = { api_key = true, jwt = "main", basic = true, consumers = ["alice", "billing"] }
 access = { allow = ["192.168.0.0/16", "10.0.0.0/8"] }        # other client addresses get 403
 
-# Instead of an upstream, a route can answer with a redirect, where {host} and {uri} come from
-# the request (status 301, 302, 303, 307 or 308, default 302), or with a fixed response.
+# Redirects, new paths, header values and the bodies of fixed responses take placeholders for what
+# the request holds: {scheme}, {host}, {uri} (path and query), {path}, {query}, {method},
+# {client_ip}, {request_id}, {consumer}, {header.NAME}, {cookie.NAME}, {query.NAME}, and {1} or
+# {path.NAME} for a group of the regular expression that the path matched. {{host} is the text
+# "{host}". The query of the request goes after the one of a new path, unless that ends with "?".
+[routes.article]
+match = { paths = [{ regex = "^/(?<kind>article|page)/([0-9]+)$" }] }
+upstream = "app"
+rewrite = { path = "/{path.kind}.php?id={2}" }
+request_headers = { set = { "X-Client" = "{client_ip}" } }
+# replace changes parts of values, as proxy_redirect and proxy_cookie_domain of Nginx do; {1} is
+# a group of its own regex here.
+response_headers = { replace = { "Location" = { regex = "^http://app\\.internal(:[0-9]+)?/", with = "{scheme}://{host}/" } } }
+
+# Instead of an upstream, a route can answer with a redirect (status 301, 302, 303, 307 or 308,
+# default 302), or with a fixed response.
 [routes.to-https]
 listeners = ["web"]
 redirect = { to = "https://{host}:8443{uri}", status = 301 }

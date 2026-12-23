@@ -24,6 +24,7 @@ mod route;
 mod secret;
 mod settings;
 mod size;
+mod template;
 mod time_format;
 mod upstream;
 mod validate;
@@ -34,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::net::{InvalidIpNet, IpNet};
 pub use access::AccessRules;
-pub use action::{Action, Files, HeaderRules, Redirect, RedirectPart, Respond, Rewrite};
+pub use action::{Action, Files, HeaderReplace, HeaderRules, Redirect, Respond, Rewrite};
 pub use auth::{
     ApiKeyAuth, ApiKeyHash, Consumer, InvalidApiKeyHash, InvalidPasswordHash, Jwt, JwtAlgorithm,
     PasswordHash, RouteAuth,
@@ -50,8 +51,8 @@ pub use limit::{RateLimit, RateLimitKey};
 pub use listener::{HttpSettings, Listener, ListenerTls, Protocol, UnknownSni};
 pub use name::{InvalidName, Name};
 pub use route::{
-    HeaderCondition, HostPattern, InvalidHostPattern, InvalidRegex, PathPattern, PathRegex, Route,
-    RouteMatch,
+    HostPattern, InvalidHostPattern, InvalidRegex, PathPattern, Route, RouteMatch, TextRegex,
+    ValueCondition,
 };
 pub use secret::Secret;
 pub use settings::{
@@ -59,6 +60,7 @@ pub use settings::{
     LogFormat, LogSettings, ServerSettings, StorageSettings, TimeZone,
 };
 pub use size::{ByteSize, ParseByteSizeError};
+pub use template::{Part, Placeholder, Template, UnknownPlaceholder};
 pub use time_format::{InvalidTimeFormat, TimeFormat};
 pub use upstream::{
     Balance, HashKey, HealthCheck, HealthCheckKind, InvalidTargetAddress, PassiveCheck,

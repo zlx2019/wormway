@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
-use crate::config::{PathPattern, PathRegex};
+use crate::config::{PathPattern, TextRegex};
 
 /// The precedence of a candidate: lower ranks win. The fields compare in order, which is the
 /// order of the rules in [`crate::config::Route`].
@@ -19,8 +19,8 @@ pub(super) struct Rank {
     pub(super) path: (PathKind, Reverse<usize>),
     /// Routes with methods first: `false` sorts before `true`.
     pub(super) any_method: bool,
-    /// Routes with more header conditions first.
-    pub(super) headers: Reverse<usize>,
+    /// Routes with more conditions on headers, the query and clients first.
+    pub(super) conditions: Reverse<usize>,
     /// Earlier routes first. Also the index of the route.
     pub(super) route: usize,
 }
@@ -53,7 +53,7 @@ pub(super) struct PathTableBuilder {
     /// Candidates by exact path.
     exact: HashMap<Box<[u8]>, Vec<Rank>>,
     /// Regular expressions with their candidates.
-    regexes: Vec<(PathRegex, Rank)>,
+    regexes: Vec<(TextRegex, Rank)>,
     /// Candidates by prefix, in byte order.
     prefixes: BTreeMap<Box<[u8]>, Vec<Rank>>,
 }
@@ -130,7 +130,7 @@ pub(super) struct PathTable {
     /// Candidates by exact path, best first.
     exact: HashMap<Box<[u8]>, Vec<Rank>>,
     /// Regular expressions with their candidates, best first.
-    regexes: Vec<(PathRegex, Rank)>,
+    regexes: Vec<(TextRegex, Rank)>,
     /// Prefixes in byte order.
     prefixes: Vec<Prefix>,
 }
@@ -228,7 +228,7 @@ mod tests {
             host: HostKind::Any,
             path: (PathKind::Prefix, Reverse(0)),
             any_method: true,
-            headers: Reverse(0),
+            conditions: Reverse(0),
             route,
         }
     }

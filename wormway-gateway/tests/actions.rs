@@ -244,6 +244,142 @@ async fn rewrites_paths_for_the_upstream() {
     assert_eq!(request_line("/v2//x").await, format!("plain {web} /v2//x"));
 }
 
+/// Groups of the regular expression that the path matched go into redirects, new paths and
+/// headers, with the other placeholders; the query comes after the one of a new path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fills_in_placeholders() {
+    let echo = echo_upstream().await;
+    let server = start(&format!(
+        r#"
+        [routes.moved]
+        match = {{ paths = [{{ regex = "^/old/(.*)$" }}] }}
+        redirect = {{ to = "{{scheme}}://{{host}}/new/{{1}}?from={{path}}", status = 301 }}
+        [routes.article]
+        match = {{ paths = [{{ regex = "^/(?<kind>article|page)/([0-9]+)$" }}] }}
+        upstream = "echo"
+        rewrite = {{ path = "/{{path.kind}}.php?id={{2}}" }}
+        request_headers = {{ set = {{ "X-Asked" = "{{method}} {{uri}}", "X-Lang" = "{{query.lang}}", "X-None" = "{{cookie.none}}" }} }}
+        response_headers = {{ set = {{ "X-Client" = "{{client_ip}}", "X-Id" = "{{request_id}}" }} }}
+        [routes.ip]
+        match = {{ paths = ["/ip"] }}
+        respond = {{ status = 200, body = "{{client_ip}}\n" }}
+        [upstreams.echo]
+        targets = ["{echo}"]
+        "#
+    ))
+    .await;
+    let web = addr(&server, "web").await;
+    let get = async |path: &str| {
+        let request = client().get(format!("http://{web}{path}"));
+        let request = request.header("x-none", "from the client");
+        request.header("host", "example.com:8080").send().await
+    };
+    let response = get("/old/a%20b/%3Fc?x=1").await.expect("send");
+    assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        response.headers()["location"],
+        "http://example.com/new/a%20b/%3Fc?from=/old/a%20b/%3Fc"
+    );
+
+    let response = get("/article/42?lang=en&x=%20").await.expect("send");
+    assert_eq!(response.headers()["x-client"], "127.0.0.1");
+    let id = response.headers()["x-id"]
+        .to_str()
+        .expect("text")
+        .to_owned();
+    let body = response.text().await.expect("body");
+    let mut lines = body.lines();
+    assert_eq!(lines.next(), Some("GET /article.php?id=42&lang=en&x=%20"));
+    let lines: Vec<&str> = lines.collect();
+    for line in [
+        "x-asked: GET /article/42?lang=en&x=%20",
+        "x-lang: en",
+        &format!("x-request-id: {id}"),
+    ] {
+        assert!(lines.contains(&line), "{line} not in {lines:?}");
+    }
+    assert!(lines.iter().all(|line| !line.starts_with("x-none:")));
+
+    let response = get("/ip").await.expect("send");
+    assert_eq!(response.headers()["content-length"], "10");
+    assert_eq!(response.text().await.expect("body"), "127.0.0.1\n");
+}
+
+/// Replacements put the public name of the site in the redirects and cookies of an upstream
+/// that names itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replaces_parts_of_response_headers() {
+    let app = axum::Router::new().fallback(|| async {
+        let headers = axum::response::AppendHeaders([
+            ("location", "http://app.internal:8080/login?next=/"),
+            ("set-cookie", "session=1; Domain=app.internal; Path=/"),
+            ("set-cookie", "theme=dark"),
+        ]);
+        (StatusCode::FOUND, headers, "")
+    });
+    let app = serve(app).await;
+    let server = start(&format!(
+        r#"
+        [routes.all]
+        upstream = "app"
+        [routes.all.response_headers.replace]
+        Location = {{ regex = "^http://app\\.internal(:[0-9]+)?/", with = "https://{{host}}/" }}
+        Set-Cookie = {{ regex = "(?i)(domain=)app\\.internal", with = "{{1}}{{host}}" }}
+        [upstreams.app]
+        targets = ["{app}"]
+        "#
+    ))
+    .await;
+    let web = addr(&server, "web").await;
+    let request = client().get(format!("http://{web}/"));
+    let response = request.header("host", "example.com").send().await;
+    let response = response.expect("send");
+    let headers = response.headers();
+    assert_eq!(headers["location"], "https://example.com/login?next=/");
+    let cookies: Vec<_> = headers.get_all("set-cookie").iter().collect();
+    assert_eq!(
+        cookies,
+        ["session=1; Domain=example.com; Path=/", "theme=dark"]
+    );
+}
+
+/// Routes are told apart by parameters of the query, by headers that match an expression and by
+/// the network of the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routes_by_query_values_and_clients() {
+    let server = start(
+        r#"
+        [routes.any]
+        respond = { status = 200, body = "any" }
+        [routes.beta]
+        match = { query = { version = "beta 1" } }
+        respond = { status = 200, body = "beta" }
+        [routes.bots]
+        match = { headers = { "User-Agent" = { regex = "(?i)bot|crawler" } } }
+        respond = { status = 200, body = "bots" }
+        [routes.local]
+        match = { paths = ["/local"], client_ips = ["127.0.0.0/8"] }
+        respond = { status = 200, body = "local" }
+        [routes.remote]
+        match = { paths = ["/remote"], client_ips = ["192.0.2.0/24"] }
+        respond = { status = 200, body = "remote" }
+        "#,
+    )
+    .await;
+    let web = addr(&server, "web").await;
+    let get = async |path: &str, agent: &str| {
+        let request = client().get(format!("http://{web}{path}"));
+        let response = request.header("user-agent", agent).send().await;
+        response.expect("send").text().await.expect("body")
+    };
+    assert_eq!(get("/", "curl").await, "any");
+    assert_eq!(get("/?a=1&version=beta+1", "curl").await, "beta");
+    assert_eq!(get("/?version=beta", "curl").await, "any");
+    assert_eq!(get("/", "FriendlyBot/1.0").await, "bots");
+    assert_eq!(get("/local", "curl").await, "local");
+    assert_eq!(get("/remote", "curl").await, "any");
+}
+
 /// The forwarding headers replace those of the client, every request gets its own ID, and the
 /// request header rules of the route come after them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

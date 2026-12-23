@@ -183,13 +183,41 @@ export const en = {
     methodsHint: "One per line, such as GET; any method when empty.",
     headers: "Headers",
     headersHint:
-      "Each header must equal the value, be present, or be absent; names are not case-sensitive.",
+      "Each header must equal the value, match a regular expression, be present, or be absent; names are not case-sensitive.",
+    query: "Query parameters",
+    queryHint:
+      "Likewise for the parameters of the query, such as version in /?version=beta.",
+    clientIps: "Client addresses",
+    clientIpsHint: "One IP address or network per line; any client when empty.",
+    valueName: "Name",
+    valueMode: "Condition",
+    valueEquals: "Equals",
+    valueMatches: "Matches",
+    valuePresent: "Is present",
+    valueAbsent: "Is absent",
     headerName: "Header",
-    headerMode: "Condition",
     headerValue: "Value",
-    headerEquals: "Equals",
-    headerPresent: "Is present",
-    headerAbsent: "Is absent",
+    rewrite: "Rewrite the path",
+    rewriteHint:
+      "For requests passed on to an upstream, and for the files looked up: change the prefix, or set a new path.",
+    stripPrefix: "Remove in front",
+    stripPrefixHint: "Such as /v1, so that /v1/users becomes /users.",
+    addPrefix: "Add in front",
+    newPath: "New path",
+    newPathHint:
+      "In place of the two above, with placeholders: {1} is the first group of the regular expression that the path matched, {path.name} a named one. The query of the request follows, unless this ends with ?.",
+    requestHeaders: "Headers for the upstream",
+    requestHeadersHint:
+      "Changes to the headers of the requests passed on to an upstream.",
+    responseHeaders: "Headers of answers",
+    responseHeadersHint:
+      "Changes to the headers of the answers. Replacing parts of values is in the JSON.",
+    headerSet: "Set",
+    headerSetHint:
+      "In place of the values there are. Placeholders such as {client_ip}, {host}, {uri} or {header.X-Name} stand for what the request holds; a value that comes out empty is not sent.",
+    headerAdd: "Add",
+    headerRemove: "Remove",
+    headerRemoveHint: "One per line.",
     action: "Action",
     actionKind: "What the route does",
     toUpstream: "Pass on to an upstream",
@@ -198,9 +226,10 @@ export const en = {
     upstream: "Upstream",
     redirectTo: "Redirect to",
     redirectToHint:
-      "A URL or a path; {host} and {uri} stand for the host and for the path and query of the request.",
+      "A URL or a path, with placeholders: {scheme}, {host}, {uri} (path and query), {path}, {query}, or {1} for the first group of the regular expression that the path matched.",
     status: "Status",
     body: "Body",
+    bodyHint: "Placeholders such as {client_ip} are filled in.",
     files: "Files",
     root: "Directory",
     rootHint:

@@ -10,6 +10,7 @@ import {
   LinesSetting,
   NamesSetting,
   NumberSetting,
+  PairsSetting,
   RowsSetting,
   Section,
   SelectSetting,
@@ -33,7 +34,7 @@ import { Switch } from "@/components/ui/switch"
 import type { Json, JsonObject } from "@/lib/api"
 import { isObject, without } from "@/lib/draft"
 
-/** The form of a route. Path rewrites, header changes and time limits are in its JSON. */
+/** The form of a route. Its time limits are in its JSON. */
 export function RouteForm() {
   const { t } = useTranslation()
   const listeners = useNames("listeners")
@@ -66,9 +67,60 @@ export function RouteForm() {
           hint={t("routes.methodsHint")}
           placeholder={"GET\nPOST"}
         />
-        <HeadersSetting />
+        <ConditionsSetting
+          path="match.headers"
+          label={t("routes.headers")}
+          hint={t("routes.headersHint")}
+          placeholder="X-Canary"
+        />
+        <ConditionsSetting
+          path="match.query"
+          label={t("routes.query")}
+          hint={t("routes.queryHint")}
+          placeholder="version"
+        />
+        <LinesSetting
+          path="match.client_ips"
+          label={t("routes.clientIps")}
+          hint={t("routes.clientIpsHint")}
+          placeholder="10.0.0.0/8"
+        />
       </Group>
       <ActionSetting />
+      <Section
+        path="rewrite"
+        title={t("routes.rewrite")}
+        hint={t("routes.rewriteHint")}
+        initial={{}}
+      >
+        <TextSetting
+          path="rewrite.strip_prefix"
+          label={t("routes.stripPrefix")}
+          hint={t("routes.stripPrefixHint")}
+          placeholder="/v1"
+        />
+        <TextSetting
+          path="rewrite.add_prefix"
+          label={t("routes.addPrefix")}
+          placeholder="/api"
+        />
+        <TextSetting
+          path="rewrite.path"
+          label={t("routes.newPath")}
+          hint={t("routes.newPathHint")}
+          placeholder="/article.php?id={1}"
+        />
+      </Section>
+      <HeaderRulesSettings
+        path="request_headers"
+        title={t("routes.requestHeaders")}
+        hint={t("routes.requestHeadersHint")}
+      />
+      <HeaderRulesSettings
+        path="response_headers"
+        title={t("routes.responseHeaders")}
+        hint={t("routes.responseHeadersHint")}
+      />
       <AccessSettings hint={t("routes.accessHint")} />
       <Section
         path="auth"
@@ -205,67 +257,124 @@ function PathsSetting() {
   )
 }
 
-/** A header condition being edited: the header, and its value, or whether it is there. */
-interface HeaderRow {
-  name: string
-  mode: "equals" | "present" | "absent"
-  value: string
-}
-
-/** Turns the header conditions of a route into rows. */
-function headerRows(conditions: Json | undefined): HeaderRow[] {
-  if (!isObject(conditions)) {
-    return []
-  }
-  return Object.entries(conditions).map(([name, condition]) =>
-    typeof condition === "string"
-      ? { name, mode: "equals", value: condition }
-      : { name, mode: condition === false ? "absent" : "present", value: "" }
+/** The changes to the headers of the messages at `path`. */
+function HeaderRulesSettings({
+  path,
+  title,
+  hint,
+}: {
+  path: string
+  title: string
+  hint: string
+}) {
+  const { t } = useTranslation()
+  return (
+    <Group title={title} hint={hint}>
+      <PairsSetting
+        path={`${path}.set`}
+        label={t("routes.headerSet")}
+        hint={t("routes.headerSetHint")}
+        nameLabel={t("routes.headerName")}
+        valueLabel={t("routes.headerValue")}
+        placeholders={["X-Client", "{client_ip}"]}
+      />
+      <PairsSetting
+        path={`${path}.add`}
+        label={t("routes.headerAdd")}
+        nameLabel={t("routes.headerName")}
+        valueLabel={t("routes.headerValue")}
+      />
+      <LinesSetting
+        path={`${path}.remove`}
+        label={t("routes.headerRemove")}
+        hint={t("routes.headerRemoveHint")}
+      />
+    </Group>
   )
 }
 
-/** Turns rows back into header conditions; rows without a header are left out. */
-function headerConditions(rows: HeaderRow[]): JsonObject | undefined {
+/** A condition being edited: the name of a header or a parameter, and what to hold it to. */
+interface ConditionRow {
+  name: string
+  mode: "equals" | "regex" | "present" | "absent"
+  value: string
+}
+
+/** Turns conditions on values into rows. */
+function conditionRows(conditions: Json | undefined): ConditionRow[] {
+  if (!isObject(conditions)) {
+    return []
+  }
+  return Object.entries(conditions).map(([name, condition]) => {
+    if (typeof condition === "string") {
+      return { name, mode: "equals", value: condition }
+    }
+    if (isObject(condition)) {
+      return { name, mode: "regex", value: String(condition.regex ?? "") }
+    }
+    return { name, mode: condition === false ? "absent" : "present", value: "" }
+  })
+}
+
+/** Turns rows back into conditions; rows without a name are left out. */
+function conditionsOf(rows: ConditionRow[]): JsonObject | undefined {
   const named = rows.filter((row) => row.name !== "")
   if (named.length === 0) {
     return undefined
   }
-  return Object.fromEntries(
-    named.map((row) => [
-      row.name,
-      row.mode === "equals" ? row.value : row.mode === "present",
-    ])
-  )
+  /** The condition of a row. */
+  const condition = (row: ConditionRow): Json =>
+    row.mode === "equals"
+      ? row.value
+      : row.mode === "regex"
+        ? { regex: row.value }
+        : row.mode === "present"
+  return Object.fromEntries(named.map((row) => [row.name, condition(row)]))
 }
 
-/** The header conditions: a header equal to a value, present, or absent. */
-function HeadersSetting() {
+/** Conditions on values, by name: equal to a text, matching an expression, present or absent. */
+function ConditionsSetting({
+  path,
+  label,
+  hint,
+  placeholder,
+}: {
+  path: string
+  label: string
+  hint: string
+  placeholder: string
+}) {
   const { t } = useTranslation()
   const id = useId()
-  const { value, set, messages, readOnly } = useSetting("match.headers")
-  const [rows, setRows] = useState(() => headerRows(value))
+  const { value, set, messages, readOnly } = useSetting(path)
+  const [rows, setRows] = useState(() => conditionRows(value))
   const written = JSON.stringify(value ?? null)
   // Takes changes made elsewhere, such as in the JSON tab, unless the rows say the same.
   useEffect(() => {
     setRows((current) =>
-      JSON.stringify(headerConditions(current) ?? null) === written
+      JSON.stringify(conditionsOf(current) ?? null) === written
         ? current
-        : headerRows(JSON.parse(written) as Json)
+        : conditionRows(JSON.parse(written) as Json)
     )
   }, [written])
   /** Replaces the rows and the conditions they make. */
-  function replace(next: HeaderRow[]) {
+  function replace(next: ConditionRow[]) {
     setRows(next)
-    set(headerConditions(next))
+    set(conditionsOf(next))
+  }
+  /** Changes the row at `index`. */
+  function change(index: number, changed: Partial<ConditionRow>) {
+    replace(rows.map((row, i) => (i === index ? { ...row, ...changed } : row)))
   }
   const modes = [
-    { value: "equals", label: t("routes.headerEquals") },
-    { value: "present", label: t("routes.headerPresent") },
-    { value: "absent", label: t("routes.headerAbsent") },
+    { value: "equals", label: t("routes.valueEquals") },
+    { value: "regex", label: t("routes.valueMatches") },
+    { value: "present", label: t("routes.valuePresent") },
+    { value: "absent", label: t("routes.valueAbsent") },
   ]
   return (
     <Field data-invalid={messages.length > 0}>
-      <FieldLabel htmlFor={id}>{t("routes.headers")}</FieldLabel>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
       <div id={id} className="flex flex-col gap-2">
         {rows.map((row, index) => (
           <div
@@ -275,34 +384,21 @@ function HeadersSetting() {
           >
             <Input
               value={row.name}
-              placeholder="X-Canary"
+              placeholder={placeholder}
               className="font-mono"
               disabled={readOnly}
-              aria-label={t("routes.headerName")}
-              onChange={(event) =>
-                replace(
-                  rows.map((old, i) =>
-                    i === index ? { ...old, name: event.target.value } : old
-                  )
-                )
-              }
+              aria-label={t("routes.valueName")}
+              onChange={(event) => change(index, { name: event.target.value })}
             />
             <NativeSelect
               value={row.mode}
               className="shrink-0"
               disabled={readOnly}
-              aria-label={t("routes.headerMode")}
+              aria-label={t("routes.valueMode")}
               onChange={(event) =>
-                replace(
-                  rows.map((old, i) =>
-                    i === index
-                      ? {
-                          ...old,
-                          mode: event.target.value as HeaderRow["mode"],
-                        }
-                      : old
-                  )
-                )
+                change(index, {
+                  mode: event.target.value as ConditionRow["mode"],
+                })
               }
             >
               {modes.map((mode) => (
@@ -311,18 +407,14 @@ function HeadersSetting() {
                 </NativeSelectOption>
               ))}
             </NativeSelect>
-            {row.mode === "equals" && (
+            {(row.mode === "equals" || row.mode === "regex") && (
               <Input
                 value={row.value}
                 className="font-mono"
                 disabled={readOnly}
                 aria-label={t("routes.headerValue")}
                 onChange={(event) =>
-                  replace(
-                    rows.map((old, i) =>
-                      i === index ? { ...old, value: event.target.value } : old
-                    )
-                  )
+                  change(index, { value: event.target.value })
                 }
               />
             )}
@@ -350,7 +442,7 @@ function HeadersSetting() {
           {t("form.add")}
         </Button>
       </div>
-      <FieldDescription>{t("routes.headersHint")}</FieldDescription>
+      <FieldDescription>{hint}</FieldDescription>
       <FieldError errors={messages.map((message) => ({ message }))} />
     </Field>
   )
@@ -433,6 +525,7 @@ function ActionSetting() {
           <TextSetting
             path="respond.body"
             label={t("routes.body")}
+            hint={t("routes.bodyHint")}
             multiline={true}
           />
         </>

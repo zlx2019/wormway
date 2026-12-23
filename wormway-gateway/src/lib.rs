@@ -23,10 +23,12 @@ mod limit;
 mod listener;
 mod probe;
 mod proxy;
+mod request;
 mod route;
 mod snapshot;
 mod stats;
 mod telemetry;
+mod template;
 mod upstream;
 mod upstream_tls;
 

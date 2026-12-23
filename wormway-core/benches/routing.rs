@@ -17,13 +17,8 @@ const SIZES: [usize; 3] = [1, 100, 10_000];
 struct NoHeaders;
 
 impl RequestHeaders for NoHeaders {
-    /// No header is present.
-    fn contains(&self, _name: &str) -> bool {
-        false
-    }
-
     /// No header has a value.
-    fn has_value(&self, _name: &str, _value: &[u8]) -> bool {
+    fn any(&self, _name: &str, _test: &mut dyn FnMut(&[u8]) -> bool) -> bool {
         false
     }
 }
@@ -105,6 +100,8 @@ fn lookups(
             path: path.as_bytes(),
             method: "GET",
             headers: &NoHeaders,
+            query: b"",
+            client: None,
         };
         assert!(
             router.find(&request).is_some(),

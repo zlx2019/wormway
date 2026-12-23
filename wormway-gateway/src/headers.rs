@@ -1,6 +1,7 @@
 //! Header changes: the headers that tell upstreams about the client, the IDs of requests, and
 //! the header rules of routes.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr};
@@ -9,20 +10,41 @@ use std::sync::LazyLock;
 use http::{HeaderName, HeaderValue};
 use pingora::http::{CasedHeaderName, RequestHeader, ResponseHeader};
 use rustls::crypto::SecureRandom;
-use wormway_core::config::{self, HeaderRules};
+use wormway_core::config::{self, HeaderRules, Template, TextRegex};
 
 use crate::client::Client;
+use crate::template::Facts;
 
 /// The header rules of a route, parsed once for every request.
 #[derive(Default)]
 pub(crate) struct HeaderEdits {
     /// Headers to remove.
     remove: Vec<HeaderName>,
-    /// Headers to set, replacing their values, with the case to write their names in, worked
+    /// Parts of values to replace, with the case to write the names of the headers in, worked
     /// out once.
-    set: Vec<(CasedHeaderName, HeaderValue)>,
+    replace: Vec<(CasedHeaderName, TextRegex, Template)>,
+    /// Headers to set, replacing their values, likewise.
+    set: Vec<(CasedHeaderName, Value)>,
     /// Values to add, likewise.
-    add: Vec<(CasedHeaderName, HeaderValue)>,
+    add: Vec<(CasedHeaderName, Value)>,
+}
+
+/// A value for a header.
+enum Value {
+    /// The same for every request.
+    Fixed(HeaderValue),
+    /// Filled in for each request.
+    Filled(Template),
+}
+
+impl Value {
+    /// Returns the value for `request`, or `None` if it comes out empty.
+    fn of(&self, request: &RequestHeader, facts: &Facts<'_>) -> Option<HeaderValue> {
+        match self {
+            Self::Fixed(value) => Some(value.clone()),
+            Self::Filled(template) => facts.fill_header(template, request),
+        }
+    }
 }
 
 impl HeaderEdits {
@@ -36,12 +58,17 @@ impl HeaderEdits {
                     .map(|(name, value)| Ok((parse_name(name)?.into(), parse_value(value)?)))
                     .collect::<Result<Vec<_>, String>>()
             };
+        let replace = rules.replace.iter().map(|(name, replace)| {
+            let with = parse_template(&replace.with)?;
+            Ok((parse_name(name)?.into(), replace.regex.clone(), with))
+        });
         Ok(Self {
             remove: rules
                 .remove
                 .iter()
                 .map(parse_name)
                 .collect::<Result<_, _>>()?,
+            replace: replace.collect::<Result<_, String>>()?,
             set: pairs(&rules.set)?,
             add: pairs(&rules.add)?,
         })
@@ -52,16 +79,56 @@ impl HeaderEdits {
         self.set.len() + self.add.len()
     }
 
-    /// Makes the changes to `headers`: removes, then sets, then adds.
-    pub(crate) fn apply(&self, headers: &mut impl EditHeaders) -> pingora::Result<()> {
+    /// Makes the changes to `headers`: removes, then replaces, then sets, then adds. Values with
+    /// placeholders are filled in for `request`, the request as the client sent it.
+    pub(crate) fn apply(
+        &self,
+        headers: &mut impl EditHeaders,
+        request: &RequestHeader,
+        facts: &Facts<'_>,
+    ) -> pingora::Result<()> {
         for name in &self.remove {
             headers.remove(name);
         }
+        for (name, regex, with) in &self.replace {
+            let values = headers.values(name.name());
+            let mut changed = false;
+            let replaced: Vec<HeaderValue> = values
+                .iter()
+                .map(|value| {
+                    let new = regex.replace_all(value.as_bytes(), |groups| {
+                        facts.fill_with(with, request, Some(groups))
+                    });
+                    match new {
+                        Cow::Borrowed(_) => value.clone(),
+                        // What a header cannot hold stays as it was.
+                        Cow::Owned(new) => HeaderValue::from_bytes(&new).map_or_else(
+                            |_| value.clone(),
+                            |new| {
+                                changed = true;
+                                new
+                            },
+                        ),
+                    }
+                })
+                .collect();
+            if changed {
+                headers.remove(name.name());
+                for value in replaced {
+                    headers.append(name, value)?;
+                }
+            }
+        }
         for (name, value) in &self.set {
-            headers.insert(name, value.clone())?;
+            match value.of(request, facts) {
+                Some(value) => headers.insert(name, value)?,
+                None => headers.remove(name.name()),
+            }
         }
         for (name, value) in &self.add {
-            headers.append(name, value.clone())?;
+            if let Some(value) = value.of(request, facts) {
+                headers.append(name, value)?;
+            }
         }
         Ok(())
     }
@@ -74,14 +141,29 @@ fn parse_name(name: &config::HeaderName) -> Result<HeaderName, String> {
 }
 
 /// Parses a header value of the configuration.
-fn parse_value(value: &config::HeaderValue) -> Result<HeaderValue, String> {
-    HeaderValue::from_str(value.as_str())
-        .map_err(|error| format!("header value {value:?}: {error}"))
+fn parse_value(value: &config::HeaderValue) -> Result<Value, String> {
+    let template = parse_template(value)?;
+    match template.as_text() {
+        Some(text) => HeaderValue::from_str(text)
+            .map(Value::Fixed)
+            .map_err(|error| format!("header value {value:?}: {error}")),
+        None => Ok(Value::Filled(template)),
+    }
+}
+
+/// Parses the placeholders of a header value of the configuration.
+fn parse_template(value: &config::HeaderValue) -> Result<Template, String> {
+    value
+        .as_str()
+        .parse()
+        .map_err(|error| format!("header value {value:?} {error}"))
 }
 
 /// The header changes that requests and responses share. Pingora keeps the case of header
 /// names for HTTP/1.1, so changes go through it rather than through the header map.
 pub(crate) trait EditHeaders {
+    /// Returns every value of header `name`.
+    fn values(&self, name: &HeaderName) -> Vec<HeaderValue>;
     /// Removes every value of header `name`.
     fn remove(&mut self, name: &HeaderName);
     /// Replaces every value of header `name` with `value`.
@@ -91,6 +173,11 @@ pub(crate) trait EditHeaders {
 }
 
 impl EditHeaders for RequestHeader {
+    /// Returns the values.
+    fn values(&self, name: &HeaderName) -> Vec<HeaderValue> {
+        self.headers.get_all(name).iter().cloned().collect()
+    }
+
     /// Removes the header.
     fn remove(&mut self, name: &HeaderName) {
         self.remove_header(name);
@@ -108,6 +195,11 @@ impl EditHeaders for RequestHeader {
 }
 
 impl EditHeaders for ResponseHeader {
+    /// Returns the values.
+    fn values(&self, name: &HeaderName) -> Vec<HeaderValue> {
+        self.headers.get_all(name).iter().cloned().collect()
+    }
+
     /// Removes the header.
     fn remove(&mut self, name: &HeaderName) {
         self.remove_header(name);
@@ -290,11 +382,9 @@ mod tests {
             remove: vec![parse("x-debug"), parse("X-Env")],
             set: [(parse("X-Env"), parse("prod"))].into(),
             add: [(parse("X-Tag"), parse("b"))].into(),
+            ..HeaderRules::default()
         };
-        HeaderEdits::new(&rules)
-            .unwrap()
-            .apply(&mut request)
-            .unwrap();
+        apply(&rules, &mut request);
         let values = |name: &str| -> Vec<&str> {
             request
                 .headers
@@ -307,6 +397,70 @@ mod tests {
         assert_eq!(values("x-env"), ["prod"]);
         assert_eq!(values("x-tag"), ["a", "b"]);
         assert_eq!(values("accept"), ["*/*"]);
+    }
+
+    /// Applies `rules` to `headers`, for a request from alice for example.com/a.
+    fn apply(rules: &HeaderRules, headers: &mut impl EditHeaders) {
+        let mut request = RequestHeader::build("GET", b"/a", None).unwrap();
+        request.insert_header("Host", "example.com").unwrap();
+        let facts = Facts {
+            client: &Client::default(),
+            tls: true,
+            id: &RequestId::new(),
+            consumer: Some("alice"),
+            regexes: &[],
+        };
+        HeaderEdits::new(rules)
+            .unwrap()
+            .apply(headers, &request, &facts)
+            .unwrap();
+    }
+
+    /// Values are filled in, those that come out empty are not sent, and replacements change
+    /// the values that they match, each on its own.
+    #[test]
+    fn fills_in_and_replaces_values() {
+        let mut response = ResponseHeader::build(302, None).unwrap();
+        for (name, value) in [
+            ("Location", "http://app.internal:8080/login"),
+            ("Set-Cookie", "a=1; Domain=app.internal; Path=/"),
+            ("Set-Cookie", "b=2"),
+            ("X-Client", "old"),
+        ] {
+            response.append_header(name, value).unwrap();
+        }
+        let rules: HeaderRules = serde_json::from_str(
+            r#"{
+                "replace": {
+                    "location": {"regex": "^http://app\\.internal(:[0-9]+)?/", "with": "{scheme}://{host}/"},
+                    "Set-Cookie": {"regex": "(?i)(domain=)app\\.internal", "with": "{1}{host}"},
+                    "X-None": {"regex": "a", "with": "b"}
+                },
+                "set": {"X-Consumer": "{consumer}", "X-Client": "{client_ip}", "X-Json": "{\"a\":1}"},
+                "add": {"X-Path": "{path}", "X-Empty": "{header.X-None}"}
+            }"#,
+        )
+        .unwrap();
+        apply(&rules, &mut response);
+        let values = |name: &str| -> Vec<&str> {
+            response
+                .headers
+                .get_all(name)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect()
+        };
+        assert_eq!(values("location"), ["https://example.com/login"]);
+        assert_eq!(
+            values("set-cookie"),
+            ["a=1; Domain=example.com; Path=/", "b=2"]
+        );
+        assert_eq!(values("x-consumer"), ["alice"]);
+        assert_eq!(values("x-json"), ["{\"a\":1}"]);
+        assert_eq!(values("x-path"), ["/a"]);
+        for name in ["x-none", "x-client", "x-empty"] {
+            assert!(values(name).is_empty(), "{name}");
+        }
     }
 
     /// The forwarding headers replace those of the client, and the host comes from the Host

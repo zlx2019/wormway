@@ -1,4 +1,5 @@
-//! Route matching: finds the route of an HTTP request by its host, path, method and headers.
+//! Route matching: finds the route of an HTTP request by its host, path, method, headers, query
+//! and client.
 //!
 //! When several routes match, the rules of [`Route`] pick one. Paths are compared after
 //! [`normalize_path`]. A router is built once per configuration and then shared by every
@@ -7,23 +8,25 @@
 //! tried one by one, best first, until one matches.
 
 mod path;
+mod query;
 mod table;
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 pub use path::{encode_path, is_hidden, normalize_path, rewrite_path};
+pub use query::{params, raw_param};
 use table::{HostKind, PathKind, PathTable, PathTableBuilder, Rank};
 
-use crate::config::{HeaderCondition, Route};
+use crate::config::{Route, ValueCondition};
+use crate::net::IpSet;
 
 /// The headers of a request, as the router reads them.
 pub trait RequestHeaders {
-    /// Whether the request has header `name`, given in lowercase.
-    fn contains(&self, name: &str) -> bool;
-    /// Whether one of the values of header `name`, given in lowercase, is `value`.
-    fn has_value(&self, name: &str, value: &[u8]) -> bool;
+    /// Whether one of the values of header `name`, given in lowercase, passes `test`.
+    fn any(&self, name: &str, test: &mut dyn FnMut(&[u8]) -> bool) -> bool;
 }
 
 /// What the router reads from a request.
@@ -36,6 +39,10 @@ pub struct Request<'a> {
     pub method: &'a str,
     /// The headers.
     pub headers: &'a dyn RequestHeaders,
+    /// The query, as sent, without the `?`.
+    pub query: &'a [u8],
+    /// The IP address of the client, if it has one.
+    pub client: Option<IpAddr>,
 }
 
 /// Finds the route of a request.
@@ -58,26 +65,36 @@ struct Entry<T> {
     /// Methods; empty for any method.
     methods: Box<[Box<str>]>,
     /// Header conditions, with the names in lowercase.
-    headers: Box<[(Box<str>, HeaderCondition)]>,
+    headers: Box<[(Box<str>, ValueCondition)]>,
+    /// Conditions on the parameters of the query.
+    query: Box<[(Box<str>, ValueCondition)]>,
+    /// The addresses of the clients, or `None` for any.
+    clients: Option<IpSet>,
 }
 
 impl<T> Entry<T> {
-    /// Whether `request` meets the method and header conditions.
+    /// Whether `request` meets the conditions.
     fn accepts(&self, request: &Request<'_>) -> bool {
-        (self.methods.is_empty()
+        let method = self.methods.is_empty()
             || self
                 .methods
                 .iter()
-                .any(|method| **method == *request.method))
+                .any(|method| **method == *request.method);
+        method
             && self
                 .headers
                 .iter()
-                .all(|(name, condition)| match condition {
-                    HeaderCondition::Equals(value) => {
-                        request.headers.has_value(name, value.as_bytes())
-                    }
-                    HeaderCondition::Present(present) => request.headers.contains(name) == *present,
+                .all(|(name, condition)| condition.holds(|test| request.headers.any(name, test)))
+            && self.query.iter().all(|(name, condition)| {
+                condition.holds(|test| {
+                    params(request.query)
+                        .any(|(param, value)| *param == *name.as_bytes() && test(&value))
                 })
+            })
+            && self
+                .clients
+                .as_ref()
+                .is_none_or(|clients| request.client.is_some_and(|ip| clients.contains(ip)))
     }
 }
 
@@ -96,7 +113,11 @@ impl<T> Router<T> {
                 host: HostKind::Any,
                 path: (PathKind::Prefix, Reverse(0)),
                 any_method: conditions.methods.is_empty(),
-                headers: Reverse(conditions.headers.len()),
+                conditions: Reverse(
+                    conditions.headers.len()
+                        + conditions.query.len()
+                        + usize::from(!conditions.client_ips.is_empty()),
+                ),
                 route: index,
             };
             let add_paths = |table: &mut PathTableBuilder, host| {
@@ -137,6 +158,13 @@ impl<T> Router<T> {
                         (name.as_str().to_ascii_lowercase().into(), condition.clone())
                     })
                     .collect(),
+                query: conditions
+                    .query
+                    .iter()
+                    .map(|(name, condition)| (name.as_str().into(), condition.clone()))
+                    .collect(),
+                clients: (!conditions.client_ips.is_empty())
+                    .then(|| IpSet::new(&conditions.client_ips)),
             });
         }
         let build = |tables: HashMap<Box<str>, PathTableBuilder>| {
@@ -207,16 +235,11 @@ mod tests {
     struct Headers<'a>(&'a [(&'a str, &'a str)]);
 
     impl RequestHeaders for Headers<'_> {
-        /// Whether a pair has the name.
-        fn contains(&self, name: &str) -> bool {
-            self.0.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
-        }
-
-        /// Whether a pair has the name and the value.
-        fn has_value(&self, name: &str, value: &[u8]) -> bool {
+        /// Whether a pair has the name and a value that passes.
+        fn any(&self, name: &str, test: &mut dyn FnMut(&[u8]) -> bool) -> bool {
             self.0
                 .iter()
-                .any(|(n, v)| n.eq_ignore_ascii_case(name) && v.as_bytes() == value)
+                .any(|(n, v)| n.eq_ignore_ascii_case(name) && test(v.as_bytes()))
         }
     }
 
@@ -251,8 +274,55 @@ mod tests {
             path: &normalize_path(path.as_bytes()),
             method,
             headers: &Headers(headers),
+            query: b"",
+            client: None,
         };
         router.find(&request).map(String::as_str)
+    }
+
+    /// Conditions on headers can be regular expressions, those on the query compare decoded
+    /// parameters, and those on clients networks; more of them make a route more specific.
+    #[test]
+    fn checks_values_queries_and_clients() {
+        let router = router(
+            r#"
+            [routes.any]
+            upstream = "app"
+            [routes.bots]
+            match = { headers = { "User-Agent" = { regex = "(?i)bot" } } }
+            upstream = "app"
+            [routes.page]
+            match = { query = { page = { regex = "^[0-9]+$" }, "my name" = true } }
+            upstream = "app"
+            [routes.plain]
+            match = { query = { raw = "1", debug = false } }
+            upstream = "app"
+            [routes.office]
+            match = { client_ips = ["10.0.0.0/8"], query = { raw = "1", debug = false } }
+            upstream = "app"
+            "#,
+        );
+        let find = |agent: &str, query: &str, client: Option<&str>| {
+            let headers = [("User-Agent", agent)];
+            let request = Request {
+                host: None,
+                path: b"/",
+                method: "GET",
+                headers: &Headers(&headers),
+                query: query.as_bytes(),
+                client: client.map(|client| client.parse().unwrap()),
+            };
+            router.find(&request).cloned().unwrap()
+        };
+        assert_eq!(find("curl", "", None), "any");
+        assert_eq!(find("GoogleBot/2", "", None), "bots");
+        assert_eq!(find("curl", "page=2&my+name=x", None), "page");
+        assert_eq!(find("curl", "page=two&my+name=x", None), "any");
+        assert_eq!(find("curl", "page=2", None), "any");
+        assert_eq!(find("curl", "raw=0&raw=1", None), "plain");
+        assert_eq!(find("curl", "raw=1&debug", None), "any");
+        assert_eq!(find("curl", "raw=1", Some("10.1.2.3")), "office");
+        assert_eq!(find("curl", "raw=1", Some("192.0.2.1")), "plain");
     }
 
     /// An exact host beats a wildcard host, which beats any host, whatever the paths.

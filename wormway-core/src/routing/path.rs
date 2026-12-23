@@ -41,7 +41,7 @@ fn is_normal(path: &[u8]) -> bool {
 }
 
 /// Decodes every `%XX` of `path`; a `%` without two hex digits after it is kept.
-fn decode(path: &[u8]) -> Vec<u8> {
+pub(super) fn decode(path: &[u8]) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(path.len());
     let mut i = 0;
     while i < path.len() {
@@ -249,6 +249,7 @@ mod tests {
         let rewrite = Rewrite {
             strip_prefix: strip.map(str::to_owned),
             add_prefix: add.map(str::to_owned),
+            ..Rewrite::default()
         };
         String::from_utf8(rewrite_path(path.as_bytes(), &rewrite)).unwrap()
     }

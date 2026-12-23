@@ -4666,6 +4666,7 @@ dependencies = [
  "pingora",
  "quick_cache",
  "rcgen",
+ "regex",
  "reqwest",
  "rustls",
  "serde_json",

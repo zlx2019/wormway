@@ -28,6 +28,7 @@ pub(crate) use self::mime::content_type;
 use self::request::Ask;
 use crate::compress;
 use crate::route::CompiledRoute;
+use crate::template::Facts;
 
 /// The files of a route, ready to serve.
 pub(crate) struct FileServer {
@@ -211,12 +212,13 @@ impl Refusal {
     }
 }
 
-/// Answers the request of `session` with a file of `files`, the files of `route`, or returns the
-/// error to answer it with.
+/// Answers the request of `session`, about which Wormway knows `facts`, with a file of `files`,
+/// the files of `route`, or returns the error to answer it with.
 pub(crate) async fn serve(
     session: &mut Session,
     route: &CompiledRoute,
     files: &Arc<FileServer>,
+    facts: &Facts<'_>,
 ) -> pingora::Result<Option<Refusal>> {
     let request = session.req_header();
     if request.method != Method::GET && request.method != Method::HEAD {
@@ -225,7 +227,11 @@ pub(crate) async fn serve(
             header: Some(("Allow", HeaderValue::from_static("GET, HEAD"))),
         }));
     }
-    let ask = Ask::new(request, route.rewrite.as_ref(), files.precompressed);
+    let rewritten = route
+        .rewrite
+        .as_ref()
+        .map(|rewrite| rewrite.path(request, facts));
+    let ask = Ask::new(request, rewritten, files.precompressed);
     let server = files.clone();
     let found = tokio::task::spawn_blocking(move || lookup::find(&server, &ask))
         .await
@@ -233,8 +239,8 @@ pub(crate) async fn serve(
             Error::because(ErrorType::InternalError, "the file lookup failed", error)
         })?;
     match found {
-        Found::Reply(reply) => send(session, route, reply).await?,
-        Found::Directory => redirect(session, route).await?,
+        Found::Reply(reply) => send(session, route, reply, facts).await?,
+        Found::Directory => redirect(session, route, facts).await?,
         Found::Nothing => return Ok(Refusal::new(404)),
         Found::Failed(error, path) => {
             tracing::warn!(
@@ -255,12 +261,18 @@ pub(crate) async fn serve(
 
 /// Sends the client that named a directory without `/` at the end to the path with it, with the
 /// response headers of `route`.
-async fn redirect(session: &mut Session, route: &CompiledRoute) -> pingora::Result<()> {
+async fn redirect(
+    session: &mut Session,
+    route: &CompiledRoute,
+    facts: &Facts<'_>,
+) -> pingora::Result<()> {
     let location = directory_location(session.req_header())?;
     let mut response = ResponseHeader::build(301, Some(3))?;
     response.insert_header("Location", location)?;
     response.insert_header("Content-Length", "0")?;
-    route.response_headers.apply(&mut response)?;
+    route
+        .response_headers
+        .apply(&mut response, session.req_header(), facts)?;
     session
         .write_response_header(Box::new(response), true)
         .await
@@ -281,7 +293,12 @@ fn directory_location(request: &RequestHeader) -> pingora::Result<HeaderValue> {
 }
 
 /// Sends `reply`, with the response headers of `route`, then its content.
-async fn send(session: &mut Session, route: &CompiledRoute, reply: Reply) -> pingora::Result<()> {
+async fn send(
+    session: &mut Session,
+    route: &CompiledRoute,
+    reply: Reply,
+    facts: &Facts<'_>,
+) -> pingora::Result<()> {
     let mut response = ResponseHeader::build(reply.status, Some(reply.headers.len()))?;
     for (name, value) in reply.headers {
         response.insert_header(name, value)?;
@@ -290,7 +307,9 @@ async fn send(session: &mut Session, route: &CompiledRoute, reply: Reply) -> pin
         compress::skip_unsuitable(session, &response);
     }
     if takes_route_headers(reply.status) {
-        route.response_headers.apply(&mut response)?;
+        route
+            .response_headers
+            .apply(&mut response, session.req_header(), facts)?;
     }
     let empty = matches!(reply.body, Body::Empty);
     session

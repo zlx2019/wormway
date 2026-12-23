@@ -3,12 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use super::http::is_token;
+use super::http::{is_header_value, is_token};
 use super::upstream::is_host_name;
 use super::{
     AcmeChallenge, ApiKeyHash, Balance, Config, ConfigSource, Duration, Files, HashKey, HeaderName,
-    HeaderRules, HealthCheckKind, Issue, Name, PathPattern, RateLimitKey, Redirect, Route, Target,
-    Upstream, UpstreamProtocol,
+    HeaderRules, HealthCheckKind, Issue, Name, PathPattern, Placeholder, RateLimitKey, Redirect,
+    Rewrite, Route, Target, Template, TextRegex, Upstream, UpstreamProtocol, ValueCondition,
 };
 use crate::routing::{is_hidden, normalize_path};
 
@@ -276,6 +276,16 @@ fn check_routes(config: &Config, issues: &mut Vec<Issue>) {
                 ));
             }
         }
+        for (header, condition) in &route.r#match.headers {
+            if let ValueCondition::Equals(value) = condition
+                && !is_header_value(value)
+            {
+                issues.push(Issue::new(
+                    format!("routes.{name}.match.headers.{header}"),
+                    "never matches: header values hold visible ASCII characters, spaces and tabs",
+                ));
+            }
+        }
         check_action(config, name, route, issues);
         check_modifiers(name, route, issues);
         check_limits(name, route, issues);
@@ -379,9 +389,8 @@ fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Is
         ));
     }
     if let Some(redirect) = &route.redirect {
-        if let Some(problem) = target_problem(redirect) {
-            issues.push(Issue::new(format!("routes.{name}.redirect.to"), problem));
-        }
+        let at = format!("routes.{name}.redirect.to");
+        check_template(&at, redirect.target(), route, None, issues);
         if !Redirect::STATUSES.contains(&redirect.status()) {
             issues.push(Issue::new(
                 format!("routes.{name}.redirect.status"),
@@ -401,6 +410,8 @@ fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Is
                 "must be empty for status 204 and 304",
             ));
         }
+        let at = format!("routes.{name}.respond.body");
+        check_template(&at, parse_template(&respond.body), route, None, issues);
     }
     if let Some(files) = &route.files {
         check_files(name, files, issues);
@@ -449,14 +460,46 @@ fn file_path_problem(path: &str) -> Option<&'static str> {
     None
 }
 
-/// Returns what is wrong with the target of a redirect, if anything.
-fn target_problem(redirect: &Redirect) -> Option<String> {
-    if redirect.to.is_empty() || !redirect.to.bytes().all(|b| b.is_ascii_graphic()) {
-        return Some(
-            "must be a URL or a path, in visible ASCII characters without spaces".to_owned(),
-        );
+/// Parses `text`, which may hold placeholders, or tells what is wrong with it.
+fn parse_template(text: &str) -> Result<Template, String> {
+    text.parse().map_err(|error| format!("{error}"))
+}
+
+/// The template of the setting at `at` is sound, and the groups it names are there: numbers in
+/// `own`, the regular expression next to it, if it has one, and otherwise, like names, in a
+/// regular expression among the paths of `route`.
+fn check_template(
+    at: &str,
+    template: Result<Template, String>,
+    route: &Route,
+    own: Option<&TextRegex>,
+    issues: &mut Vec<Issue>,
+) {
+    let template = match template {
+        Ok(template) => template,
+        Err(problem) => {
+            issues.push(Issue::new(at, problem));
+            return;
+        }
+    };
+    for placeholder in template.placeholders() {
+        let known: &dyn Fn(&TextRegex) -> bool = match placeholder {
+            Placeholder::Group(group) => &|regex| regex.has_group(*group),
+            Placeholder::PathGroup(name) => &|regex| regex.has_group_named(name),
+            _ => continue,
+        };
+        let problem = match (placeholder, own) {
+            (Placeholder::Group(_), Some(regex)) => {
+                (!known(regex)).then(|| format!("{placeholder} is not a group of regex"))
+            }
+            _ => (!route.r#match.path_regexes().any(known)).then(|| {
+                format!("{placeholder} is not a group of a regular expression in match.paths")
+            }),
+        };
+        if let Some(problem) = problem {
+            issues.push(Issue::new(at, problem));
+        }
     }
-    redirect.parts().err()
 }
 
 /// The rewrite and the header rules of the route are sound, the rewrite comes with an upstream
@@ -468,9 +511,7 @@ fn check_modifiers(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
         if route.upstream.is_none() && route.files.is_none() {
             issues.push(Issue::new(&at, "only for routes with an upstream or files"));
         }
-        if rewrite.strip_prefix.is_none() && rewrite.add_prefix.is_none() {
-            issues.push(Issue::new(&at, "set strip_prefix, add_prefix or both"));
-        }
+        check_new_path(&at, rewrite, route, issues);
         // The prefix to strip is compared with the normalized path, as a path condition is.
         if let Some(prefix) = &rewrite.strip_prefix
             && let Some(problem) = path_problem(prefix, false)
@@ -490,10 +531,11 @@ fn check_modifiers(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
     if route.upstream.is_none() && !route.request_headers.is_empty() {
         issues.push(Issue::new(&request_headers, only_upstream));
     }
-    check_header_rules(&request_headers, &route.request_headers, issues);
+    check_header_rules(&request_headers, &route.request_headers, route, issues);
     check_header_rules(
         &format!("routes.{name}.response_headers"),
         &route.response_headers,
+        route,
         issues,
     );
     if route.upstream.is_none() && route.intercept_errors.is_some() {
@@ -514,6 +556,26 @@ fn check_modifiers(name: &Name, route: &Route, issues: &mut Vec<Issue>) {
     );
 }
 
+/// `rewrite`, the setting of `route` at `at`, changes the prefix of the path or sets a new path,
+/// not both, and the new path is sound.
+fn check_new_path(at: &str, rewrite: &Rewrite, route: &Route, issues: &mut Vec<Issue>) {
+    let prefixes = rewrite.strip_prefix.is_some() || rewrite.add_prefix.is_some();
+    match rewrite.template() {
+        None if !prefixes => {
+            let problem = "set strip_prefix, add_prefix or both, or path";
+            issues.push(Issue::new(at, problem));
+        }
+        Some(_) if prefixes => {
+            let problem = "set either path, or strip_prefix and add_prefix";
+            issues.push(Issue::new(at, problem));
+        }
+        _ => {}
+    }
+    if let Some(template) = rewrite.template() {
+        check_template(&format!("{at}.path"), template, route, None, issues);
+    }
+}
+
 /// Each time limit that is set is longer than zero.
 fn check_timeouts<const N: usize>(
     at: &str,
@@ -530,8 +592,9 @@ fn check_timeouts<const N: usize>(
     }
 }
 
-/// The rules leave alone the headers that frame the message or belong to the connection.
-fn check_header_rules(at: &str, rules: &HeaderRules, issues: &mut Vec<Issue>) {
+/// The rules leave alone the headers that frame the message or belong to the connection, and
+/// the placeholders in their values are sound.
+fn check_header_rules(at: &str, rules: &HeaderRules, route: &Route, issues: &mut Vec<Issue>) {
     let managed = |name: &HeaderName| {
         MANAGED_HEADERS
             .iter()
@@ -543,9 +606,27 @@ fn check_header_rules(at: &str, rules: &HeaderRules, issues: &mut Vec<Issue>) {
             issues.push(Issue::new(format!("{at}.remove[{i}]"), problem));
         }
     }
+    for (name, replace) in &rules.replace {
+        let at = format!("{at}.replace.{name}");
+        if managed(name) {
+            issues.push(Issue::new(&at, problem));
+        }
+        let with = parse_template(replace.with.as_str());
+        check_template(
+            &format!("{at}.with"),
+            with,
+            route,
+            Some(&replace.regex),
+            issues,
+        );
+    }
     for (field, values) in [("set", &rules.set), ("add", &rules.add)] {
-        for name in values.keys().filter(|name| managed(name)) {
-            issues.push(Issue::new(format!("{at}.{field}.{name}"), problem));
+        for (name, value) in values {
+            let at = format!("{at}.{field}.{name}");
+            if managed(name) {
+                issues.push(Issue::new(&at, problem));
+            }
+            check_template(&at, parse_template(value.as_str()), route, None, issues);
         }
     }
 }
@@ -1024,14 +1105,69 @@ mod tests {
             issues[0].message,
             "set only one of upstream, redirect, respond and files"
         );
-        assert_eq!(
-            issues[4].message,
-            "has an unknown placeholder {hots}, expected {host} or {uri}"
+        assert!(
+            issues[4]
+                .message
+                .starts_with("has an unknown placeholder {hots}, expected "),
+            "{}",
+            issues[4]
         );
         assert_eq!(
             issues[6].message,
             "set one of upstream, redirect, respond and files"
         );
+    }
+
+    /// Placeholders exist, and the groups they name are in a regular expression of the paths of
+    /// the route, or in the one that a replacement goes with; a new path comes without changes
+    /// to the prefix.
+    #[test]
+    fn checks_placeholders() {
+        let config = parse(
+            r#"
+            version = 1
+            [routes.fine]
+            match = { paths = ["/a", { regex = "^/(?<kind>[a-z]+)/([0-9]+)$" }], query = { page = true } }
+            upstream = "app"
+            rewrite = { path = "/{path.kind}.php?id={2}" }
+            request_headers = { set = { "X-Client" = "{client_ip}", "X-Json" = '{"a":1}' } }
+            response_headers = { replace = { Location = { regex = "^http://(app|web)/", with = "https://{host}/{1}/" } } }
+            [routes.groups]
+            match = { paths = [{ regex = "^/x(.*)" }] }
+            redirect = { to = "/{2}{path.kind}" }
+            response_headers = { replace = { Location = { regex = "a", with = "{1}" } } }
+            [routes.none]
+            match = { headers = { "X-A" = "é" } }
+            respond = { status = 200, body = "{1} {hots} {{hots}" }
+            [routes.both]
+            upstream = "app"
+            rewrite = { path = "new", strip_prefix = "/a" }
+            request_headers = { add = { "X-B" = "{who}" }, replace = { Connection = { regex = "a", with = "b" } } }
+            [upstreams.app]
+            targets = ["127.0.0.1:9000"]
+            "#,
+        );
+        let issues = errors(&config);
+        assert_eq!(
+            paths(&issues),
+            [
+                "routes.both.rewrite",
+                "routes.both.rewrite.path",
+                "routes.both.request_headers.replace.Connection",
+                "routes.both.request_headers.add.X-B",
+                "routes.groups.redirect.to",
+                "routes.groups.redirect.to",
+                "routes.groups.response_headers.replace.Location.with",
+                "routes.none.match.headers.X-A",
+                "routes.none.respond.body",
+            ],
+            "{issues:?}"
+        );
+        assert_eq!(
+            issues[4].message,
+            "{2} is not a group of a regular expression in match.paths"
+        );
+        assert_eq!(issues[6].message, "{1} is not a group of regex");
     }
 
     /// Files come from a directory, index files are plain file names, and a fallback or a page
@@ -1137,7 +1273,10 @@ mod tests {
             issues[5].message,
             "only for routes with an upstream or files"
         );
-        assert_eq!(issues[6].message, "set strip_prefix, add_prefix or both");
+        assert_eq!(
+            issues[6].message,
+            "set strip_prefix, add_prefix or both, or path"
+        );
     }
 
     /// The hash key needs consistent hashing, time limits are longer than zero, retries are
