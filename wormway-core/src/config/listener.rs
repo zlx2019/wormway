@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{AccessRules, Duration, ErrorPages, HeaderName, IpNet, Name};
+use super::{AccessRules, Duration, ErrorPages, HeaderName, IpNet, Name, ProxySettings};
 
 /// A set of addresses served with one protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +48,9 @@ pub struct Listener {
     /// HTTP settings, for protocol `http`.
     #[serde(default, skip_serializing_if = "HttpSettings::is_default")]
     pub http: HttpSettings,
+    /// Settings of the proxy, for protocols `socks5`, `http_proxy` and `mixed`.
+    #[serde(default, skip_serializing_if = "ProxySettings::is_default")]
+    pub proxy: ProxySettings,
 }
 
 impl Listener {
@@ -69,7 +72,7 @@ impl Listener {
 /// Protocol served by a listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Protocol {
     /// HTTP/1.1 and HTTP/2, served by the gateway.
     Http,
@@ -83,6 +86,13 @@ pub enum Protocol {
     /// address and port belongs together, as a flow that ends once both sides are silent.
     /// Routes name the listener in `listeners`.
     Udp,
+    /// A SOCKS5 proxy: clients name their destinations, and the rules say how to get there.
+    Socks5,
+    /// An HTTP proxy, for the destinations of `CONNECT` and for plain HTTP requests. With `tls`,
+    /// clients speak HTTPS to the proxy itself, over HTTP/2 or HTTP/1.1.
+    HttpProxy,
+    /// Both of them at the same addresses: the first byte tells which one a client speaks.
+    Mixed,
 }
 
 impl Protocol {
@@ -90,8 +100,16 @@ impl Protocol {
     /// into what they carry.
     pub fn passes_on(self) -> bool {
         match self {
-            Self::Http => false,
+            Self::Http | Self::Socks5 | Self::HttpProxy | Self::Mixed => false,
             Self::Tcp | Self::Tls | Self::Udp => true,
+        }
+    }
+
+    /// Whether clients name their destinations themselves.
+    pub fn is_proxy(self) -> bool {
+        match self {
+            Self::Http | Self::Tcp | Self::Tls | Self::Udp => false,
+            Self::Socks5 | Self::HttpProxy | Self::Mixed => true,
         }
     }
 
@@ -109,6 +127,9 @@ impl fmt::Display for Protocol {
             Self::Tcp => "tcp",
             Self::Tls => "tls",
             Self::Udp => "udp",
+            Self::Socks5 => "socks5",
+            Self::HttpProxy => "http_proxy",
+            Self::Mixed => "mixed",
         })
     }
 }

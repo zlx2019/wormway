@@ -14,6 +14,7 @@ import { CertificateForm } from "@/forms/certificate"
 import { JwtForm } from "@/forms/jwt"
 import { ListenerForm } from "@/forms/listener"
 import { RouteForm } from "@/forms/route"
+import { RuleForm } from "@/forms/rule"
 import { UpstreamForm } from "@/forms/upstream"
 import { api, type Json, type JsonObject } from "@/lib/api"
 import { getIn, isObject } from "@/lib/draft"
@@ -59,6 +60,14 @@ export const jwt: Kind = {
   fresh: { algorithm: "HS256", secret: { env: "JWT_SECRET" } },
 }
 
+/** The rules of the proxies, edited with their form. */
+export const rules: Kind = {
+  table: "rules",
+  path: "/rules",
+  Form: RuleForm,
+  fresh: { outbound: "block" },
+}
+
 /** Shows a list setting as its items separated by commas; a dash when it is empty. */
 export function items(value: Json | undefined): string {
   if (Array.isArray(value) && value.length > 0) {
@@ -67,14 +76,13 @@ export function items(value: Json | undefined): string {
   return "—"
 }
 
-/** Shows the path conditions of `route`: `/a` for a prefix, `= /a` for an exact path and
- * `~ re` for a regular expression. */
-function paths(route: JsonObject): string {
-  const patterns = getIn(route, "match.paths")
-  if (!Array.isArray(patterns) || patterns.length === 0) {
+/** Shows conditions on a path or a domain: as they are, `= a` for exact ones, and `~ re` for
+ * regular expressions; a dash without any. */
+function patterns(conditions: Json | undefined): string {
+  if (!Array.isArray(conditions) || conditions.length === 0) {
     return "—"
   }
-  return patterns
+  return conditions
     .map((pattern) => {
       if (!isObject(pattern)) {
         return String(pattern)
@@ -135,7 +143,10 @@ export function RoutesPage() {
           title: t("routes.hosts"),
           render: (route) => items(getIn(route, "match.hosts")),
         },
-        { title: t("routes.paths"), render: (route) => paths(route) },
+        {
+          title: t("routes.paths"),
+          render: (route) => patterns(getIn(route, "match.paths")),
+        },
         { title: t("routes.action"), render: (route) => action(route, t) },
         { title: t("routes.auth"), render: (route) => auth(route, t) },
       ]}
@@ -207,6 +218,50 @@ export function UpstreamsPage() {
   )
 }
 
+/** The rules of the proxies, and where each one sends what it is for. */
+export function RulesPage() {
+  const { t } = useTranslation()
+  return (
+    <EntityList
+      table="rules"
+      path="/rules"
+      title={t("rules.title")}
+      description={t("rules.description")}
+      columns={[
+        {
+          title: t("rules.priority"),
+          render: (rule) => String(rule.priority ?? 0),
+        },
+        {
+          title: t("rules.domains"),
+          render: (rule) => patterns(getIn(rule, "match.domains")),
+        },
+        {
+          title: t("rules.ips"),
+          render: (rule) => items(getIn(rule, "match.ips")),
+        },
+        {
+          title: t("rules.ports"),
+          render: (rule) => items(getIn(rule, "match.ports")),
+        },
+        {
+          title: t("rules.client"),
+          render: (rule) => {
+            const client = ["listeners", "consumers", "client_ips"]
+              .map((name) => items(getIn(rule, `match.${name}`)))
+              .filter((names) => names !== "—")
+            return client.join(" · ") || "—"
+          },
+        },
+        {
+          title: t("rules.outbound"),
+          render: (rule) => `→ ${String(rule.outbound)}`,
+        },
+      ]}
+    />
+  )
+}
+
 /** The listeners and their addresses. */
 export function ListenersPage() {
   const { t } = useTranslation()
@@ -220,6 +275,10 @@ export function ListenersPage() {
         {
           title: t("listeners.listen"),
           render: (listener) => items(listener.listen),
+        },
+        {
+          title: t("listeners.protocol"),
+          render: (listener) => String(listener.protocol),
         },
         {
           title: t("listeners.certificates"),

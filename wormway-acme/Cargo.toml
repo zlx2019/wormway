@@ -15,7 +15,7 @@ bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper-rustls.workspace = true
-hyper-util.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 instant-acme.workspace = true
 metrics.workspace = true
 rcgen.workspace = true

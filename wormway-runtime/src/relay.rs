@@ -102,7 +102,7 @@ impl Meter for Counted {
 /// How a relay ended.
 #[derive(Debug)]
 pub enum End {
-    /// Both sides finished.
+    /// Both sides finished, or one that had finished is gone altogether.
     Finished,
     /// Nothing came from either side for too long.
     Idle,
@@ -142,23 +142,9 @@ where
         if before != (up.passed, down.passed) {
             last = Instant::now();
         }
-        for (side, outcome) in [(Direction::Up, sent), (Direction::Down, got)] {
-            match outcome {
-                Some(Failure::Stopped) => return Poll::Ready(End::Stopped),
-                // The reader of one direction is the writer of the other.
-                Some(Failure::Read(error)) => {
-                    return Poll::Ready(match side {
-                        Direction::Up => End::Client(error),
-                        Direction::Down => End::Upstream(error),
-                    });
-                }
-                Some(Failure::Write(error)) => {
-                    return Poll::Ready(match side {
-                        Direction::Up => End::Upstream(error),
-                        Direction::Down => End::Client(error),
-                    });
-                }
-                None => {}
+        for (failure, pipe, other) in [(sent, &up, &down), (got, &down, &up)] {
+            if let Some(failure) = failure {
+                return Poll::Ready(failure.end(pipe, other));
             }
         }
         let finished = [&up, &down].into_iter().filter(|pipe| pipe.done()).count();
@@ -198,6 +184,27 @@ enum Failure {
     Read(io::Error),
     /// Writing failed.
     Write(io::Error),
+}
+
+impl Failure {
+    /// Returns how the relay ends when `pipe` fails like this, next to `other`, whose writer is
+    /// the reader of `pipe` and whose reader is its writer. Many connections are closed for good
+    /// once their side has all that it wants, which is no failure.
+    fn end(self, pipe: &Pipe, other: &Pipe) -> End {
+        match (self, pipe.direction) {
+            (Self::Stopped, _) => End::Stopped,
+            // It had finished, and does not take what still comes.
+            (Self::Write(_), _) if other.state != State::Open => End::Finished,
+            // The client has everything. An upstream that fails may have had more to send.
+            (Self::Read(_), Direction::Up) if other.done() => End::Finished,
+            (Self::Read(error), Direction::Up) | (Self::Write(error), Direction::Down) => {
+                End::Client(error)
+            }
+            (Self::Read(error), Direction::Down) | (Self::Write(error), Direction::Up) => {
+                End::Upstream(error)
+            }
+        }
+    }
 }
 
 /// What a direction is doing.
@@ -381,6 +388,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::task::Waker;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
     use tokio::task::JoinHandle;
 
@@ -523,15 +532,96 @@ mod tests {
         assert!(matches!(task.await.unwrap(), End::Stopped));
     }
 
+    /// A connection that takes everything, and is reset once it knows that nothing more comes.
+    #[derive(Default)]
+    struct Reset {
+        /// Whether it knows.
+        told: bool,
+        /// Who waits for something to read.
+        reader: Option<Waker>,
+    }
+
+    impl AsyncRead for Reset {
+        /// Fails as soon as the other side has finished.
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.told {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            self.reader = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Reset {
+        /// Takes everything.
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        /// Has nothing to flush.
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        /// Takes note.
+        fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.told = true;
+            if let Some(reader) = self.reader.take() {
+                reader.wake();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
     /// A connection that breaks is told apart by its side.
     #[tokio::test]
     async fn tells_which_side_failed() {
-        let (client, mut upstream, task) = start(16, LIMIT, counted());
-        // The client is gone, and what the upstream sends has nowhere to go.
-        drop(client);
-        let _ = upstream.write_all(&[0; 1000]).await;
-        let end = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+        let broken = || Reset {
+            told: true,
+            reader: None,
+        };
+        let counted = Counted::default();
+        let (mut open, _far) = duplex(16);
+        let end = relay(&mut broken(), &mut open, LIMIT, &counted).await;
         assert!(matches!(end, End::Client(_)), "{end:?}");
+        let end = relay(&mut open, &mut broken(), LIMIT, &counted).await;
+        assert!(matches!(end, End::Upstream(_)), "{end:?}");
+        // The answer to a client that has finished may be cut short.
+        let mut finished = duplex(16).0;
+        let end = relay(&mut finished, &mut Reset::default(), LIMIT, &counted).await;
+        assert!(matches!(end, End::Upstream(_)), "{end:?}");
+    }
+
+    /// A connection that is gone after it had finished, or a client that is once it has
+    /// everything, has not failed.
+    #[tokio::test]
+    async fn takes_it_when_sides_are_gone_that_were_done() {
+        let counted = Counted::default();
+        let mut finished = duplex(16).0;
+        let end = relay(&mut Reset::default(), &mut finished, LIMIT, &counted).await;
+        assert!(matches!(end, End::Finished), "{end:?}");
+
+        for client_leaves in [true, false] {
+            let (client, upstream, task) = start(16, LIMIT, self::counted());
+            let (gone, mut stays) = if client_leaves {
+                (client, upstream)
+            } else {
+                (upstream, client)
+            };
+            drop(gone);
+            // There is nobody who would take it.
+            let _ = stays.write_all(&[0; 1000]).await;
+            let end = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+            assert!(matches!(end, End::Finished), "{end:?}");
+        }
     }
 
     /// A relay without traffic holds no buffer, and one whose reader is slow keeps little.

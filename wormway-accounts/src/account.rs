@@ -304,6 +304,18 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// Whether the credentials were those of a consumer, who may just not come in now.
+    pub fn knows_consumer(self) -> bool {
+        match self {
+            Self::TurnedOff | Self::Expired | Self::QuotaUsedUp | Self::TooManyConnections => true,
+            Self::UnknownConsumer
+            | Self::UnknownApiKey
+            | Self::WrongPassword
+            | Self::NotChecked
+            | Self::TooManyGuesses => false,
+        }
+    }
+
     /// Returns the reason in a few words, for the logs.
     pub fn as_str(self) -> &'static str {
         match self {

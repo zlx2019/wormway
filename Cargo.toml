@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-control", "wormway-gateway", "wormway-tls", "wormway-acme", "apps/*"]
+members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-control", "wormway-dns", "wormway-gateway", "wormway-proxy", "wormway-tls", "wormway-acme", "apps/*"]
 
 [workspace.package]
 version = "0.0.0"
@@ -17,7 +17,9 @@ wormway-accounts = { path = "wormway-accounts" }
 wormway-acme = { path = "wormway-acme" }
 wormway-control = { path = "wormway-control" }
 wormway-core = { path = "wormway-core" }
+wormway-dns = { path = "wormway-dns" }
 wormway-gateway = { path = "wormway-gateway" }
+wormway-proxy = { path = "wormway-proxy" }
 wormway-runtime = { path = "wormway-runtime" }
 wormway-tls = { path = "wormway-tls" }
 
@@ -37,14 +39,19 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 getrandom = "0.4.3"
 h2 = "0.4.20"
+# Looks up the names of the destinations of the proxies, over TLS and HTTPS as well.
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["https-aws-lc-rs", "system-config", "tls-aws-lc-rs", "tokio"] }
 # The HTTP types of Pingora, for headers parsed once and reused by every request.
 http = "1.5.0"
+http-body = "1.1.0"
 # The HTTP client of the DNS provider APIs, with bytes: instant-acme brings these in already.
 http-body-util = "0.1.5"
 # The dates of the files of routes, in the forms HTTP allows: Pingora brings it in already.
 httpdate = "1.0.3"
+# The HTTP of the proxies, both to their clients and to servers: others bring it in already.
+hyper = "1.13.1"
 hyper-rustls = { version = "0.27.7", default-features = false, features = ["aws-lc-rs", "http1", "rustls-platform-verifier", "tls12"] }
-hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 # ACME, with renewal information (time). The key and CSR of each certificate come from rcgen.
 instant-acme = { version = "0.8.5", features = ["time"] }
 # JWTs of the authentication of routes, checked with aws-lc-rs like the rest of the cryptography.

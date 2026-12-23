@@ -1,0 +1,43 @@
+[package]
+name = "wormway-proxy"
+description = "The proxies of Wormway: SOCKS5 and HTTP, with rules for where connections go"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
+hyper-util.workspace = true
+metrics.workspace = true
+nix.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+wormway-accounts.workspace = true
+wormway-core.workspace = true
+wormway-dns.workspace = true
+wormway-runtime.workspace = true
+wormway-tls.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+bcrypt.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

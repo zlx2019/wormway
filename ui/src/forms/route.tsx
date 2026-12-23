@@ -31,6 +31,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Switch } from "@/components/ui/switch"
+import { isProxy } from "@/forms/listener"
 import { KeySetting } from "@/forms/upstream"
 import type { Json, JsonObject } from "@/lib/api"
 import { isObject, without } from "@/lib/draft"
@@ -49,7 +50,11 @@ function useProtocols(): Set<Json> {
  * are in its JSON. */
 export function RouteForm() {
   const { t } = useTranslation()
-  const listeners = useNames("listeners")
+  const listeners = useEntities("listeners")
+  // The clients of proxies name their destinations themselves: there is nothing to route.
+  const names = Object.keys(listeners).filter(
+    (name) => !isProxy(listeners[name]?.protocol)
+  )
   const protocols = useProtocols()
   const passesOn = [...protocols].some((protocol) => protocol !== "http")
   return (
@@ -58,7 +63,7 @@ export function RouteForm() {
         path="listeners"
         label={t("routes.listeners")}
         hint={t("routes.listenersHint")}
-        names={listeners}
+        names={names.sort()}
       />
       <NumberSetting
         path="priority"

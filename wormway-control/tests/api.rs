@@ -894,6 +894,11 @@ async fn covers_every_table() {
             "main",
             json!({ "algorithm": "HS256", "secret": { "env": "JWT_SECRET" } }),
         ),
+        (
+            "rules",
+            "no-mail",
+            json!({ "match": { "ports": [25, "465-587"] }, "outbound": "block" }),
+        ),
     ];
     for (table, name, entity) in &entities {
         let uri = format!("/api/v1/{table}/{name}");

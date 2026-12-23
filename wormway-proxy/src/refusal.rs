@@ -1,0 +1,220 @@
+//! Why clients do not get what they ask for, and how HTTP and SOCKS5 tell them.
+
+use std::borrow::Cow;
+use std::io;
+
+use wormway_dns::LookupError;
+
+/// Why a client does not get what it asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    /// The status that says so with HTTP, and in the logs whatever the protocol.
+    pub(crate) status: u16,
+    /// The reply that says so with SOCKS5.
+    pub(crate) reply: Reply,
+    /// What the client gets to know.
+    pub(crate) reason: &'static str,
+    /// What only the logs say.
+    detail: Option<String>,
+}
+
+/// The replies of SOCKS5, as RFC 1928 numbers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Reply {
+    /// The client has its connection.
+    Succeeded = 0,
+    /// Something else went wrong.
+    Failed = 1,
+    /// The client may not have it.
+    NotAllowed = 2,
+    /// There is no way to the network.
+    NetworkUnreachable = 3,
+    /// There is no way to the host.
+    HostUnreachable = 4,
+    /// The host refused the connection.
+    ConnectionRefused = 5,
+    /// The proxy cannot do that.
+    CommandNotSupported = 7,
+    /// The proxy does not know that kind of address.
+    AddressNotSupported = 8,
+}
+
+impl Refusal {
+    /// A refusal that the client may know everything about.
+    const fn new(status: u16, reply: Reply, reason: &'static str) -> Self {
+        Self {
+            status,
+            reply,
+            reason,
+            detail: None,
+        }
+    }
+
+    /// The client does not keep to the protocol.
+    pub(crate) const fn malformed(reason: &'static str) -> Self {
+        Self::new(400, Reply::Failed, reason)
+    }
+
+    /// The client asks for a command that the proxy does not have.
+    pub(crate) const fn command() -> Self {
+        Self::new(
+            501,
+            Reply::CommandNotSupported,
+            "the proxy does not support the command",
+        )
+    }
+
+    /// The client names its destination in a way that the proxy does not know.
+    pub(crate) const fn address() -> Self {
+        Self::new(400, Reply::AddressNotSupported, "unknown kind of address")
+    }
+
+    /// The client shows no credentials that the proxy can read.
+    pub(crate) const fn credentials(reason: &'static str) -> Self {
+        Self::new(407, Reply::NotAllowed, reason)
+    }
+
+    /// The client may not do that.
+    pub(crate) const fn forbidden(reason: &'static str) -> Self {
+        Self::new(403, Reply::NotAllowed, reason)
+    }
+
+    /// The client takes too long to say what it wants.
+    pub(crate) const fn late() -> Self {
+        Self::new(408, Reply::Failed, "the client took too long")
+    }
+
+    /// The client left before it had an answer.
+    pub(crate) const fn left() -> Self {
+        Self::new(499, Reply::Failed, "the client left")
+    }
+
+    /// There was no time left to connect to the destination.
+    pub(crate) const fn timed_out() -> Self {
+        Self::new(504, Reply::HostUnreachable, "connecting timed out")
+    }
+
+    /// The server took too long to answer.
+    pub(crate) const fn silent() -> Self {
+        Self::new(504, Reply::Failed, "the server did not answer in time")
+    }
+
+    /// The server gave no answer, or none that makes sense.
+    pub(crate) fn no_answer(detail: String) -> Self {
+        Self {
+            detail: Some(detail),
+            ..Self::new(502, Reply::Failed, "the server gave no valid answer")
+        }
+    }
+
+    /// Returns why, for the logs.
+    pub(crate) fn into_error(self) -> Cow<'static, str> {
+        self.detail.map_or(Cow::Borrowed(self.reason), Cow::Owned)
+    }
+}
+
+impl From<wormway_accounts::Refusal> for Refusal {
+    /// Tells what other credentials would help against from what they would not. Clients do not
+    /// get to know which part of their credentials is wrong.
+    fn from(refusal: wormway_accounts::Refusal) -> Self {
+        use wormway_accounts::Refusal::{
+            Expired, NotChecked, QuotaUsedUp, TooManyConnections, TooManyGuesses, TurnedOff,
+            UnknownApiKey, UnknownConsumer, WrongPassword,
+        };
+        let status = match refusal {
+            UnknownConsumer | UnknownApiKey | WrongPassword | NotChecked => {
+                return Self {
+                    detail: Some(refusal.as_str().to_owned()),
+                    ..Self::credentials("wrong name or password")
+                };
+            }
+            TurnedOff | Expired => 403,
+            TooManyGuesses | QuotaUsedUp | TooManyConnections => 429,
+        };
+        Self::new(status, Reply::NotAllowed, refusal.as_str())
+    }
+}
+
+impl From<LookupError> for Refusal {
+    /// The destination has no address, or nobody knows it.
+    fn from(error: LookupError) -> Self {
+        match error {
+            LookupError::NotFound => Self::new(502, Reply::HostUnreachable, "no such host"),
+            LookupError::Failed(_) => Self {
+                detail: Some(error.to_string()),
+                ..Self::new(
+                    502,
+                    Reply::HostUnreachable,
+                    "the host could not be looked up",
+                )
+            },
+        }
+    }
+}
+
+impl From<io::Error> for Refusal {
+    /// The destination does not take the connection.
+    fn from(error: io::Error) -> Self {
+        let (reply, reason) = match error.kind() {
+            io::ErrorKind::TimedOut => return Self::timed_out(),
+            io::ErrorKind::ConnectionRefused => (Reply::ConnectionRefused, "connection refused"),
+            io::ErrorKind::NetworkUnreachable => (Reply::NetworkUnreachable, "network unreachable"),
+            io::ErrorKind::HostUnreachable => (Reply::HostUnreachable, "host unreachable"),
+            _ => (Reply::Failed, "connecting failed"),
+        };
+        Self {
+            detail: Some(error.to_string()),
+            ..Self::new(502, reply, reason)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every failure has a status and a reply of its own, and clients do not see what it is about
+    /// this side.
+    #[test]
+    fn tells_failures_apart() {
+        for (kind, status, reply) in [
+            (
+                io::ErrorKind::ConnectionRefused,
+                502,
+                Reply::ConnectionRefused,
+            ),
+            (
+                io::ErrorKind::NetworkUnreachable,
+                502,
+                Reply::NetworkUnreachable,
+            ),
+            (io::ErrorKind::HostUnreachable, 502, Reply::HostUnreachable),
+            (io::ErrorKind::TimedOut, 504, Reply::HostUnreachable),
+            (io::ErrorKind::PermissionDenied, 502, Reply::Failed),
+        ] {
+            let refusal = Refusal::from(io::Error::from(kind));
+            assert_eq!((refusal.status, refusal.reply), (status, reply), "{kind}");
+        }
+        let failed = Refusal::from(LookupError::Failed("10.0.0.53 is down".to_owned()));
+        assert_eq!((failed.status, failed.reply), (502, Reply::HostUnreachable));
+        assert!(!failed.reason.contains("10.0.0.53"));
+        assert!(failed.into_error().contains("10.0.0.53"));
+        assert_eq!(Refusal::from(LookupError::NotFound).reason, "no such host");
+    }
+
+    /// Wrong credentials look the same whatever is wrong with them; consumers that may not come
+    /// in now learn why.
+    #[test]
+    fn tells_refused_consumers_apart() {
+        use wormway_accounts::Refusal::{Expired, QuotaUsedUp, UnknownConsumer, WrongPassword};
+        let of = |refusal: wormway_accounts::Refusal| Refusal::from(refusal);
+        assert_eq!(of(UnknownConsumer).reason, of(WrongPassword).reason);
+        assert_eq!((of(WrongPassword).status, of(Expired).status), (407, 403));
+        assert_eq!(of(WrongPassword).into_error(), "wrong password");
+        assert_eq!(
+            (of(QuotaUsedUp).status, of(QuotaUsedUp).reason),
+            (429, "traffic quota used up")
+        );
+    }
+}

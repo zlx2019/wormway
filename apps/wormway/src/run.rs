@@ -1,7 +1,6 @@
 //! `wormway run`: serves until a shutdown signal, reloads the configuration and certificate
 //! files on SIGHUP, and opens the access log file again on SIGUSR1.
 
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,11 +15,11 @@ use tracing::{error, info, warn};
 use wormway_accounts::Accounts;
 use wormway_acme::Acme;
 use wormway_control::{Admin, AdminToken, Metrics, Store};
-use wormway_core::config::{
-    AcmeSettings, AdminSettings, Config, ConfigError, ConfigSource, DynamicConfig,
-};
+use wormway_core::config::{AdminSettings, Config, ConfigError, ConfigSource, DynamicConfig};
 use wormway_core::time::LogTime;
+use wormway_dns::Resolver;
 use wormway_gateway::Gateway;
+use wormway_proxy::Proxy;
 use wormway_runtime::{AccessLog, ApplyError, Server, Services, Snapshot};
 use wormway_tls::Certificates;
 
@@ -128,33 +127,36 @@ fn data_plane(threads: usize) -> std::io::Result<Runtime> {
     builder.build()
 }
 
-/// Service factories and engines of the protocols built into this binary: the certificates,
-/// ACME as `acme` says, which keeps its accounts and certificates in `store`, the consumers, and
-/// the gateway, which writes to `access_log` if set. `threads` is the number of data-plane workers,
-/// and each listener keeps up to `pool_size` idle upstream connections per worker; relative
-/// paths are resolved against `config_dir`. Returns ACME as well, to run it.
+/// Service factories and engines of the protocols built into this binary, with the static settings
+/// of `config`: the certificates, ACME, which keeps its accounts and certificates in `store`, the
+/// consumers, the proxies and the gateway, both of which write to `access_log` if set. `threads`
+/// is the number of data-plane workers; relative paths are resolved against `config_dir`. Returns
+/// ACME as well, to run it.
 fn services(
     threads: usize,
-    pool_size: NonZeroUsize,
+    config: &Config,
     config_dir: &Path,
     access_log: Option<AccessLog>,
-    acme: &AcmeSettings,
     store: Store,
 ) -> (Services, Acme) {
     let mut services = Services::new();
     let certificates = Certificates::new(config_dir);
     certificates.register(&mut services);
-    let acme = Acme::new(acme, certificates.clone(), AcmeStore(store), config_dir);
+    let store = AcmeStore(store);
+    let acme = Acme::new(&config.acme, certificates.clone(), store, config_dir);
     acme.register(&mut services);
     let accounts = Accounts::new();
     accounts.register(&mut services);
-    let gateway =
-        Gateway::new(threads, certificates, accounts).with_upstream_keepalive_pool_size(pool_size);
-    match access_log {
-        Some(access_log) => gateway.with_access_log(access_log),
-        None => gateway,
+    let resolver = Resolver::new(config.dns.clone());
+    let mut proxy = Proxy::new(accounts.clone(), certificates.clone(), resolver);
+    let mut gateway = Gateway::new(threads, certificates, accounts)
+        .with_upstream_keepalive_pool_size(config.server.upstream_keepalive_pool_size);
+    if let Some(access_log) = access_log {
+        proxy = proxy.with_access_log(access_log.clone());
+        gateway = gateway.with_access_log(access_log);
     }
-    .register(&mut services);
+    proxy.register(&mut services);
+    gateway.register(&mut services);
     (services, acme)
 }
 
@@ -182,10 +184,9 @@ async fn serve(setup: Setup, data_plane: Handle) -> anyhow::Result<ExitCode> {
     let config_dir = load::config_dir(&path);
     let (services, acme) = services(
         workers,
-        config.server.upstream_keepalive_pool_size,
+        &config,
         config_dir,
         access_log.clone(),
-        &config.acme,
         store.clone(),
     );
     let server = Arc::new(Server::start(data_plane, services, config).await?);

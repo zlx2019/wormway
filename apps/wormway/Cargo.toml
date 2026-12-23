@@ -36,7 +36,9 @@ wormway-accounts.workspace = true
 wormway-acme.workspace = true
 wormway-control = { workspace = true, features = ["ui"] }
 wormway-core = { workspace = true, features = ["schema"] }
+wormway-dns.workspace = true
 wormway-gateway.workspace = true
+wormway-proxy.workspace = true
 wormway-runtime.workspace = true
 wormway-tls.workspace = true
 

@@ -1,6 +1,7 @@
 //! Rules that span fields. Each check appends to a list, so one run reports every problem.
 
 mod passed_on;
+mod proxies;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -43,6 +44,7 @@ pub(super) fn errors(config: &Config) -> Vec<Issue> {
     check_certificates(config, &mut issues);
     check_consumers(config, &mut issues);
     check_jwt(config, &mut issues);
+    proxies::check_rules(config, &mut issues);
     issues
 }
 
@@ -83,6 +85,7 @@ pub(super) fn warnings(config: &Config) -> Vec<Issue> {
         ("certificates", config.certificates.is_empty()),
         ("consumers", config.consumers.is_empty()),
         ("jwt", config.jwt.is_empty()),
+        ("rules", config.rules.is_empty()),
     ];
     tables
         .into_iter()
@@ -260,6 +263,7 @@ fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
             }
         }
         passed_on::check_listener(name, listener, issues);
+        proxies::check_listener(config, name, listener, issues);
         let Some(tls) = &listener.tls else { continue };
         if listener.http.h2c() {
             issues.push(Issue::new(
@@ -321,12 +325,16 @@ fn check_address_conflicts(config: &Config, issues: &mut Vec<Issue>) {
 fn check_routes(config: &Config, issues: &mut Vec<Issue>) {
     for (name, route) in &config.routes {
         for (i, listener) in route.listeners.iter().enumerate() {
-            if !config.listeners.contains_key(listener) {
-                issues.push(Issue::new(
-                    format!("routes.{name}.listeners[{i}]"),
-                    format!("unknown listener \"{listener}\""),
-                ));
-            }
+            let problem = match config.listeners.get(listener) {
+                None => format!("unknown listener \"{listener}\""),
+                Some(known) if known.protocol.is_proxy() => {
+                    format!(
+                        "listener \"{listener}\" is a proxy, which goes by rules, not by routes"
+                    )
+                }
+                Some(_) => continue,
+            };
+            issues.push(Issue::new(format!("routes.{name}.listeners[{i}]"), problem));
         }
         for (i, pattern) in route.r#match.paths.iter().enumerate() {
             let problem = match pattern {

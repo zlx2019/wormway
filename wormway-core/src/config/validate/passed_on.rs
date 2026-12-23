@@ -240,6 +240,8 @@ fn check_hosts(
             Protocol::Tls => true,
             Protocol::Udp => false,
             Protocol::Http | Protocol::Tcp => listener.tls.is_some(),
+            // Reported elsewhere: they take no routes.
+            Protocol::Socks5 | Protocol::HttpProxy | Protocol::Mixed => true,
         };
         if !learns {
             let problem = format!(

@@ -175,6 +175,52 @@ pub enum InvalidIpNet {
     },
 }
 
+/// Whether `address` is one on the internet, rather than of this machine, of a private network,
+/// or set aside for something else, such as multicast or examples. Addresses that stand for an
+/// IPv4 address behind a gateway, as NAT64 and 6to4 have them, go by that one.
+pub fn is_public(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => is_public_v4(address),
+        IpAddr::V6(address) => {
+            let embedded = |high: u16, low: u16| {
+                let bits = u32::from(high) << 16 | u32::from(low);
+                is_public_v4(Ipv4Addr::from_bits(bits))
+            };
+            match address.segments() {
+                [0x64, 0xff9b, 0, 0, 0, 0, high, low] | [0x2002, high, low, ..] => {
+                    embedded(high, low)
+                }
+                // Protocol assignments, such as Teredo, and examples.
+                [0x2001, ..0x200, ..] | [0x2001, 0xdb8, ..] | [0x3fff, ..0x1000, ..] => false,
+                // Global unicast; the rest is local, multicast or not in use.
+                [first, ..] => (0x2000..0x4000).contains(&first),
+            }
+        }
+    }
+}
+
+/// Whether `address` is one on the internet: outside of the blocks that IANA has set aside for
+/// something else.
+fn is_public_v4(address: Ipv4Addr) -> bool {
+    !matches!(
+        address.octets(),
+        // This network, private, shared, loopback and link-local ones.
+        [0 | 10 | 127, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 168, ..]
+            // Protocol assignments, examples, the old relays of 6to4 and benchmarks.
+            | [192, 0, 0 | 2, _]
+            | [192, 88, 99, _]
+            | [198, 18 | 19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+            // Multicast, reserved ones and broadcast.
+            | [224..=255, ..]
+    )
+}
+
 /// A set of IP addresses, made of networks. Lookups take a binary search, so that lists of
 /// thousands of networks cost little.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -405,5 +451,78 @@ mod tests {
         let both = AccessList::new(&nets(&["10.0.0.0/8"]), &nets(&["10.0.0.13"]));
         assert!(admits(&both, "10.0.0.1") && admits(&both, "::ffff:10.0.0.1"));
         assert!(!admits(&both, "10.0.0.13") && !admits(&both, "192.168.0.1"));
+    }
+
+    /// Public addresses are those outside of every block that is set aside, at the edges too, and
+    /// addresses that stand for another one go by that.
+    #[test]
+    fn tells_public_addresses() {
+        for public in [
+            "1.1.1.1",
+            "9.255.255.255",
+            "11.0.0.0",
+            "100.63.255.255",
+            "100.128.0.0",
+            "126.255.255.255",
+            "128.0.0.0",
+            "169.253.255.255",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.0.1.0",
+            "192.167.255.255",
+            "192.169.0.0",
+            "198.17.255.255",
+            "198.20.0.0",
+            "223.255.255.255",
+            "2606:4700::1111",
+            "2001:4860:4860::8888",
+            "2001:200::1",
+            "::ffff:1.1.1.1",
+            "64:ff9b::1.1.1.1",
+            "2002:101:101::1",
+        ] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+        for other in [
+            "0.0.0.0",
+            "0.255.255.255",
+            "10.0.0.1",
+            "100.64.0.0",
+            "100.127.255.255",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.0",
+            "172.31.255.255",
+            "192.0.0.8",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.1.1",
+            "198.18.0.0",
+            "198.19.255.255",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001::1",
+            "2001:1ff::1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
+            "3fff:fff::1",
+            "5f00::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            assert!(!is_public(other.parse().unwrap()), "{other}");
+        }
     }
 }

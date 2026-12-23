@@ -67,6 +67,7 @@ export type Table =
   | "certificates"
   | "consumers"
   | "jwt"
+  | "rules"
 
 /** A value with its entity tag, which a change sends back to guard against overwriting. */
 export interface Tagged<T> {

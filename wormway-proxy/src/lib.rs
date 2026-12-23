@@ -1,0 +1,76 @@
+//! The proxies of Wormway: clients name where they want to go, with SOCKS5 or HTTP, and the rules
+//! of the configuration say how they get there.
+//!
+//! [`Proxy`] serves the listeners with protocol `socks5`, `http_proxy` and `mixed`. A client signs
+//! in as a consumer unless the listener has no `auth`, and asks for a connection to a destination,
+//! or sends a plain HTTP request for a server. The first of the rules that match decides whether
+//! that goes straight to the destination or nowhere. Destinations that are not on the internet
+//! are refused unless the listener has `private_networks`, whatever names stand for them.
+//!
+//! What clients ask for counts towards the limits of their consumer, and each connection and each
+//! request gets a line in the access log.
+
+mod destination;
+mod dial;
+mod guard;
+mod http;
+mod passage;
+mod refusal;
+mod rules;
+mod service;
+mod socks5;
+mod telemetry;
+mod tunnel;
+
+use std::sync::Arc;
+
+use arc_swap::ArcSwapOption;
+use wormway_accounts::Accounts;
+use wormway_core::config::Protocol;
+use wormway_dns::Resolver;
+use wormway_runtime::{AccessLog, Services};
+use wormway_tls::Certificates;
+
+use crate::guard::Guard;
+use crate::rules::Ruling;
+use crate::service::{ProxyListeners, Shared};
+
+/// The proxies. [`Proxy::register`] adds them to the services of the runtime.
+pub struct Proxy {
+    /// What their listeners share.
+    shared: Shared,
+}
+
+impl Proxy {
+    /// Proxies for the consumers with `accounts`, with the certificates of `certificates` for
+    /// listeners with TLS. `resolver` looks up the names of destinations.
+    pub fn new(accounts: Accounts, certificates: Certificates, resolver: Resolver) -> Self {
+        Self {
+            shared: Shared {
+                accounts,
+                certificates,
+                resolver,
+                rules: Arc::new(ArcSwapOption::empty()),
+                guard: Guard::default(),
+                access_log: None,
+            },
+        }
+    }
+
+    /// Writes a line to `access_log` for everything that clients ask for.
+    #[must_use]
+    pub fn with_access_log(mut self, access_log: AccessLog) -> Self {
+        self.shared.access_log = Some(access_log);
+        self
+    }
+
+    /// Registers the protocols of the proxies and the engine of their rules.
+    pub fn register(self, services: &mut Services) {
+        telemetry::describe();
+        services.add_engine(Ruling(self.shared.rules.clone()));
+        let listeners = ProxyListeners(Arc::new(self.shared));
+        for protocol in [Protocol::Socks5, Protocol::HttpProxy, Protocol::Mixed] {
+            services.register(protocol, listeners.clone());
+        }
+    }
+}

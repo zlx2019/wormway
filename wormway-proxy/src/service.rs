@@ -1,0 +1,310 @@
+//! The listeners that are proxies: what their clients speak, who they are, and how they get to
+//! their destinations.
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwapOption;
+use tokio::io::AsyncBufReadExt;
+use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ProtocolVersion;
+use wormway_accounts::{Account, Accounts};
+use wormway_core::config::{Listener, Name, Protocol};
+use wormway_dns::Resolver;
+use wormway_runtime::{
+    AccessLog, BoxError, BoxFuture, Connection, Service, ServiceFactory, Shutdown, Stream,
+    keep_alive,
+};
+use wormway_tls::Certificates;
+
+use crate::destination::{Addresses, Destination};
+use crate::guard::Guard;
+use crate::passage::{Client, Passage};
+use crate::refusal::Refusal;
+use crate::rules::{Asked, Rules, Way};
+use crate::telemetry::ListenerMetrics;
+use crate::tunnel::Tunnel;
+use crate::{dial, http, socks5};
+
+/// How long a client may take to complete the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may take until it shows which protocol it speaks.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The first byte of SOCKS5, which no HTTP method starts with.
+const SOCKS5: u8 = 5;
+/// The application protocols that TLS clients can choose from.
+const ALPN: [&[u8]; 2] = [HTTP2, b"http/1.1"];
+/// HTTP/2 as an application protocol.
+const HTTP2: &[u8] = b"h2";
+
+/// What the listeners of the proxies share.
+pub(crate) struct Shared {
+    /// Who may use them.
+    pub(crate) accounts: Accounts,
+    /// Certificates of the listeners with TLS.
+    pub(crate) certificates: Certificates,
+    /// Looks up the names of destinations.
+    pub(crate) resolver: Resolver,
+    /// The rules in effect; there are some before any client comes.
+    pub(crate) rules: Arc<ArcSwapOption<Rules>>,
+    /// Keeps clients on the internet.
+    pub(crate) guard: Guard,
+    /// Where the lines go, if the access log is on.
+    pub(crate) access_log: Option<AccessLog>,
+}
+
+/// Builds the service of each listener that is a proxy.
+#[derive(Clone)]
+pub(crate) struct ProxyListeners(pub(crate) Arc<Shared>);
+
+impl ServiceFactory for ProxyListeners {
+    /// Builds the service, with the TLS settings of the listener if it has some.
+    fn create(&self, name: &Name, listener: &Listener) -> Result<Arc<dyn Service>, BoxError> {
+        let alpn = match listener.protocol {
+            Protocol::Socks5 => &[],
+            _ => &ALPN[..],
+        };
+        let server_config = |tls| self.0.certificates.server_config(name, tls, alpn);
+        let tls = listener.tls.as_ref().map(server_config).transpose()?;
+        let settings = &listener.proxy;
+        let consumers = settings.consumers.iter().cloned().collect::<HashSet<_>>();
+        Ok(Arc::new(ProxyService {
+            shared: self.0.clone(),
+            listener: name.clone(),
+            protocol: listener.protocol,
+            tls: tls.map(TlsAcceptor::from),
+            auth: settings.auth(),
+            consumers: Some(consumers).filter(|consumers| !consumers.is_empty()),
+            private_networks: settings.private_networks(),
+            connect_timeout: settings.connect_timeout().get(),
+            idle_timeout: settings.idle_timeout().get(),
+            metrics: ListenerMetrics::new(name.clone()),
+        }))
+    }
+}
+
+/// Serves the clients of one listener.
+pub(crate) struct ProxyService {
+    /// What it shares with the others.
+    pub(crate) shared: Arc<Shared>,
+    /// Its name.
+    pub(crate) listener: Name,
+    /// What its clients speak.
+    protocol: Protocol,
+    /// Ends their TLS.
+    tls: Option<TlsAcceptor>,
+    /// Whether they have to sign in.
+    pub(crate) auth: bool,
+    /// The consumers that may use it, unless all may.
+    consumers: Option<HashSet<Name>>,
+    /// Whether they may leave the internet.
+    private_networks: bool,
+    /// How long getting to a destination may take.
+    connect_timeout: Duration,
+    /// How long a connection may be silent.
+    pub(crate) idle_timeout: Duration,
+    /// Its metrics.
+    pub(crate) metrics: ListenerMetrics,
+}
+
+impl Service for ProxyService {
+    /// Serves one client until it is done. While the listener drains, HTTP clients get no further
+    /// requests in, and tunnels go on: only their two sides know when they are done.
+    fn serve(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> BoxFuture<'static> {
+        Box::pin(async move {
+            // The steps up to a tunnel are boxed, so that it does not hold on to what only they
+            // need.
+            let tunnel = Box::pin(self.open(conn, shutdown)).await;
+            if let Some(tunnel) = tunnel {
+                tunnel.run().await;
+            }
+        })
+    }
+}
+
+/// What a client speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spoken {
+    /// SOCKS5.
+    Socks5,
+    /// HTTP/1.1, or HTTP/1.0.
+    Http1,
+    /// HTTP/2.
+    Http2,
+}
+
+impl ProxyService {
+    /// Serves a client until it is done, or until its connection is a tunnel, which is returned.
+    async fn open(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> Option<Tunnel> {
+        let mut client = Client {
+            address: SocketAddr::new(conn.peer.ip().to_canonical(), conn.peer.port()),
+            proxy: conn.proxy.map(|proxy| proxy.ip().to_canonical()),
+            tls: None,
+        };
+        // The connection works without it.
+        let _ = keep_alive(&conn.stream);
+        let (stream, spoken) = match self.start(conn.stream, &mut client).await {
+            Ok(started) => started?,
+            Err(refusal) => {
+                self.metrics.record(None, refusal.status);
+                tracing::debug!(
+                    listener = %self.listener, client = %client.address,
+                    "closing a connection: {}", refusal.into_error()
+                );
+                return None;
+            }
+        };
+        match spoken {
+            Spoken::Socks5 => socks5::serve(self, stream, client).await,
+            Spoken::Http1 => http::serve_http1(self, stream, client, shutdown).await,
+            Spoken::Http2 => {
+                http::serve_http2(self, stream, client, shutdown).await;
+                None
+            }
+        }
+    }
+
+    /// Ends the TLS of a client, if the listener has some, and finds out what the client speaks.
+    /// Returns `None` if it has left without a word.
+    async fn start(
+        &self,
+        stream: TcpStream,
+        client: &mut Client,
+    ) -> Result<Option<(Stream, Spoken)>, Refusal> {
+        let deadline = Instant::now() + FIRST_BYTE_TIMEOUT;
+        let Some(acceptor) = &self.tls else {
+            let spoken = match self.protocol {
+                Protocol::Socks5 => Some(Spoken::Socks5),
+                Protocol::HttpProxy => Some(Spoken::Http1),
+                _ => {
+                    let mut first = [0];
+                    let peeked = tokio::time::timeout_at(deadline, stream.peek(&mut first)).await;
+                    let count = peeked.map_err(|_| Refusal::late())?.unwrap_or(0);
+                    spoken(&first[..count])
+                }
+            };
+            return Ok(spoken.map(|spoken| (stream.into(), spoken)));
+        };
+        let accepted = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+        let accepted = accepted.map_err(|_| Refusal::late())?;
+        let mut stream = accepted.map_err(|error| {
+            tracing::debug!(listener = %self.listener, client = %client.address, "TLS: {error}");
+            Refusal::malformed("TLS handshake failed")
+        })?;
+        let (_, tls) = stream.get_ref();
+        client.tls = match tls.protocol_version() {
+            Some(ProtocolVersion::TLSv1_2) => Some("TLSv1.2"),
+            Some(ProtocolVersion::TLSv1_3) => Some("TLSv1.3"),
+            _ => None,
+        };
+        let spoken = match (self.protocol, tls.alpn_protocol()) {
+            (Protocol::Socks5, _) => Some(Spoken::Socks5),
+            (_, Some(HTTP2)) => Some(Spoken::Http2),
+            (Protocol::HttpProxy, _) | (_, Some(_)) => Some(Spoken::Http1),
+            (_, None) => {
+                let first = tokio::time::timeout_at(deadline, stream.fill_buf()).await;
+                spoken(first.map_err(|_| Refusal::late())?.unwrap_or_default())
+            }
+        };
+        Ok(spoken.map(|spoken| (Stream::boxed(stream), spoken)))
+    }
+
+    /// Returns the account of the consumer called `name`, who may use this proxy, if `password`
+    /// is the right one. `passage` gets to know whose credentials they are.
+    pub(crate) async fn sign_in(
+        &self,
+        name: &str,
+        password: &[u8],
+        passage: &mut Passage,
+    ) -> Result<Arc<Account>, Refusal> {
+        let accounts = &self.shared.accounts;
+        let from = passage.client.address.ip();
+        let signed_in = accounts.sign_in(name, password, from).await;
+        let known = match &signed_in {
+            Ok(account) => Some(account.clone()),
+            Err(refusal) if refusal.knows_consumer() => accounts.find(name),
+            Err(_) => None,
+        };
+        passage.consumer = known.map(|account| account.name().clone());
+        let account = signed_in?;
+        let allowed = self.consumers.as_ref();
+        if allowed.is_some_and(|allowed| !allowed.contains(account.name())) {
+            return Err(Refusal::forbidden("the consumer may not use this proxy"));
+        }
+        Ok(account)
+    }
+
+    /// Connects to `destination` in the way that the rules say, and notes in `passage` how far it
+    /// got.
+    pub(crate) async fn reach(
+        &self,
+        destination: &Destination,
+        passage: &mut Passage,
+    ) -> Result<Stream, Refusal> {
+        let started = Instant::now();
+        let reached = timeout(self.connect_timeout, self.connect(destination, passage)).await;
+        let reached = reached.unwrap_or_else(|_| Err(Refusal::timed_out()));
+        let elapsed = started.elapsed();
+        passage.connecting = Some(elapsed);
+        match &reached {
+            Ok(_) => self.metrics.connected(elapsed),
+            Err(refusal) => tracing::debug!(
+                listener = %self.listener, client = %passage.client.address, %destination,
+                "not connected: {}", refusal.clone().into_error()
+            ),
+        }
+        reached
+    }
+
+    /// Does the work of [`ProxyService::reach`], however long it takes.
+    async fn connect(
+        &self,
+        destination: &Destination,
+        passage: &mut Passage,
+    ) -> Result<Stream, Refusal> {
+        let Shared {
+            resolver, guard, ..
+        } = &*self.shared;
+        let rules = self.shared.rules.load_full();
+        let rules = rules.ok_or_else(|| Refusal::no_answer("no rules yet".to_owned()))?;
+        let mut addresses = Addresses::new(resolver, &destination.host);
+        let asked = Asked {
+            listener: &self.listener,
+            consumer: passage.consumer.as_ref(),
+            client: passage.client.address.ip(),
+            destination,
+        };
+        let (outbound, rule) = rules.decide(&asked, &mut addresses).await;
+        passage.rule = rule.cloned();
+        passage.outbound = Some(outbound.clone());
+        match outbound.way {
+            Way::Block => Err(Refusal::forbidden("blocked by a rule")),
+            Way::Direct => {
+                let mut found = addresses.get().await.clone()?;
+                if !self.private_networks {
+                    found.retain(|ip| guard.admits(*ip, destination.port, &rules.own_ports));
+                    if found.is_empty() {
+                        return Err(Refusal::forbidden("the destination is not on the internet"));
+                    }
+                }
+                let stream = dial::connect(&found, destination.port).await?;
+                passage.target = stream.peer_addr().ok();
+                // The connection works without it.
+                let _ = keep_alive(&stream);
+                Ok(stream.into())
+            }
+        }
+    }
+}
+
+/// Returns what a client speaks whose first byte is in `first`, or `None` if it sent nothing.
+fn spoken(first: &[u8]) -> Option<Spoken> {
+    first.first().map(|first| match *first {
+        SOCKS5 => Spoken::Socks5,
+        _ => Spoken::Http1,
+    })
+}

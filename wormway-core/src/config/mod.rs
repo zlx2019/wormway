@@ -1,9 +1,9 @@
 //! The configuration model: the types behind `wormway.toml`, parsing and validation.
 //!
-//! Static settings (`server`, `log`, `admin`, `storage`, `config` and `acme`) are read once at
-//! startup. Dynamic settings (`listeners`, `routes`, `upstreams`, `certificates`, `consumers` and
-//! `jwt`) come from the database or from this file, as chosen by `config.source`, and can change
-//! while running.
+//! Static settings (`server`, `log`, `admin`, `storage`, `config`, `acme` and `dns`) are read once
+//! at startup. Dynamic settings (`listeners`, `routes`, `upstreams`, `certificates`, `consumers`,
+//! `jwt` and `rules`) come from the database or from this file, as chosen by `config.source`, and
+//! can change while running.
 //!
 //! [`Config::from_toml`] loads a configuration in two stages. Parsing checks the syntax and the
 //! structure and stops at the first error, which carries a line and column. Validation checks
@@ -14,6 +14,7 @@ mod action;
 mod auth;
 mod certificate;
 mod consumer;
+mod dns;
 mod duration;
 mod error;
 mod error_pages;
@@ -22,6 +23,7 @@ mod limit;
 mod listener;
 mod log_line;
 mod name;
+mod proxy;
 mod route;
 mod secret;
 mod settings;
@@ -47,6 +49,7 @@ pub use consumer::{
     ApiKeyHash, Consumer, ConsumerLimits, InvalidApiKeyHash, InvalidPasswordHash, PasswordHash,
     Quota, QuotaPeriod,
 };
+pub use dns::{DnsServer, DnsSettings, InvalidDnsServer, IpVersion};
 pub use duration::{Duration, ParseDurationError};
 pub use error::{ConfigError, Issue, ParseError, Position};
 pub use error_pages::{ErrorPages, ErrorStatus, InvalidErrorStatus};
@@ -57,6 +60,10 @@ pub use limit::{BandwidthLimit, ConcurrencyLimit, LimitKey, RateLimit};
 pub use listener::{ClientAuth, HttpSettings, Listener, ListenerTls, Protocol, UnknownSni};
 pub use log_line::{AccessLogFormat, InvalidLogFormat, LogField, LogLine};
 pub use name::{InvalidName, Name};
+pub use proxy::{
+    DomainName, DomainPattern, InvalidDomainName, InvalidPortRange, PortRange, ProxySettings, Rule,
+    RuleMatch,
+};
 pub use route::{
     HostPattern, InvalidHostPattern, InvalidRegex, PathPattern, ProxyProtocol, Route, RouteMatch,
     TextRegex, ValueCondition,
@@ -101,6 +108,10 @@ pub struct Config {
     /// How certificates are got through ACME. Static: a restart applies changes.
     #[serde(default)]
     pub acme: AcmeSettings,
+    /// How the names of the destinations of proxies are looked up. Static: a restart applies
+    /// changes.
+    #[serde(default)]
+    pub dns: DnsSettings,
     /// Listeners by name. Dynamic: read from this file only when `config.source` is `"file"`.
     #[serde(default)]
     pub listeners: BTreeMap<Name, Listener>,
@@ -115,14 +126,18 @@ pub struct Config {
     /// `"file"`.
     #[serde(default)]
     pub certificates: BTreeMap<Name, Certificate>,
-    /// Consumers by name: the clients that routes with authentication let through. Dynamic:
-    /// read from this file only when `config.source` is `"file"`.
+    /// Consumers by name: the clients that routes with authentication let through, and those that
+    /// may use the proxies. Dynamic: read from this file only when `config.source` is `"file"`.
     #[serde(default)]
     pub consumers: BTreeMap<Name, Consumer>,
     /// Settings that check JWTs, by name, for the authentication of routes. Dynamic: read from
     /// this file only when `config.source` is `"file"`.
     #[serde(default)]
     pub jwt: BTreeMap<Name, Jwt>,
+    /// Rules by name: where the connections of the proxies go. Dynamic: read from this file only
+    /// when `config.source` is `"file"`.
+    #[serde(default)]
+    pub rules: BTreeMap<Name, Rule>,
 }
 
 impl Config {
@@ -165,6 +180,7 @@ impl Config {
             certificates: self.certificates,
             consumers: self.consumers,
             jwt: self.jwt,
+            rules: self.rules,
         }
     }
 
@@ -177,6 +193,7 @@ impl Config {
         self.certificates = dynamic.certificates;
         self.consumers = dynamic.consumers;
         self.jwt = dynamic.jwt;
+        self.rules = dynamic.rules;
     }
 
     /// Whether `other` has the same static settings.
@@ -213,6 +230,9 @@ pub struct DynamicConfig {
     /// Settings that check JWTs, by name.
     #[serde(default)]
     pub jwt: BTreeMap<Name, Jwt>,
+    /// Rules by name.
+    #[serde(default)]
+    pub rules: BTreeMap<Name, Rule>,
 }
 
 impl DynamicConfig {
@@ -622,7 +642,7 @@ mod tests {
     /// rejected there too.
     #[test]
     fn dynamic_settings_round_trip_through_json() {
-        let json = r#"{"listeners":{"web":{"listen":["127.0.0.1:8080"],"protocol":"http"}},"routes":{"api":{"match":{"paths":["/api/"]},"upstream":"api"}},"upstreams":{"api":{"targets":["127.0.0.1:9000"]}},"certificates":{},"consumers":{},"jwt":{}}"#;
+        let json = r#"{"listeners":{"web":{"listen":["127.0.0.1:8080"],"protocol":"http"}},"routes":{"api":{"match":{"paths":["/api/"]},"upstream":"api"}},"upstreams":{"api":{"targets":["127.0.0.1:9000"]}},"certificates":{},"consumers":{},"jwt":{},"rules":{}}"#;
         let dynamic: DynamicConfig = serde_json::from_str(json).unwrap();
         assert_eq!(serde_json::to_string(&dynamic).unwrap(), json);
         assert!(serde_json::from_str::<DynamicConfig>(r#"{"route":{}}"#).is_err());

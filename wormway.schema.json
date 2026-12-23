@@ -476,6 +476,85 @@
         }
       ]
     },
+    "DnsSettings": {
+      "additionalProperties": false,
+      "description": "How the names of the destinations of proxies are looked up. Answers are kept for as long as\nthey say.",
+      "properties": {
+        "hosts": {
+          "additionalProperties": false,
+          "default": {},
+          "description": "Addresses of names that are not asked for, such as `{ \"db.internal\" = [\"10.0.0.5\"] }`.",
+          "patternProperties": {
+            "^[A-Za-z0-9_-]{1,63}(\\.[A-Za-z0-9_-]{1,63})*\\.?$": {
+              "items": {
+                "format": "ip",
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "prefer": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/IpVersion"
+            }
+          ],
+          "default": "ipv4",
+          "description": "The addresses to try first for names that have both kinds: `\"ipv4\"` or `\"ipv6\"`. The\nothers follow a quarter of a second later if those do not answer. Default: `\"ipv4\"`."
+        },
+        "servers": {
+          "default": [
+            "system"
+          ],
+          "description": "The servers to ask: `\"system\"` for those of the system, an address such as `\"1.1.1.1\"` or\n`\"192.168.1.1:5353\"`, `\"tls://1.1.1.1\"` for DNS over TLS, or\n`\"https://dns.google/dns-query\"` for DNS over HTTPS. Of several, those that answer fastest\nare asked most. The names of servers are looked up by the system. Default: `[\"system\"]`.",
+          "items": {
+            "pattern": "^(system|[0-9A-Fa-f.:]+|\\[[0-9A-Fa-f.:]+\\]:[0-9]+|tls://[^/]+|https://[^/]+/.+)$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "DomainPattern": {
+      "anyOf": [
+        {
+          "maxLength": 254,
+          "pattern": "^[A-Za-z0-9_-]{1,63}(\\.[A-Za-z0-9_-]{1,63})*\\.?$",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "exact": {
+              "maxLength": 254,
+              "pattern": "^[A-Za-z0-9_-]{1,63}(\\.[A-Za-z0-9_-]{1,63})*\\.?$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "exact"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "regex": {
+              "description": "Names in which this regular expression finds a match; ^ and $ anchor it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "regex"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A domain with every name below it such as \"example.com\", one name such as { exact = \"example.com\" }, or a regular expression such as { regex = \"^ads?[0-9]*\\.\" }."
+    },
     "Files": {
       "additionalProperties": false,
       "description": "Files from a directory, as a web server sends them. The path of a request, after `rewrite`,\nnames a file under `root`: `/css/site.css` is `css/site.css` in it. Paths with a segment that\nstarts with `.`, such as `/.git/config` or `/.env`, have no file, except under `.well-known`.\nGET and HEAD requests only, with conditional and range requests.",
@@ -842,6 +921,21 @@
       },
       "type": "object"
     },
+    "IpVersion": {
+      "description": "A version of the Internet Protocol.",
+      "oneOf": [
+        {
+          "const": "ipv4",
+          "description": "Version 4.",
+          "type": "string"
+        },
+        {
+          "const": "ipv6",
+          "description": "Version 6.",
+          "type": "string"
+        }
+      ]
+    },
     "Jwt": {
       "additionalProperties": false,
       "description": "How the JWTs of an issuer are checked: their signature, with the algorithm and the key of\nthese settings, and their claims. Tokens must carry `exp` and must not have expired, nor be\nused before `nbf` if they carry it, with 60 seconds of leeway for clocks.",
@@ -1041,6 +1135,14 @@
             }
           ],
           "description": "Protocol served on these addresses."
+        },
+        "proxy": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ProxySettings"
+            }
+          ],
+          "description": "Settings of the proxy, for protocols `socks5`, `http_proxy` and `mixed`."
         },
         "proxy_protocol": {
           "description": "The trusted proxies start every connection with a header of the PROXY protocol, version 1\nor 2, that tells the address of the client. A connection from one of them without the\nheader is closed; those from other addresses go without. Needs `trusted_proxies`.\nDefault: `false`.",
@@ -1266,6 +1368,21 @@
           "const": "udp",
           "description": "UDP datagrams, passed on to an upstream, and its answers back. What comes from one\naddress and port belongs together, as a flow that ends once both sides are silent.\nRoutes name the listener in `listeners`.",
           "type": "string"
+        },
+        {
+          "const": "socks5",
+          "description": "A SOCKS5 proxy: clients name their destinations, and the rules say how to get there.",
+          "type": "string"
+        },
+        {
+          "const": "http_proxy",
+          "description": "An HTTP proxy, for the destinations of `CONNECT` and for plain HTTP requests. With `tls`,\nclients speak HTTPS to the proxy itself, over HTTP/2 or HTTP/1.1.",
+          "type": "string"
+        },
+        {
+          "const": "mixed",
+          "description": "Both of them at the same addresses: the first byte tells which one a client speaks.",
+          "type": "string"
         }
       ]
     },
@@ -1283,6 +1400,51 @@
           "type": "string"
         }
       ]
+    },
+    "ProxySettings": {
+      "additionalProperties": false,
+      "description": "Settings of a listener with protocol `socks5`, `http_proxy` or `mixed`: who may use the proxy,\nand how far it goes.",
+      "properties": {
+        "auth": {
+          "description": "Ask clients for the name and the password of a consumer. Without it, whoever can connect\nmay use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are\nfound and abused within hours. Default: `true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "connect_timeout": {
+          "description": "How long connecting to a destination may take, with looking up its name. Default: `\"10s\"`.",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "consumers": {
+          "description": "The consumers that may use the proxy. Default: every one with a password.",
+          "items": {
+            "pattern": "^[a-z0-9_-]{1,64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "idle_timeout": {
+          "description": "How long both sides of a connection may be silent before it is closed. Default: `\"10m\"`.",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "private_networks": {
+          "description": "Let clients reach addresses that are not on the internet as well: those of this machine,\nof private networks such as 10.0.0.0/8, link-local ones and the like. Without it, clients\ncannot get to services that trust the machine or its network, such as the Admin API; it\ngoes by the address that a name stands for. Rules can still keep some of them closed.\nDefault: `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "Quota": {
       "additionalProperties": false,
@@ -1835,6 +1997,100 @@
       },
       "type": "object"
     },
+    "Rule": {
+      "additionalProperties": false,
+      "description": "Where some of the connections of the proxies go. Of the rules that match a connection, the one\nwith the highest `priority` decides, and among equal ones the first by name. Connections that\nno rule matches go straight to their destination.",
+      "properties": {
+        "match": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuleMatch"
+            }
+          ],
+          "description": "The connections that the rule is for: those that meet every condition set. Without any\ncondition, all of them."
+        },
+        "outbound": {
+          "description": "Where they go: `\"direct\"`, straight to their destination, or `\"block\"`, nowhere.",
+          "pattern": "^[a-z0-9_-]{1,64}$",
+          "type": "string"
+        },
+        "priority": {
+          "description": "Rules with a higher priority come first. Default: 0.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "outbound"
+      ],
+      "type": "object"
+    },
+    "RuleMatch": {
+      "additionalProperties": false,
+      "description": "The conditions of a [`Rule`]. Each one is met when one of its values is.",
+      "properties": {
+        "client_ips": {
+          "description": "Networks of the clients, such as `\"10.0.0.0/8\"`.",
+          "items": {
+            "pattern": "^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "consumers": {
+          "description": "Consumers that they are from.",
+          "items": {
+            "pattern": "^[a-z0-9_-]{1,64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "domains": {
+          "description": "Names of destinations: `\"example.com\"` for it and every name below it,\n`{ exact = \"example.com\" }` for it alone, or `{ regex = \"^ads?[0-9]*\\\\.\" }`. Destinations\nthat clients give as an address have no name.",
+          "items": {
+            "$ref": "#/definitions/DomainPattern"
+          },
+          "type": "array"
+        },
+        "ips": {
+          "description": "Networks of destinations, such as `\"203.0.113.0/24\"`. A name is looked up first, and\nmatches with any of its addresses.",
+          "items": {
+            "pattern": "^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "listeners": {
+          "description": "Listeners that the connections come in on.",
+          "items": {
+            "pattern": "^[a-z0-9_-]{1,64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ports": {
+          "description": "Ports of destinations, such as `25` or `\"6881-6889\"`.",
+          "items": {
+            "anyOf": [
+              {
+                "maximum": 65535,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?$",
+                "type": "string"
+              }
+            ]
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "Secret": {
       "description": "A secret that the configuration refers to instead of holding it, read whenever the\nconfiguration is applied: `{ env = \"NAME\" }` takes an environment variable, `{ file =\n\"path\" }` the content of a file, relative to the configuration file. Whitespace around the\nvalue is dropped.",
       "oneOf": [
@@ -2308,13 +2564,28 @@
     "consumers": {
       "additionalProperties": false,
       "default": {},
-      "description": "Consumers by name: the clients that routes with authentication let through. Dynamic:\nread from this file only when `config.source` is `\"file\"`.",
+      "description": "Consumers by name: the clients that routes with authentication let through, and those that\nmay use the proxies. Dynamic: read from this file only when `config.source` is `\"file\"`.",
       "patternProperties": {
         "^[a-z0-9_-]{1,64}$": {
           "$ref": "#/definitions/Consumer"
         }
       },
       "type": "object"
+    },
+    "dns": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/DnsSettings"
+        }
+      ],
+      "default": {
+        "hosts": {},
+        "prefer": "ipv4",
+        "servers": [
+          "system"
+        ]
+      },
+      "description": "How the names of the destinations of proxies are looked up. Static: a restart applies\nchanges."
     },
     "jwt": {
       "additionalProperties": false,
@@ -2358,6 +2629,17 @@
       "patternProperties": {
         "^[a-z0-9_-]{1,64}$": {
           "$ref": "#/definitions/Route"
+        }
+      },
+      "type": "object"
+    },
+    "rules": {
+      "additionalProperties": false,
+      "default": {},
+      "description": "Rules by name: where the connections of the proxies go. Dynamic: read from this file only\nwhen `config.source` is `\"file\"`.",
+      "patternProperties": {
+        "^[a-z0-9_-]{1,64}$": {
+          "$ref": "#/definitions/Rule"
         }
       },
       "type": "object"

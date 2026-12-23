@@ -1,6 +1,6 @@
 #:schema ./wormway.schema.json
 # Example Wormway configuration. Only `version` is required. The values shown for [server], [log],
-# [admin], [storage] and [acme] are the defaults.
+# [admin], [storage], [acme] and [dns] are the defaults.
 
 version = 1
 
@@ -49,6 +49,14 @@ source = "file"             # db (default): dynamic settings live in the databas
 directory = "letsencrypt"   # letsencrypt-staging, or the https:// URL of another ACME directory
 # email = "ops@example.com"     # where the authority may write about the account
 # ca = "certs/private-ca.pem"   # authorities of a private ACME directory, relative to this file
+
+# How the names of the destinations of proxies are looked up. servers: "system" for those of the
+# system, an address such as "1.1.1.1", "tls://1.1.1.1" for DNS over TLS, or
+# "https://dns.google/dns-query" for DNS over HTTPS. Names in hosts are not asked for.
+[dns]
+servers = ["system"]
+prefer = "ipv4"             # the addresses to try first of names that have both; or ipv6
+hosts = {}                  # such as { "db.internal" = ["10.0.0.5"] }
 
 # ---- Dynamic settings: read from this file only when config.source = "file" ----
 
@@ -104,6 +112,26 @@ listen = ["127.0.0.1:5353"]
 protocol = "udp"
 max_connections = 16384                  # default with "udp", where it counts flows; the other
                                          # protocols have it too, without a limit by default
+
+# Proxies: "socks5", "http_proxy" (CONNECT and plain requests), or "mixed", which takes both.
+# Clients sign in as one of the consumers below, by its name and its password; consumers names
+# those that may, by default all of them. auth = false lets everyone in who can connect, so it
+# takes loopback addresses or access.allow. private_networks = true lets clients reach addresses
+# that are not on the internet as well, such as those of this machine and its network. With tls,
+# clients speak HTTPS to the proxy, over HTTP/2 or HTTP/1.1.
+[listeners.proxy]
+listen = ["0.0.0.0:1080"]
+protocol = "mixed"
+proxy = { auth = true, consumers = ["alice"], private_networks = false, connect_timeout = "10s", idle_timeout = "10m" }
+
+# Where the connections of the proxies go: outbound is "direct" or "block". Of the rules that
+# match, the one with the highest priority decides, then the first by name; without any,
+# connections go straight to their destination. Every condition set has to hold: domains stand
+# for the names below them too, unless they are exact, and ips have names looked up first.
+[rules.no-mail]
+priority = 10                            # default 0
+match = { ports = [25, "465-587"], domains = ["example.com", { exact = "mail.example.org" }, { regex = "^smtp[0-9]*\\." }], ips = ["198.51.100.0/24"], listeners = ["proxy"], consumers = ["alice"], client_ips = ["0.0.0.0/0"] }
+outbound = "block"
 
 # Requests go to the matching route with the highest priority; among equal ones, the most
 # specific: exact host, then wildcard host, then any host; then exact path, then regex, then the
@@ -301,9 +329,10 @@ acme = { domains = ["example.com", "www.example.com"] }
 [certificates.wildcard]
 acme = { domains = ["*.example.com"], challenge = "dns-01", dns = { provider = "cloudflare", api_token = { env = "CLOUDFLARE_API_TOKEN" } } }
 
-# The clients of routes with auth. Only hashes are kept: the password as htpasswd -nbB alice
-# <password> prints it after the colon, for Basic authentication with the name of the consumer;
-# each API key as printf %s "$KEY" | shasum -a 256 prints it.
+# The clients of routes with auth and of the proxies. Only hashes are kept: the password as
+# htpasswd -nbB alice <password> prints it after the colon, for Basic authentication and the
+# proxies, with the name of the consumer; each API key, for routes, as
+# printf %s "$KEY" | shasum -a 256 prints it.
 [consumers.alice]
 password_hash = "$2y$05$OIJr/ChnzQmxxSUrhXIs3OLzBkutUd/3ZoROBDs230b86rPkUV.GG"
 api_keys = ["sha256:c14cb8906b06c260910200e295695e574323eacc20b9820ea5f6e54390ea27a5"]
@@ -312,8 +341,9 @@ enabled = true                           # default; false: its credentials count
 expires_at = "2099-01-01T00:00:00Z"      # default never; from then on as if turned off
 quota = { traffic = "1TiB", per = "month" }    # day, week, month (default) or total, in UTC: what it
                                          # sends and gets together; then 429 until the next one
-limits = { connections = 200, bandwidth = "10MiB" }          # of its connections together, for
-                                         # each direction; not of requests on routes
+limits = { connections = 200, bandwidth = "10MiB" }          # of its connections through the
+                                         # proxies together, for each direction; not of requests
+                                         # on routes
 
 # Checks the JWTs of an issuer: the signature with this algorithm only, exp (required) and nbf,
 # with a minute of leeway, and iss and aud when issuer and audience are set. The consumer is the

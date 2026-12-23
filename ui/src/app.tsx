@@ -21,7 +21,9 @@ import {
   ListenersPage,
   listeners,
   RoutesPage,
+  RulesPage,
   routes,
+  rules,
   UpstreamsPage,
   upstreams,
 } from "@/pages/entities"
@@ -63,6 +65,7 @@ export function App() {
             <Route path="consumers" element={<ConsumersPage />} />
             <Route path={`consumers/${NEW}`} element={<ConsumerPage />} />
             <Route path="consumers/:name" element={<ConsumerPage />} />
+            {entityRoutes(rules, <RulesPage />)}
             <Route path={`jwt/${NEW}`} element={<EntityEditor kind={jwt} />} />
             <Route path="jwt/:name" element={<EntityEditor kind={jwt} />} />
             <Route path="config" element={<ConfigPage />} />

@@ -11,6 +11,7 @@ export const en = {
     listeners: "Listeners",
     certificates: "Certificates",
     consumers: "Consumers",
+    rules: "Proxy rules",
     config: "Configuration",
     versions: "Versions",
   },
@@ -438,10 +439,38 @@ export const en = {
       tcp: "Connections of any protocol, passed on by routes that choose this listener.",
       tls: "TLS connections, passed on without decrypting them by routes that choose this listener, such as by the host name that clients ask for.",
       udp: "Datagrams, passed on by routes that choose this listener, and the answers back. What comes from one address and port belongs together, as a flow that ends once both sides are silent.",
+      mixed:
+        "A proxy for clients that speak SOCKS5 or HTTP, at the same addresses. They name their destinations, and the proxy rules say how to get there.",
+      socks5:
+        "A SOCKS5 proxy. Clients name their destinations, and the proxy rules say how to get there.",
+      http_proxy:
+        "An HTTP proxy, for CONNECT and plain requests. Clients name their destinations, and the proxy rules say how to get there.",
     },
+    mixed: "Proxy: SOCKS5 and HTTP",
+    socks5: "Proxy: SOCKS5",
+    httpProxy: "Proxy: HTTP",
+    proxy: "Proxy",
+    proxyHint: "Who may use the proxy, and how far it goes.",
+    proxyAuth: "Clients sign in",
+    proxyAuthHint:
+      "With the name and the password of a consumer. Without it, everyone who can connect may use the proxy, so it takes loopback addresses or allowed addresses then.",
+    proxyConsumers: "Consumers",
+    proxyConsumersHint:
+      "Those that may use the proxy; every one with a password when none is chosen.",
+    privateNetworks: "Private networks",
+    privateNetworksHint:
+      "Lets clients reach addresses that are not on the internet as well, such as those of this machine and its network, whatever names stand for them.",
+    connectTimeout: "Connect time limit",
+    connectTimeoutHint:
+      "How long getting to a destination may take, with looking up its name.",
+    idleTimeout: "Idle time limit",
+    idleTimeoutHint:
+      "How long both sides of a connection may be silent before it is closed.",
     tls: "TLS",
     tlsHint:
       "Serves HTTPS with the certificates chosen; HTTP/2 is agreed on in the handshake.",
+    tlsProxyHint:
+      "Clients speak TLS with the proxy itself, with the certificates chosen; HTTP clients may use HTTP/2 then.",
     tlsEndHint:
       "Ends TLS here with the certificates chosen; the upstream gets what the connection carries.",
     alpn: "Application protocols",
@@ -532,15 +561,16 @@ export const en = {
   consumers: {
     title: "Consumers",
     description:
-      "The clients of the routes with authentication, known by name.",
+      "The clients of the proxies and of the routes with authentication, known by name.",
     new: "New consumer",
     nameHint:
-      "Lowercase letters, digits, - and _; Basic authentication takes it as the user name.",
+      "Lowercase letters, digits, - and _; the proxies and Basic authentication take it as the user name.",
     create: "Create",
-    basicUser: "Signs in with Basic authentication as {{name}}.",
+    basicUser: "Signs in to proxies and with Basic authentication as {{name}}.",
     password: "Password",
     passwordSet: "Set",
-    noPassword: "No password: the consumer cannot use Basic authentication.",
+    noPassword:
+      "No password: the consumer can use neither the proxies nor Basic authentication.",
     passwordHint: "1 to 72 bytes. Wormway keeps its bcrypt hash only.",
     setPassword: "Set password",
     removePassword: "Remove password",
@@ -575,7 +605,7 @@ export const en = {
       "In the time zone of this browser. From then on the consumer counts as turned off; never when empty.",
     limits: "Connections",
     limitsHint:
-      "What its connections may take together. They are not for requests on routes, which have limits of their own.",
+      "What its connections through the proxies may take together. They are not for requests on routes, which have limits of their own.",
     connections: "The most at once",
     bandwidth: "Bandwidth",
     bandwidthHint: "The most per second each way, such as 10MiB.",
@@ -590,6 +620,41 @@ export const en = {
     week: "A week, from Monday on",
     month: "A month",
     total: "In total",
+  },
+  rules: {
+    title: "Proxy rules",
+    description:
+      "Where the connections of the proxies go. Of the rules that match, the one with the highest priority decides, then the first by name; without any, connections go straight to their destination.",
+    new: "New rule",
+    outbound: "Outbound",
+    outboundHint: "What happens to the connections that the rule is for.",
+    direct: "direct: straight to the destination",
+    block: "block: refused",
+    priority: "Priority",
+    priorityHint: "Higher comes first; 0 by default.",
+    destination: "Destination",
+    matchHint:
+      "A connection must meet every condition that is set, here and below; without any, the rule is for all of them.",
+    domains: "Domains",
+    domainsHint:
+      "example.com stands for the names below it too, unless it is exact. Regular expressions see names in lowercase.",
+    domainKind: "Kind of domain condition",
+    domain: "Domain",
+    exact: "Exact name",
+    regex: "Regular expression",
+    ips: "Networks",
+    ipsHint:
+      "One IP address or network per line. Names are looked up first, and match with any of their addresses.",
+    ports: "Ports",
+    portsHint: "One port or range per line, such as 25 or 6881-6889.",
+    client: "Client",
+    listeners: "Listeners",
+    listenersHint:
+      "Those that the connections come in on; any proxy when none.",
+    consumers: "Consumers",
+    consumersHint: "Those that the connections are from; anyone when none.",
+    clientIps: "Client addresses",
+    clientIpsHint: "One IP address or network per line; any client when empty.",
   },
   jwt: {
     title: "JWT settings",

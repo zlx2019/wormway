@@ -6,6 +6,7 @@ import {
   ErrorPagesSetting,
   Group,
   LinesSetting,
+  NamesSetting,
   NumberSetting,
   RowsSetting,
   Section,
@@ -17,19 +18,29 @@ import {
 import { useNames } from "@/components/entity"
 import { FieldGroup } from "@/components/ui/field"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
-import type { JsonObject } from "@/lib/api"
+import type { Json, JsonObject } from "@/lib/api"
 import { isObject, setIn, without } from "@/lib/draft"
 
 /** The protocols of listeners, and the settings that each one does not have. */
 const PROTOCOLS = {
-  http: [],
-  tcp: ["http"],
-  tls: ["http", "tls"],
-  udp: ["http", "tls", "trusted_proxies", "proxy_protocol"],
+  http: ["proxy"],
+  tcp: ["http", "proxy"],
+  tls: ["http", "proxy", "tls"],
+  udp: ["http", "proxy", "tls", "trusted_proxies", "proxy_protocol"],
+  mixed: ["http"],
+  socks5: ["http"],
+  http_proxy: ["http"],
 } as const
 
 /** A protocol of a listener. */
 type Protocol = keyof typeof PROTOCOLS
+
+/** Whether listeners with `protocol` are proxies, whose clients name their destinations. */
+export function isProxy(protocol: Json | undefined): boolean {
+  return (
+    protocol === "mixed" || protocol === "socks5" || protocol === "http_proxy"
+  )
+}
 
 /** The protocol of a listener. Another one takes the settings away that it does not have. */
 function ProtocolSetting({ protocol }: { protocol: Protocol }) {
@@ -55,9 +66,51 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
         { value: "tcp", label: "TCP" },
         { value: "tls", label: t("listeners.tlsPassed") },
         { value: "udp", label: "UDP" },
+        { value: "mixed", label: t("listeners.mixed") },
+        { value: "socks5", label: t("listeners.socks5") },
+        { value: "http_proxy", label: t("listeners.httpProxy") },
       ]}
       onChange={(next) => choose(next as Protocol)}
     />
+  )
+}
+
+/** The settings of a proxy: who may use it, and how far it goes. */
+function ProxySettings() {
+  const { t } = useTranslation()
+  const consumers = useNames("consumers")
+  return (
+    <Group title={t("listeners.proxy")} hint={t("listeners.proxyHint")}>
+      <SwitchSetting
+        path="proxy.auth"
+        label={t("listeners.proxyAuth")}
+        hint={t("listeners.proxyAuthHint")}
+        fallback={true}
+      />
+      <NamesSetting
+        path="proxy.consumers"
+        label={t("listeners.proxyConsumers")}
+        hint={t("listeners.proxyConsumersHint")}
+        names={consumers}
+      />
+      <SwitchSetting
+        path="proxy.private_networks"
+        label={t("listeners.privateNetworks")}
+        hint={t("listeners.privateNetworksHint")}
+      />
+      <TextSetting
+        path="proxy.connect_timeout"
+        label={t("listeners.connectTimeout")}
+        hint={t("listeners.connectTimeoutHint")}
+        placeholder="10s"
+      />
+      <TextSetting
+        path="proxy.idle_timeout"
+        label={t("listeners.idleTimeout")}
+        hint={t("listeners.idleTimeoutHint")}
+        placeholder="10m"
+      />
+    </Group>
   )
 }
 
@@ -88,7 +141,11 @@ export function ListenerForm() {
           path="tls"
           title={t("listeners.tls")}
           hint={t(
-            protocol === "http" ? "listeners.tlsHint" : "listeners.tlsEndHint"
+            protocol === "http"
+              ? "listeners.tlsHint"
+              : has("proxy")
+                ? "listeners.tlsProxyHint"
+                : "listeners.tlsEndHint"
           )}
           initial={{ certificates: [] }}
         >
@@ -153,6 +210,7 @@ export function ListenerForm() {
           )}
         </Section>
       )}
+      {has("proxy") && <ProxySettings />}
       {has("trusted_proxies") && (
         <Group title={t("listeners.proxies")} hint={t("listeners.proxiesHint")}>
           <LinesSetting
