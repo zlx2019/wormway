@@ -430,7 +430,12 @@ async fn speaks_http2_to_upstreams() {
         (200, "sni=- client=false alpn=http/1.1 /h1".to_owned())
     );
     assert_eq!(get(web, "/h2c").await, (200, "h2c /h2c".to_owned()));
-    let requests: Vec<_> = (0..4).map(|_| tokio::spawn(get(web, "/slow"))).collect();
+    let mut requests = Vec::new();
+    for _ in 0..4 {
+        requests.push(tokio::spawn(get(web, "/slow")));
+        // While the ones before are in progress, but not at the same moment.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
     for request in requests {
         let response = request.await.expect("request");
         assert_eq!(response, (200, "h2c /slow".to_owned()));

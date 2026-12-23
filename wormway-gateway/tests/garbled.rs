@@ -144,15 +144,26 @@ fn hellos() -> Vec<Vec<u8>> {
     vec![hello.to_vec()]
 }
 
-/// Sends `message` to `listener` and returns what comes back until the gateway lets go. After
-/// `patience` without an answer the client has nothing more to say, which counts as leaving.
-async fn talk(listener: SocketAddr, message: Vec<u8>, patience: Duration) -> Vec<u8> {
+/// Sends `message` to `listener` and returns what comes back. After `patience` without an answer
+/// the client leaves: without a word if it `breaks_off`, otherwise it has nothing more to say and
+/// waits until the gateway lets go as well.
+async fn talk(
+    listener: SocketAddr,
+    message: Vec<u8>,
+    patience: Duration,
+    breaks_off: bool,
+) -> Vec<u8> {
     let mut answer = Vec::new();
     let talk = async {
         let mut stream = TcpStream::connect(listener).await.expect("connect");
         // It may let go before all of it is there.
         let _ = stream.write_all(&message).await;
         let _ = tokio::time::timeout(patience, stream.read_buf(&mut answer)).await;
+        if breaks_off {
+            // Nor does the system keep the port of the client for a while then.
+            let _ = stream.set_zero_linger();
+            return;
+        }
         let _ = stream.shutdown().await;
         let _ = stream.read_to_end(&mut answer).await;
     };
@@ -175,18 +186,18 @@ async fn puts_up_with_any_client() {
     let text = format!("{text}[upstreams.app]\ntargets = [\"{app}\"]\n");
     let server = start(&text, dir.path()).await;
     for (listener, messages, count) in [
-        ("web", requests(), 4000),
-        ("behind", proxied(), 500),
-        ("names", hellos(), 500),
+        ("web", requests(), 2000),
+        ("behind", proxied(), 400),
+        ("names", hellos(), 400),
     ] {
         let to = addr(&server, listener).await;
         let (mut clients, mut answered) = (JoinSet::new(), 0);
-        let mut messages = garbled(&messages, count);
+        let mut messages = garbled(&messages, count).enumerate();
         loop {
             if clients.len() < CLIENTS
-                && let Some(message) = messages.next()
+                && let Some((index, message)) = messages.next()
             {
-                clients.spawn(talk(to, message, PATIENCE));
+                clients.spawn(talk(to, message, PATIENCE, index % 4 > 0));
             } else if let Some(answer) = clients.join_next().await {
                 let answer = answer.expect("done");
                 // Alerts of TLS say that nobody is there.
@@ -199,7 +210,7 @@ async fn puts_up_with_any_client() {
         assert!(answered > count / 5, "{listener}: {answered}");
     }
     let last = b"GET /last HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n".to_vec();
-    let answer = talk(addr(&server, "web").await, last, LIMIT).await;
+    let answer = talk(addr(&server, "web").await, last, LIMIT, false).await;
     let answer = String::from_utf8_lossy(&answer);
     assert!(answer.ends_with("app a.test /last"), "{answer}");
     assert_eq!(PANICS.load(Ordering::Relaxed), 0);

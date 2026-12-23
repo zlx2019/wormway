@@ -132,23 +132,34 @@ async fn connects_consumers() {
 }
 
 /// A server sees it when a client breaks off, so that it does not take what came for all of it.
+/// Connections that are closed because nothing happens end like any other.
 #[tokio::test]
 async fn tells_servers_when_clients_break_off() {
     let dir = tempfile::tempdir().expect("directory");
-    let server = start(&config("private_networks = true", ""), dir.path(), None).await;
+    let text = config("private_networks = true, idle_timeout = \"1s\"", "");
+    let server = start(&text, dir.path(), None).await;
     let proxy = addr(&server, "socks").await;
     let destination = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let request = by_address(destination.local_addr().expect("address"));
-    let (mut client, reply) = ask(proxy, &request).await;
-    assert_eq!(reply, 0);
-    client.write_all(b"half of it").await.expect("send");
-    let (mut stream, _) = destination.accept().await.expect("accept");
-    assert_eq!(exchange(&mut stream, b"", 10).await, b"half of it");
-    client.set_zero_linger().expect("linger");
-    drop(client);
-    let end = tokio::time::timeout(LIMIT, stream.read(&mut [0])).await;
-    let error = end.expect("in time").expect_err("no end like any other");
-    assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+    for breaks_off in [false, true] {
+        let (mut client, reply) = ask(proxy, &request).await;
+        assert_eq!(reply, 0);
+        client.write_all(b"half of it").await.expect("send");
+        let (mut stream, _) = destination.accept().await.expect("accept");
+        assert_eq!(exchange(&mut stream, b"", 10).await, b"half of it");
+        if breaks_off {
+            client.set_zero_linger().expect("linger");
+            drop(client);
+        }
+        let end = tokio::time::timeout(LIMIT, stream.read(&mut [0])).await;
+        let end = end.expect("in time").map_err(|error| error.kind());
+        let expected = if breaks_off {
+            Err(ErrorKind::ConnectionReset)
+        } else {
+            Ok(0)
+        };
+        assert_eq!(end, expected);
+    }
 }
 
 /// The messages may come in any pieces, all at once with what is for the destination, or byte by

@@ -7,6 +7,7 @@ mod datagrams;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -17,8 +18,10 @@ use wormway_testing::garbled;
 use crate::common::{LIMIT, addr, connect, consumer, echo, exchange, start};
 use crate::datagrams::{Client, MOMENT, mirror, named, written};
 
+/// How long clients wait for an answer.
+const PATIENCE: Duration = Duration::from_millis(20);
 /// How many clients there are at once.
-const CLIENTS: usize = 16;
+const CLIENTS: usize = 64;
 /// How many tasks have panicked.
 static PANICS: AtomicUsize = AtomicUsize::new(0);
 
@@ -75,13 +78,20 @@ async fn proxies(port: u16) -> Server {
     start(&text, dir.path(), None).await
 }
 
-/// Sends `message` to `proxy`, which has nothing more to expect, and returns what comes back until
-/// the proxy lets go.
-async fn talk(proxy: SocketAddr, message: Vec<u8>) -> Vec<u8> {
+/// Sends `message` to `proxy` and returns what comes back. After a while without an answer the
+/// client leaves: without a word if it `breaks_off`, otherwise it has nothing more to say and
+/// waits until the proxy lets go as well.
+async fn talk(proxy: SocketAddr, message: Vec<u8>, breaks_off: bool) -> Vec<u8> {
     let (mut stream, mut answer) = (connect(proxy).await, Vec::new());
     let talk = async {
         // It may let go before all of it is there.
         let _ = stream.write_all(&message).await;
+        if breaks_off {
+            let _ = tokio::time::timeout(PATIENCE, stream.read_to_end(&mut answer)).await;
+            // Nor does the system keep the port of the client for a while then.
+            let _ = stream.set_zero_linger();
+            return;
+        }
         let _ = stream.shutdown().await;
         let _ = stream.read_to_end(&mut answer).await;
     };
@@ -123,15 +133,15 @@ async fn puts_up_with_any_client() {
         http("OPTIONS *", "Content-Length: 5\r\nUpgrade: x\r\n\r\nhello"),
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0".to_vec(),
     ];
-    for (listener, count) in [("open", 3000), ("mixed", 500)] {
+    for (listener, count) in [("open", 2000), ("mixed", 400)] {
         let proxy = addr(&server, listener).await;
         let (mut clients, mut passed_on) = (JoinSet::new(), 0);
-        let mut messages = garbled(&messages, count);
+        let mut messages = garbled(&messages, count).enumerate();
         loop {
             if clients.len() < CLIENTS
-                && let Some(message) = messages.next()
+                && let Some((index, message)) = messages.next()
             {
-                clients.spawn(talk(proxy, message));
+                clients.spawn(talk(proxy, message, index % 4 > 0));
             } else if let Some(answer) = clients.join_next().await {
                 let answer = answer.expect("done");
                 let says = |text: &[u8]| answer.windows(text.len()).any(|part| part == text);

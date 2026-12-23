@@ -409,7 +409,7 @@ mod tests {
                 ("/n/{query.of}/x", "/a?of=%2e%2e%2fsecret", true),
                 ("/n{uri}", "/a/../../secret", true),
                 ("/n{1}", "/a../secret", false),
-                ("/n?of={query.of}", "/a?of=../secret", false),
+                ("/n?of={query.of}", "/a?of=x/../secret", false),
                 ("/n{path}", "/a/../../secret", false),
             ] {
                 let path = Some(path.to_owned());
