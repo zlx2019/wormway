@@ -47,7 +47,7 @@ fn read_trojan(bytes: &[u8], users: &Users) -> Option<(Opening, usize)> {
         trojan::Opening::Other => return Some((Opening::Other, 0)),
         trojan::Opening::More => return None,
     };
-    let Some(account) = users.by_trojan(hash) else {
+    let Some(account) = users.by_hash(hash) else {
         return Some((Opening::Unknown("password"), 0));
     };
     let (asked, length) = match trojan::Request::read(rest) {

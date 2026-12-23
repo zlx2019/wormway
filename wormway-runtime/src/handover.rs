@@ -6,31 +6,39 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
+use tokio::io::DuplexStream;
 use tokio::net::TcpStream;
 use wormway_core::config::Name;
 
 use crate::host::Host;
 use crate::stream::Duplex;
 
-/// What goes over a TCP connection in some form.
-pub trait OverTcp: Duplex + Sync {
-    /// Returns the connection.
-    fn tcp(&self) -> &TcpStream;
-}
-
-impl OverTcp for TcpStream {
-    /// It is the connection itself.
-    fn tcp(&self) -> &TcpStream {
-        self
+/// What a client sends and gets inside of its TLS.
+pub trait Inside: Duplex + Sync {
+    /// Returns the TCP connection that the TLS is on, if it is on one of its own.
+    fn tcp(&self) -> Option<&TcpStream> {
+        None
     }
 }
+
+impl Inside for TcpStream {
+    /// It is the connection itself.
+    fn tcp(&self) -> Option<&TcpStream> {
+        Some(self)
+    }
+}
+
+/// What the client asks for came some other way.
+impl Inside for DuplexStream {}
 
 /// A connection whose TLS has ended at the listener that accepted it.
 pub struct Decrypted {
     /// What is inside the TLS. Nothing of what the client has sent is missing.
-    pub stream: Box<dyn OverTcp>,
+    pub stream: Box<dyn Inside>,
     /// Address of the client, see [`Connection::peer`](crate::Connection::peer).
     pub peer: SocketAddr,
+    /// The address of this machine that it has connected to.
+    pub local: SocketAddr,
     /// What the TLS is like.
     pub tls: TlsFacts,
 }

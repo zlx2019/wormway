@@ -190,6 +190,7 @@ fn hand_over(service: &ProxyService, stream: TlsStream<TcpStream>, read: BytesMu
     let cipher = cipher.and_then(|cipher| cipher.suite().as_str());
     let conn = Decrypted {
         peer: client.address,
+        local: client.local,
         tls: TlsFacts {
             version: version.unwrap_or_default(),
             cipher: cipher.unwrap_or_default(),

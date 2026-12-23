@@ -6,23 +6,18 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
-use std::time::Duration;
 
 use wormway_accounts::Account;
 use wormway_protocols::shadowsocks::ServerSession;
 use wormway_runtime::{DatagramClient, Shutdown, StartedFlow};
 
 use super::PROTOCOL;
-use super::inbox::{Batch, Inbox, Reader};
-use crate::association::{Association, Caller, Sent};
+use crate::association::{Association, Caller, SESSION_IDLE, Sent};
 use crate::datagrams::Datagrams;
+use crate::inbox::{Batch, Inbox, Reader};
 use crate::passage::{Client, Tally};
 use crate::refusal::Refusal;
 use crate::service::ProxyService;
-
-/// The longest silence of a session. The protocol asks for a minute at least, during which a
-/// datagram that is sent again is noticed.
-const IDLE: (Duration, Duration) = (Duration::from_secs(60), Duration::from_secs(120));
 
 thread_local! {
     /// What the sessions of this thread seal answers into.
@@ -69,7 +64,9 @@ fn open(
     };
     let opened = account.map(open).transpose()?;
     let tally = Arc::new(Tally::new(service.clone(), opened));
-    let idle = service.idle_timeout.clamp(IDLE.0, IDLE.1);
+    let idle = service
+        .idle_timeout
+        .clamp(*SESSION_IDLE.start(), *SESSION_IDLE.end());
     let datagrams = Datagrams::new(service, client, PROTOCOL, tally)?;
     let inbox = Arc::new(Inbox::default());
     let (destination, payload) = started.parts.of(first);

@@ -44,7 +44,7 @@ pub use datagram::{
     send_datagram, send_datagram_to,
 };
 pub use engine::{Engine, Staged};
-pub use handover::{Decrypted, Handover, OverTcp, TlsFacts};
+pub use handover::{Decrypted, Handover, Inside, TlsFacts};
 pub use health::{HealthReport, TargetReport, TargetState, UpstreamReport};
 pub use proxy_protocol::{datagram_header, proxy_header};
 pub use quic::{Newcomer, QuicSettings};

@@ -517,6 +517,8 @@ export const en = {
         "A Trojan server, over TLS. Clients show the password of their consumer; to everyone else it looks like the web server chosen below.",
       vless:
         "A VLESS server, over TLS. Clients show the UUID of their consumer; to everyone else it looks like the web server chosen below.",
+      hysteria2:
+        "A Hysteria 2 server, over QUIC, which stays fast where much gets lost on the way. Clients show the password of their consumer; to everyone else it looks like the web server chosen below, over HTTP/3. Firewalls have to let UDP in at these addresses.",
     },
     mixed: "Proxy: SOCKS5 and HTTP",
     socks5: "Proxy: SOCKS5",
@@ -524,10 +526,25 @@ export const en = {
     shadowsocks: "Proxy: Shadowsocks",
     trojan: "Proxy: Trojan",
     vless: "Proxy: VLESS",
+    hysteria2: "Proxy: Hysteria 2",
     fallback: "Web server for everyone else",
     fallbackHint:
       "The HTTP listener that answers whoever does not show a password, as if they had connected there: with its routes, access rules and limits.",
     noFallback: "None: their connections are closed",
+    noFallbackPages: "None: there are no pages (404)",
+    hysteria2Hint: "How fast it sends, and whether anyone can see what it is.",
+    maxSend: "Fastest to each client",
+    maxSendHint:
+      "Per second, such as 25MiB. Clients say how fast they can receive, and get everything at that speed however much gets lost. No limit when empty.",
+    maxReceive: "Fastest from each client",
+    maxReceiveHint:
+      "Per second. Clients are told, and keep to it. No limit when empty.",
+    ignoreSpeed: "Find out the speed",
+    ignoreSpeedHint:
+      "Sends as fast as the way to each client allows, whatever speed that says, which does not press others aside on a line that many share. Clients that say none are served like this anyway.",
+    salamander: "Password that hides it (Salamander)",
+    salamanderHint:
+      "Makes everything look like random bytes, for networks that block QUIC or slow it down. Clients need it besides their own password, and nobody else gets an answer. Not hidden when empty.",
     shadowsocksHint: "How clients encrypt; they need the same settings.",
     method: "Method",
     methodHint:
@@ -573,6 +590,8 @@ export const en = {
       "Clients speak TLS with the proxy itself, with the certificates chosen; HTTP clients may use HTTP/2 then.",
     tlsDisguisedHint:
       "The protocol needs it: it goes inside of a TLS connection like that of any web server, with the certificates chosen.",
+    tlsQuicHint:
+      "The protocol needs it: QUIC encrypts everything, with the certificates chosen.",
     tlsEndHint:
       "Ends TLS here with the certificates chosen; the upstream gets what the connection carries.",
     alpn: "Application protocols",
@@ -684,7 +703,7 @@ export const en = {
     hide: "Hide",
     readable: "Keep the password itself",
     readableHint:
-      "Shadowsocks, Trojan, VLESS and Hysteria2 need it. Whoever can read the configuration can read it too; otherwise Wormway keeps a hash only, of up to 72 bytes.",
+      "Shadowsocks, Trojan and VLESS need it, and clients of Hysteria 2 that show the password without the name. Whoever can read the configuration can read it too; otherwise Wormway keeps a hash only, of up to 72 bytes.",
     savePassword: "Save password",
     uuid: "UUID",
     uuidHint:

@@ -6,14 +6,20 @@
 mod common;
 #[path = "common/log_file.rs"]
 mod log_file;
+#[path = "../../wormway-proxy/tests/common/quic.rs"]
+mod quic;
 #[path = "../../wormway-proxy/tests/common/tls.rs"]
 mod tls;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::http::HeaderMap;
+use axum::routing::get;
 use bytes::Bytes;
+use http::Request;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -23,17 +29,21 @@ use wormway_runtime::Server;
 
 use crate::common::{addr, parse, serve, start_logged};
 use crate::log_file::LogFile;
+use crate::quic::Visitor;
 use crate::tls::{certificate, connect_tls};
 
 /// How long any exchange of a test may take, so that a test that hangs fails instead.
 const LIMIT: Duration = Duration::from_secs(20);
 
-/// A server whose listener `trojan` has `web` answer strangers, and what clients trust.
+/// A server whose listeners `trojan` and `hysteria` have `web` answer strangers, and what clients
+/// trust.
 struct Place {
     /// The server.
     server: Server,
     /// Where the proxy is.
     proxy: SocketAddr,
+    /// Where the one over QUIC is.
+    quic: SocketAddr,
     /// The certificates that clients take.
     roots: RootCertStore,
     /// Its configuration.
@@ -43,7 +53,8 @@ struct Place {
 impl Place {
     /// Starts the server, which writes to `file`, with its certificate in `dir`.
     async fn new(dir: &std::path::Path, file: &LogFile) -> Self {
-        let app = serve(axum::Router::new().fallback(answer)).await;
+        let app = axum::Router::new().route("/framing", get(framing));
+        let app = serve(app.fallback(answer)).await;
         let (certificates, roots) = certificate(dir);
         let text = format!(
             r#"
@@ -51,6 +62,11 @@ impl Place {
             [listeners.trojan]
             listen = ["127.0.0.1:0"]
             protocol = "trojan"
+            tls = {{ certificates = ["site"] }}
+            fallback = "web"
+            [listeners.hysteria]
+            listen = ["127.0.0.1:0"]
+            protocol = "hysteria2"
             tls = {{ certificates = ["site"] }}
             fallback = "web"
             [listeners.web]
@@ -68,6 +84,7 @@ impl Place {
         let server = start_logged(&text, dir, Some(file.log.clone())).await;
         Self {
             proxy: addr(&server, "trojan").await,
+            quic: addr(&server, "hysteria").await,
             server,
             roots,
             text,
@@ -81,10 +98,22 @@ impl Place {
         text.replace("[\"web\"]", "[\"other\"]")
     }
 
+    /// Connects as a browser does over QUIC.
+    async fn visit(&self) -> Visitor {
+        let connecting = Visitor::connect(self.quic, &self.roots, "");
+        connecting.await.expect("connect")
+    }
+
     /// Connects to the proxy as a browser does that offers `alpn`.
     async fn connect(&self, alpn: &[&[u8]]) -> TlsStream<TcpStream> {
         connect_tls(self.proxy, self.roots.clone(), alpn).await
     }
+}
+
+/// Tells what a request says about its body.
+async fn framing(headers: HeaderMap) -> String {
+    let length = headers.contains_key("content-length");
+    format!("{length} {}", headers.contains_key("transfer-encoding"))
 }
 
 /// Tells what the request says about its client, and sends its body back.
@@ -253,4 +282,113 @@ async fn follows_changes() {
     let mut rest = Vec::new();
     let read = tokio::time::timeout(LIMIT, stream.read_to_end(&mut rest)).await;
     assert!(read.is_ok() && rest.is_empty());
+}
+
+/// Returns a request to `path` with this `method`.
+fn request(method: &str, path: &str) -> Request<()> {
+    let request = Request::builder().method(method);
+    let request = request.uri(format!("https://site.test{path}"));
+    request.body(()).expect("a request")
+}
+
+/// Visitors over QUIC get answers as well: many at once on the same connection, with bodies of any
+/// length or without. Whoever shows a wrong password gets what the web server says to that, and may
+/// still sign in with the right one. The log has the requests with the web server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_visitors_over_quic() {
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let place = Place::new(dir.path(), &file).await;
+    let visitor = Arc::new(place.visit().await);
+    let mut exchanges = tokio::task::JoinSet::new();
+    for (count, length) in [0, 1, 300_000].into_iter().cycle().take(15).enumerate() {
+        let visitor = visitor.clone();
+        let body = count.to_string().repeat(length);
+        exchanges.spawn(async move {
+            let method = if length == 0 { "GET" } else { "POST" };
+            let sending = visitor.send(request(method, "/"), body.clone().into());
+            let (response, answer) = sending.await.expect("an answer");
+            assert_eq!(response.status(), 200);
+            assert!(answer == format!("127.0.0.1 https {body}").into_bytes());
+        });
+    }
+    exchanges.join_all().await;
+    // Upstreams see that there is no body, or how long it is if the client says so.
+    let mut told = request("GET", "/framing");
+    let (_, answer) = visitor
+        .send(told.clone(), Bytes::new())
+        .await
+        .expect("send");
+    assert_eq!(answer, b"false false");
+    told.headers_mut().insert("content-length", 4.into());
+    let (_, answer) = visitor.send(told, "body".into()).await.expect("send");
+    assert_eq!(answer, b"true false");
+
+    assert_eq!(visitor.sign_in("mallory", 0).await, Err(200));
+    visitor.sign_in("alice", 0).await.expect("signed in");
+    let lines = file.lines(19).await;
+    let port = visitor.endpoint.local_addr().expect("address").port();
+    let mut own = lines.iter().filter(|line| line["listener"] == "hysteria");
+    assert_eq!(own.next().expect("a line")["status"], 407);
+    assert!(own.next().is_none());
+    for line in lines.iter().filter(|line| line["listener"] == "web") {
+        assert_eq!(
+            (&line["protocol"], &line["tls"]),
+            (&"HTTP/2.0".into(), &"TLSv1.3".into())
+        );
+        assert_eq!(
+            (&line["client_ip"], &line["client_port"]),
+            (&"127.0.0.1".into(), &port.into())
+        );
+    }
+}
+
+/// Visitors over QUIC notice nothing when the web server changes, and get answers without any pages
+/// when it goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follows_changes_over_quic() {
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let place = Place::new(dir.path(), &file).await;
+    let visitor = place.visit().await;
+    let ask = || visitor.send(request("GET", "/"), Bytes::new());
+    assert_eq!(ask().await.expect("an answer").1, b"127.0.0.1 https ");
+    let with = |setting: &str| {
+        let more = format!("protocol = \"http\"\n{setting}");
+        parse(&place.text.replace("protocol = \"http\"", &more))
+    };
+    let changed = AtomicBool::new(false);
+    let change = async {
+        for most in 100..110 {
+            let changed = with(&format!("max_connections = {most}"));
+            place.server.apply(changed).await.expect("apply");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        changed.store(true, Ordering::Relaxed);
+    };
+    let keep_asking = || async {
+        while !changed.load(Ordering::Relaxed) {
+            assert_eq!(ask().await.expect("an answer").1, b"127.0.0.1 https ");
+        }
+    };
+    tokio::join!(change, keep_asking(), keep_asking(), keep_asking());
+    let refuses = with("access = { deny = [\"127.0.0.1\"] }");
+    place.server.apply(refuses).await.expect("apply");
+    // The one before may still answer for a moment.
+    let refused = async { while ask().await.is_ok() {} };
+    tokio::time::timeout(LIMIT, refused).await.expect("in time");
+
+    let without = parse(&place.without_web());
+    place.server.apply(without).await.expect("apply");
+    let place = Place {
+        quic: addr(&place.server, "hysteria").await,
+        ..place
+    };
+    let (response, body) = place
+        .visit()
+        .await
+        .send(request("GET", "/"), Bytes::new())
+        .await
+        .expect("an answer");
+    assert_eq!((response.status().as_u16(), body.len()), (404, 0));
 }

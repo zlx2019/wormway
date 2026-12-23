@@ -251,6 +251,15 @@ impl Account {
         })
     }
 
+    /// Returns what is cancelled when the consumer may not be connected any longer, if it may be
+    /// now: for connections that carry others, each of which has a session of its own.
+    pub fn watch(&self) -> Result<CancellationToken, Refusal> {
+        // Taken before the check, as with sessions.
+        let end = self.end().child_token();
+        self.check(SystemTime::now())?;
+        Ok(end)
+    }
+
     /// Counts `bytes`, whichever way they went.
     pub(crate) fn add(&self, bytes: u64) {
         self.total.fetch_add(bytes, Ordering::Relaxed);

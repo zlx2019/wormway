@@ -18,7 +18,7 @@ const OVERHEAD: usize = 64;
 const MAX_KEPT: usize = 4 * 1024;
 
 /// Datagrams of clients, each known as a `C`, that lie behind each other.
-pub(super) struct Batch<C> {
+pub(crate) struct Batch<C> {
     /// The datagrams.
     bytes: Vec<u8>,
     /// Where each of them ends.
@@ -43,7 +43,7 @@ impl<C> Default for Batch<C> {
 
 impl<C: Clone + PartialEq> Batch<C> {
     /// Holds `parts` of a datagram behind each other, which are not one to take out.
-    pub(super) fn of_parts(parts: [&[u8]; 2]) -> Self {
+    pub(crate) fn of_parts(parts: [&[u8]; 2]) -> Self {
         Self {
             bytes: parts.concat(),
             ..Self::default()
@@ -51,7 +51,7 @@ impl<C: Clone + PartialEq> Batch<C> {
     }
 
     /// Returns this part of its bytes.
-    pub(super) fn part(&self, part: impl RangeBounds<usize>) -> &[u8] {
+    pub(crate) fn part(&self, part: impl RangeBounds<usize>) -> &[u8] {
         let part = (part.start_bound().cloned(), part.end_bound().cloned());
         &self.bytes[part]
     }
@@ -72,7 +72,7 @@ impl<C: Clone + PartialEq> Batch<C> {
     }
 
     /// Returns the next datagram with the place where it starts, and who has sent it.
-    pub(super) fn next(&mut self) -> Option<(usize, &mut [u8], &C)> {
+    pub(crate) fn next(&mut self) -> Option<(usize, &mut [u8], &C)> {
         let number = self.taken;
         let end = *self.ends.get(number)?;
         let start = number.checked_sub(1).map_or(0, |last| self.ends[last]);
@@ -110,7 +110,7 @@ struct Waiting<C> {
 }
 
 /// The inbox of a client.
-pub(super) struct Inbox<C>(Mutex<Waiting<C>>);
+pub(crate) struct Inbox<C>(Mutex<Waiting<C>>);
 
 impl<C> Default for Inbox<C> {
     /// An empty one.
@@ -128,11 +128,16 @@ impl<C> Inbox<C> {
     fn lock(&self) -> MutexGuard<'_, Waiting<C>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Whether the task has ended that takes the datagrams out.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
 }
 
 impl<C: Clone + PartialEq> Inbox<C> {
     /// Leaves a `datagram` from `client` for the task. Returns `false` if that has ended.
-    fn put(&self, client: &C, datagram: &[u8]) -> bool {
+    pub(crate) fn put(&self, client: &C, datagram: &[u8]) -> bool {
         let waker = {
             let mut waiting = self.lock();
             if waiting.closed {
@@ -156,17 +161,17 @@ impl Flow for Inbox<DatagramClient> {
 }
 
 /// The side of an inbox that takes the datagrams out. Nothing more gets in once it is dropped.
-pub(super) struct Reader<C>(Arc<Inbox<C>>);
+pub(crate) struct Reader<C>(Arc<Inbox<C>>);
 
 impl<C: Clone + PartialEq> Reader<C> {
     /// Reads from `inbox`, which has no other reader.
-    pub(super) fn new(inbox: Arc<Inbox<C>>) -> Self {
+    pub(crate) fn new(inbox: Arc<Inbox<C>>) -> Self {
         Self(inbox)
     }
 
     /// Has `batch`, all of which was taken out, hold what has come in since the last time, once
     /// there is something.
-    pub(super) fn poll_batch(&self, cx: &mut Context<'_>, batch: &mut Batch<C>) -> Poll<()> {
+    pub(crate) fn poll_batch(&self, cx: &mut Context<'_>, batch: &mut Batch<C>) -> Poll<()> {
         batch.clear();
         let mut waiting = self.0.lock();
         if waiting.batch.ends.is_empty() {
@@ -181,7 +186,7 @@ impl<C: Clone + PartialEq> Reader<C> {
     }
 
     /// Gives back the room that is needed only when much comes in, there and in `batch`.
-    pub(super) fn shrink(&self, batch: &mut Batch<C>) {
+    pub(crate) fn shrink(&self, batch: &mut Batch<C>) {
         if batch.taken == batch.ends.len() {
             batch.clear();
             batch.shrink();
@@ -240,8 +245,9 @@ mod tests {
         assert!(inbox.put(&3, b"four"));
         assert!(poll(&reader, &mut batch));
         assert_eq!(read(&mut batch), [(b"four".to_vec(), 3)]);
+        assert!(!inbox.is_closed());
         drop(reader);
-        assert!(!inbox.put(&3, b"late"));
+        assert!(inbox.is_closed() && !inbox.put(&3, b"late"));
     }
 
     /// Only so much waits, however long the datagrams are, but any single one gets in. Room for

@@ -14,21 +14,27 @@ use wormway_runtime::{BoxFuture, Engine, Staged};
 /// may use which is another question.
 #[derive(Default)]
 pub(crate) struct Users {
-    /// By the hashes of their passwords, if a listener speaks Trojan.
-    trojan: HashMap<PasswordHash, Arc<Account>>,
+    /// By the hashes of their passwords, if a listener speaks Trojan or Hysteria 2.
+    passwords: HashMap<PasswordHash, Arc<Account>>,
     /// By their UUIDs, or those that stand for their passwords, if a listener speaks VLESS.
-    vless: HashMap<Uuid, Arc<Account>>,
+    uuids: HashMap<Uuid, Arc<Account>>,
 }
 
 impl Users {
     /// Returns the account of the consumer whose password has this `hash`.
-    pub(super) fn by_trojan(&self, hash: &PasswordHash) -> Option<&Arc<Account>> {
-        self.trojan.get(hash)
+    pub(super) fn by_hash(&self, hash: &PasswordHash) -> Option<&Arc<Account>> {
+        self.passwords.get(hash)
+    }
+
+    /// Returns the account of the consumer with this `password`.
+    pub(crate) fn by_password(&self, password: &str) -> Option<&Arc<Account>> {
+        // How long it takes to find out says nothing about it.
+        self.by_hash(&trojan::hash(password))
     }
 
     /// Returns the account of the consumer that has this `uuid`.
     pub(super) fn by_uuid(&self, uuid: &Uuid) -> Option<&Arc<Account>> {
-        self.vless.get(uuid)
+        self.uuids.get(uuid)
     }
 }
 
@@ -53,8 +59,8 @@ impl Engine for Registry {
         let next: Box<dyn Staged> = Box::new(Next {
             target: self.target.clone(),
             accounts: self.accounts.clone(),
-            trojan: speaks(Protocol::Trojan),
-            vless: speaks(Protocol::Vless),
+            passwords: speaks(Protocol::Trojan) || speaks(Protocol::Hysteria2),
+            uuids: speaks(Protocol::Vless),
         });
         Box::pin(async { Ok(next) })
     }
@@ -66,10 +72,10 @@ struct Next {
     target: Arc<ArcSwap<Users>>,
     /// The consumers, those of the next configuration by the time that this commits.
     accounts: Accounts,
-    /// Whether a listener speaks Trojan.
-    trojan: bool,
-    /// Whether one speaks VLESS.
-    vless: bool,
+    /// Whether a listener knows them by their passwords.
+    passwords: bool,
+    /// Whether one knows them by their UUIDs.
+    uuids: bool,
 }
 
 impl Staged for Next {
@@ -79,14 +85,15 @@ impl Staged for Next {
         let mut users = Users::default();
         for known in known.iter() {
             let (account, password) = (&known.account, known.password.as_deref());
-            if self.trojan
+            if self.passwords
                 && let Some(password) = password
             {
-                users.trojan.insert(trojan::hash(password), account.clone());
+                let hash = trojan::hash(password);
+                users.passwords.insert(hash, account.clone());
             }
-            if self.vless
+            if self.uuids
                 && let Some(uuid) = known.uuid.or_else(|| password.map(vless::uuid_of))
-                && let Some(other) = users.vless.insert(uuid, account.clone())
+                && let Some(other) = users.uuids.insert(uuid, account.clone())
             {
                 // Only somebody can do that who gives one of them the UUID of another as a password.
                 tracing::error!(

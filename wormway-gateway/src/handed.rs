@@ -6,6 +6,7 @@ use std::io::{self, IoSlice};
 use std::os::unix::io::AsRawFd;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::SystemTime;
 
@@ -17,18 +18,20 @@ use pingora::protocols::{
     SocketDigest, Ssl, TimingDigest, TransportState, UniqueID, UniqueIDType,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter, Interest, ReadBuf};
-use wormway_runtime::{Decrypted, OverTcp};
-
-use crate::listener;
+use wormway_runtime::{Decrypted, Inside};
 
 /// How many bytes wait for the end of a small answer, so that its header and its body leave in one
 /// record of TLS.
 const WRITE_BUFFER: usize = 4096;
+/// The descriptor of a socket that there is none of.
+const NO_SOCKET: UniqueIDType = -1;
 
 /// A connection from a proxy.
 pub(crate) struct Handed {
     /// What is inside the TLS.
-    stream: BufWriter<Box<dyn OverTcp>>,
+    stream: BufWriter<Box<dyn Inside>>,
+    /// The descriptor of the socket, or a number that no socket has if there is none.
+    id: UniqueIDType,
     /// What Pingora gets to know about the TLS.
     tls: Arc<SslDigest>,
     /// Whether the client speaks HTTP/2.
@@ -42,9 +45,17 @@ pub(crate) struct Handed {
 impl From<Decrypted> for Handed {
     /// Takes the connection as it is.
     fn from(conn: Decrypted) -> Self {
+        /// The last number that a connection without a socket has got.
+        static LAST: AtomicI32 = AtomicI32::new(NO_SOCKET);
+
         let tls = SslDigest::new(conn.tls.cipher, conn.tls.version, None, None, Vec::new());
+        let socket = conn.stream.tcp().map(AsRawFd::as_raw_fd);
+        let digest = SocketDigest::from_raw_fd(socket.unwrap_or(NO_SOCKET));
+        let _ = digest.peer_addr.set(Some(conn.peer.into()));
+        let _ = digest.local_addr.set(Some(conn.local.into()));
         Self {
-            socket: Arc::new(listener::digest(conn.stream.tcp(), conn.peer)),
+            id: socket.unwrap_or_else(|| LAST.fetch_sub(1, Ordering::Relaxed) - 1),
+            socket: Arc::new(digest),
             stream: BufWriter::with_capacity(WRITE_BUFFER, conn.stream),
             tls: Arc::new(tls),
             http2: conn.tls.http2,
@@ -119,7 +130,7 @@ impl Shutdown for Handed {
 impl UniqueID for Handed {
     /// Returns the descriptor of the socket, as Pingora does.
     fn id(&self) -> UniqueIDType {
-        self.stream.get_ref().tcp().as_raw_fd()
+        self.id
     }
 }
 
@@ -161,9 +172,9 @@ impl GetSocketDigest for Handed {
 
 impl GetTransportState for Handed {
     /// Asks the socket whether the client is still there, as Pingora does with its own, without
-    /// waiting or reading.
+    /// waiting or reading. Nothing else can tell.
     fn get_transport_state(&self) -> Option<TransportState> {
-        let tcp = self.stream.get_ref().tcp();
+        let tcp = self.stream.get_ref().tcp()?;
         let ready = pin!(tcp.ready(Interest::READABLE | Interest::ERROR));
         match ready.poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Pending => Some(TransportState::Open),
@@ -196,15 +207,19 @@ mod tests {
         let mut client = TcpStream::connect(local).await.unwrap();
         let (accepted, _) = listener.accept().await.unwrap();
         let peer = "192.0.2.1:5000".parse().unwrap();
+        let tls = TlsFacts {
+            version: "TLSv1_3",
+            cipher: "TLS13_AES_128_GCM_SHA256",
+            http2: true,
+        };
+        let descriptor = accepted.as_raw_fd();
         let mut handed = Handed::from(Decrypted {
             stream: Box::new(accepted),
             peer,
-            tls: TlsFacts {
-                version: "TLSv1_3",
-                cipher: "TLS13_AES_128_GCM_SHA256",
-                http2: true,
-            },
+            local,
+            tls,
         });
+        assert_eq!(handed.id(), descriptor);
         let socket = handed.get_socket_digest().unwrap();
         assert_eq!(socket.peer_addr().and_then(|at| at.as_inet()), Some(&peer));
         assert_eq!(
@@ -230,5 +245,22 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline, "still there");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+
+        // Without a socket, each is still another one.
+        let [one, other] = [(); 2].map(|()| {
+            Handed::from(Decrypted {
+                stream: Box::new(tokio::io::duplex(64).0),
+                peer,
+                local,
+                tls,
+            })
+        });
+        assert!(one.id() < NO_SOCKET && other.id() < NO_SOCKET && one.id() != other.id());
+        assert_eq!(one.get_transport_state(), None);
+        let socket = one.get_socket_digest().unwrap();
+        assert_eq!(
+            socket.local_addr().and_then(|at| at.as_inet()),
+            Some(&local)
+        );
     }
 }

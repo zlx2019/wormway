@@ -12,8 +12,8 @@ use super::{ByteSize, Secret};
 pub struct Hysteria2Settings {
     /// The password of Salamander, which makes everything look like random bytes: for networks that
     /// block QUIC or slow it down. Clients need it besides their own password, and whoever does not
-    /// know it gets no answer at all. Default: none, so that the listener looks like a web server
-    /// that speaks HTTP/3.
+    /// know it gets no answer at all. It has four bytes at least. Default: none, so that the listener
+    /// looks like a web server that speaks HTTP/3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub salamander: Option<Secret>,
     /// The most bytes per second to each client, such as `"25MiB"`. Clients say how fast they can

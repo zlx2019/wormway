@@ -1,12 +1,13 @@
 //! The proxies of Wormway: clients name where they want to go, with SOCKS5, HTTP, Shadowsocks,
-//! Trojan or VLESS, and the rules of the configuration say how they get there.
+//! Trojan, VLESS or Hysteria 2, and the rules of the configuration say how they get there.
 //!
 //! [`Proxy`] serves the listeners with protocol `socks5`, `http_proxy`, `mixed`, `shadowsocks`,
-//! `trojan` and `vless`. A client signs in as a consumer unless the listener has no `auth`, and asks for a
-//! connection to a destination, sends datagrams, or a plain HTTP request for a server. The first of
-//! the rules that match decides which outbound that goes through: straight to the destination, to
-//! another proxy, or nowhere. What goes straight out does not get to destinations that are not on
-//! the internet unless the listener has `private_networks`, whatever names stand for them.
+//! `trojan`, `vless` and `hysteria2`. A client signs in as a consumer unless the listener has no
+//! `auth`, and asks for a connection to a destination, sends datagrams, or a plain HTTP request for
+//! a server. The first of the rules that match decides which outbound that goes through: straight to
+//! the destination, to another proxy, or nowhere. What goes straight out does not get to
+//! destinations that are not on the internet unless the listener has `private_networks`, whatever
+//! names stand for them.
 //!
 //! What clients ask for counts towards the limits of their consumer, and each connection and each
 //! request gets a line in the access log.
@@ -16,6 +17,8 @@ mod datagrams;
 mod disguise;
 mod guard;
 mod http;
+mod hysteria2;
+mod inbox;
 mod passage;
 mod refusal;
 mod rules;
@@ -38,6 +41,7 @@ use wormway_tls::Certificates;
 
 use crate::disguise::{Registry, Users};
 use crate::guard::Guard;
+use crate::hysteria2::Hidden;
 use crate::rules::Ruling;
 use crate::service::{ProxyListeners, Shared};
 use crate::shadowsocks::KeyRing;
@@ -71,6 +75,7 @@ impl Proxy {
                 replays: Replays::default(),
                 users: Arc::new(ArcSwap::from_pointee(Users::default())),
                 handover: Handover::default(),
+                salamanders: Arc::new(ArcSwap::default()),
                 guard: Guard::default(),
                 connections: Connections::default(),
                 access_log: None,
@@ -104,6 +109,10 @@ impl Proxy {
             target: self.shared.users.clone(),
             accounts: self.shared.accounts.clone(),
         });
+        services.add_engine(Hidden {
+            target: self.shared.salamanders.clone(),
+            base: self.shared.certificates.base().to_owned(),
+        });
         let listeners = ProxyListeners(Arc::new(self.shared));
         for protocol in [
             Protocol::Socks5,
@@ -112,6 +121,7 @@ impl Proxy {
             Protocol::Shadowsocks,
             Protocol::Trojan,
             Protocol::Vless,
+            Protocol::Hysteria2,
         ] {
             services.register(protocol, listeners.clone());
         }

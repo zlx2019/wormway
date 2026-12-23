@@ -8,7 +8,7 @@ use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
-use wormway_runtime::OverTcp;
+use wormway_runtime::Inside;
 
 /// A connection that starts with bytes which were read before.
 pub(super) struct Rewound<S> {
@@ -25,10 +25,10 @@ impl<S> Rewound<S> {
     }
 }
 
-impl OverTcp for Rewound<TlsStream<TcpStream>> {
+impl Inside for Rewound<TlsStream<TcpStream>> {
     /// Returns the connection that the TLS is on.
-    fn tcp(&self) -> &TcpStream {
-        self.stream.get_ref().0
+    fn tcp(&self) -> Option<&TcpStream> {
+        Some(self.stream.get_ref().0)
     }
 }
 

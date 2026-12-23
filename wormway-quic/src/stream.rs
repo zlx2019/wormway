@@ -2,10 +2,12 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use quinn::{RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::Notify;
 
 /// What the other side is told about a stream that breaks off. The protocols that are spoken over
 /// these streams have no codes of their own.
@@ -22,6 +24,8 @@ pub struct Stream {
     receive: RecvStream,
     /// Whether everything was sent.
     is_finished: bool,
+    /// Tells that it has broken off.
+    broken: Arc<Notify>,
 }
 
 impl Stream {
@@ -31,6 +35,20 @@ impl Stream {
             send,
             receive,
             is_finished: false,
+            broken: Arc::default(),
+        }
+    }
+
+    /// Waits until everything that was sent has arrived, after the stream is shut down, or until it
+    /// has broken off. Closing the connection before that loses what is still on its way.
+    pub fn delivered(&self) -> impl Future<Output = ()> + Send + Sync + 'static {
+        let (stopped, broken) = (self.send.stopped(), self.broken.clone());
+        async move {
+            tokio::select! {
+                // The other side has everything, wants nothing more, or is gone.
+                _ = stopped => {}
+                () = broken.notified() => {}
+            }
         }
     }
 }
@@ -77,6 +95,7 @@ impl Drop for Stream {
         if !self.is_finished {
             // One that is gone already needs nothing.
             let _ = self.send.reset(BROKEN_OFF.into());
+            self.broken.notify_one();
         }
     }
 }

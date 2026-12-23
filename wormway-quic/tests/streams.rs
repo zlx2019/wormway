@@ -45,16 +45,20 @@ async fn stream() -> (Stream, Stream, Pair) {
 #[tokio::test(start_paused = true)]
 async fn goes_both_ways() {
     let exchange = async {
-        let (mut client, mut server, _pair) = stream().await;
+        let (mut client, mut server, pair) = stream().await;
         client.shutdown().await.unwrap();
         let mut read = Vec::new();
         assert_eq!(server.read_to_end(&mut read).await.unwrap(), 0);
         let sent: Vec<u8> = (0..500_000).map(|at| (at % 251) as u8).collect();
         let answers = async {
+            let delivered = server.delivered();
             server.write_all(&sent).await.unwrap();
             server.shutdown().await.unwrap();
             server.shutdown().await.unwrap();
             drop(server);
+            // Whoever closes the connection now loses nothing.
+            delivered.await;
+            pair.server.close(0_u32.into(), b"");
         };
         let (all, ()) = tokio::join!(client.read_to_end(&mut read), answers);
         all.unwrap();
@@ -69,7 +73,9 @@ async fn goes_both_ways() {
 async fn breaks_off() {
     let exchange = async {
         let (mut client, server, _pair) = stream().await;
+        let delivered = server.delivered();
         drop(server);
+        delivered.await;
         let mut read = Vec::new();
         let broken = client.read_to_end(&mut read).await.unwrap_err();
         assert_eq!(broken.kind(), io::ErrorKind::ConnectionReset);

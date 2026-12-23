@@ -5,6 +5,7 @@
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -23,7 +24,11 @@ use crate::tunnel::USED_UP;
 /// How often an association looks for destinations that have become silent, and whether it is
 /// silent altogether.
 const LOOK_EVERY: Duration = Duration::from_secs(30);
-/// The longest silence of an association that nobody ends, once the listener drains.
+/// The longest silence of an association that nobody ends. Those of Shadowsocks need a minute at
+/// least, during which a datagram that is sent again is noticed.
+pub(crate) const SESSION_IDLE: RangeInclusive<Duration> =
+    Duration::from_secs(60)..=Duration::from_secs(120);
+/// The same once the listener drains.
 const LINGER: Duration = Duration::from_secs(1);
 
 /// A datagram of a client.
@@ -176,7 +181,7 @@ impl Association {
 }
 
 /// Waits until `shutdown` tells that the listener drains, for ever if there is none.
-async fn drained(shutdown: Option<Shutdown>) {
+pub(crate) async fn drained(shutdown: Option<Shutdown>) {
     let Some(mut shutdown) = shutdown else {
         return std::future::pending().await;
     };

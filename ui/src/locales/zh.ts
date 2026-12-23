@@ -477,6 +477,7 @@ export const zh: Messages = {
     tls: "TLS",
     tlsHint: "用所选的证书提供 HTTPS；HTTP/2 在握手时协商。",
     tlsEndHint: "用所选的证书在这里终结 TLS，上游收到解密后的内容。",
+    tlsQuicHint: "这个协议必须有它：QUIC 的内容全部加密，证书如下。",
     tlsDisguisedHint:
       "这个协议必须有它：流量走在 TLS 连接里，和普通网站的一样，证书如下。",
     tlsProxyHint:
@@ -501,6 +502,8 @@ export const zh: Messages = {
         "Trojan 服务端，走 TLS。客户端出示调用方的密码；在其他人看来，它就是下面所选的网站。",
       vless:
         "VLESS 服务端，走 TLS。客户端出示调用方的 UUID；在其他人看来，它就是下面所选的网站。",
+      hysteria2:
+        "Hysteria 2 服务端，走 QUIC，在丢包严重的线路上仍然很快。客户端出示调用方的密码；在其他人看来，它就是下面所选的网站，走 HTTP/3。防火墙需要放行这些地址的 UDP。",
     },
     mixed: "代理：SOCKS5 与 HTTP",
     socks5: "代理：SOCKS5",
@@ -508,10 +511,24 @@ export const zh: Messages = {
     shadowsocks: "代理：Shadowsocks",
     trojan: "代理：Trojan",
     vless: "代理：VLESS",
+    hysteria2: "代理：Hysteria 2",
     fallback: "其他人看到的网站",
     fallbackHint:
       "没有出示密码的连接由这个 HTTP 监听器来回答，和直接连到它一样：用它的路由、访问规则和上限。",
     noFallback: "没有：直接关闭他们的连接",
+    noFallbackPages: "没有：什么页面都找不到（404）",
+    hysteria2Hint: "它发送得多快，以及别人能否看出它是什么。",
+    maxSend: "发给每个客户端的上限",
+    maxSendHint:
+      "每秒多少，如 25MiB。客户端会说明自己能收多快，不管丢多少包都按这个速度发给它；留空则不限。",
+    maxReceive: "从每个客户端接收的上限",
+    maxReceiveHint: "每秒多少。会告诉客户端，由它遵守；留空则不限。",
+    ignoreSpeed: "自行探测速度",
+    ignoreSpeedHint:
+      "不管客户端说自己有多快，都按线路实际能承受的速度发送，这样不会挤占共用线路的其他人。没有说明速度的客户端本来就是这样。",
+    salamander: "混淆密码（Salamander）",
+    salamanderHint:
+      "让所有内容看起来都是随机字节，用于封锁或限速 QUIC 的网络。客户端除自己的密码外还需要它，其他人得不到任何回应；留空则不混淆。",
     shadowsocksHint: "客户端怎么加密，两边的设置要一致。",
     method: "加密方法",
     methodHint:
@@ -643,7 +660,7 @@ export const zh: Messages = {
     hide: "隐藏",
     readable: "保存密码原文",
     readableHint:
-      "Shadowsocks、Trojan、VLESS 和 Hysteria2 需要它。能读到配置的人也能读到它；不勾选则只保存哈希，密码最多 72 字节。",
+      "Shadowsocks、Trojan、VLESS 需要它，Hysteria 2 的客户端只填密码、不填名称时也需要。能读到配置的人也能读到它；不勾选则只保存哈希，密码最多 72 字节。",
     savePassword: "保存密码",
     uuid: "UUID",
     uuidHint:

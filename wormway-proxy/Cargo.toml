@@ -14,6 +14,8 @@ publish.workspace = true
 arc-swap.workspace = true
 base64.workspace = true
 bytes.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
@@ -21,6 +23,7 @@ hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util.workspace = true
 metrics.workspace = true
 nix.workspace = true
+quinn.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-util.workspace = true
@@ -30,6 +33,7 @@ wormway-core.workspace = true
 wormway-dns.workspace = true
 wormway-outbound.workspace = true
 wormway-protocols.workspace = true
+wormway-quic.workspace = true
 wormway-runtime.workspace = true
 wormway-tls.workspace = true
 

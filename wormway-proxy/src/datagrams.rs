@@ -163,7 +163,7 @@ impl Datagrams {
         whole: Arc<Tally>,
     ) -> Result<Self, Refusal> {
         let transport = match service.protocol {
-            Protocol::Shadowsocks => Transport::Udp,
+            Protocol::Shadowsocks | Protocol::Hysteria2 => Transport::Udp,
             // They depend on a connection.
             _ => Transport::Tcp,
         };

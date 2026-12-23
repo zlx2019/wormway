@@ -6,6 +6,7 @@
 //! sends as datagrams goes in those of QUIC, in several pieces if one has no room for it, and what
 //! comes back likewise. They belong to sessions, each of which is like a port of the client.
 
+use std::mem;
 use std::ops::Range;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -302,7 +303,8 @@ impl<'a> Piece<'a> {
         let mut reader = Reader(rest);
         let address = reader.text(MAX_ADDRESS).ok()??;
         // One that is whole may say that it is one of none.
-        (*number == 0 || number < count).then_some(Self {
+        let makes_sense = !address.is_empty() && (*number == 0 || number < count);
+        makes_sense.then_some(Self {
             session: u32::from_be_bytes([*a, *b, *c, *d]),
             packet: u16::from_be_bytes([*high, *low]),
             number: *number,
@@ -351,14 +353,14 @@ pub struct Assembly {
     missing: usize,
     /// The pieces, in the order that they came in.
     arrived: Vec<u8>,
-    /// The same in the right order, if that is another one.
+    /// Room to put them in the right order, if that is another one.
     sorted: Vec<u8>,
 }
 
 impl Assembly {
-    /// Takes in a `piece` of a datagram that has several, and returns what is in the datagram once it
-    /// is whole.
-    pub fn add(&mut self, piece: &Piece<'_>) -> Option<&[u8]> {
+    /// Takes in a `piece` of a datagram that has several. Returns whether the datagram is whole now,
+    /// which [`Assembly::whole`] returns until the next piece.
+    pub fn add(&mut self, piece: &Piece<'_>) -> bool {
         let (number, count) = (usize::from(piece.number), usize::from(piece.count));
         if self.packet != piece.packet || self.pieces.len() != count || self.missing == 0 {
             self.packet = piece.packet;
@@ -369,25 +371,32 @@ impl Assembly {
         }
         let start = self.arrived.len();
         let end = start + piece.payload.len();
-        let place = self.pieces.get_mut(number)?;
-        if place.is_some() || end > MAX_DATAGRAM {
-            return None;
+        let Some(place @ None) = self.pieces.get_mut(number) else {
+            return false;
+        };
+        if end > MAX_DATAGRAM {
+            return false;
         }
         *place = Some(start..end);
         self.arrived.extend_from_slice(piece.payload);
         self.missing -= 1;
         if self.missing > 0 {
-            return None;
+            return false;
         }
         let pieces = self.pieces.iter().flatten();
-        if pieces.clone().is_sorted_by_key(|piece| piece.start) {
-            return Some(&self.arrived);
+        if !pieces.clone().is_sorted_by_key(|piece| piece.start) {
+            self.sorted.clear();
+            for piece in pieces {
+                self.sorted.extend_from_slice(&self.arrived[piece.clone()]);
+            }
+            mem::swap(&mut self.arrived, &mut self.sorted);
         }
-        self.sorted.clear();
-        for piece in pieces {
-            self.sorted.extend_from_slice(&self.arrived[piece.clone()]);
-        }
-        Some(&self.sorted)
+        true
+    }
+
+    /// Returns what is in the datagram that has become whole.
+    pub fn whole(&self) -> &[u8] {
+        &self.arrived
     }
 
     /// Gives back the room that it does not need until the next piece comes.
@@ -596,8 +605,8 @@ mod tests {
         let mut assembly = Assembly::default();
         let mut add = |bytes: &Bytes, packet| {
             let piece = Piece::read(bytes).unwrap();
-            let whole = assembly.add(&Piece { packet, ..piece });
-            whole.map(<[u8]>::to_vec)
+            let is_whole = assembly.add(&Piece { packet, ..piece });
+            is_whole.then(|| assembly.whole().to_vec())
         };
         for order in [[0, 1, 2, 3], [3, 0, 2, 1], [1, 0, 3, 2]] {
             let mut added = order.iter().map(|at| add(&one[*at], 1));
@@ -622,7 +631,7 @@ mod tests {
                 count,
                 ..piece
             };
-            assert_eq!(assembly.add(&piece), None);
+            assert!(!assembly.add(&piece));
         }
     }
 
@@ -650,7 +659,7 @@ mod tests {
             }
         }
         assert!(read.iter().all(|count| *count > 500), "{read:?}");
-        for broken in [&b""[..], &[0; 8], &[0, 0, 0, 1, 0, 0, 2, 2, 1, 1]] {
+        for broken in [&b""[..], &[0; 8], &[0; 9], &[0, 0, 0, 1, 0, 0, 2, 2, 1, 1]] {
             assert_eq!(Piece::read(broken), None, "{broken:?}");
         }
     }

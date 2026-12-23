@@ -114,7 +114,7 @@ max_connections = 16384                  # default with "udp", where it counts f
                                          # protocols have it too, without a limit by default
 
 # Proxies: "socks5", "http_proxy" (CONNECT and plain requests), "mixed", which takes both, and
-# "shadowsocks", "trojan" and "vless", see below.
+# "shadowsocks", "trojan", "vless" and "hysteria2", see below.
 # Clients sign in as one of the consumers below, by its name and its password; consumers names
 # those that may, by default all of them. auth = false lets everyone in who can connect, so it
 # takes loopback addresses or access.allow. private_networks = true lets clients reach addresses
@@ -163,6 +163,24 @@ listen = ["0.0.0.0:9445", "[::]:9445"]
 protocol = "vless"
 tls = { certificates = ["site"] }
 fallback = "web"
+
+# Protocol "hysteria2" goes over QUIC, so firewalls have to let UDP in. It stays fast where much
+# gets lost on the way: clients say how fast they can receive, and get everything at that speed.
+# They show the password of their consumer, or name:password, for which a hash of it is enough.
+# Everyone else gets to the listener in fallback over HTTP/3, or without one to no page at all
+# (404). It looks best at the port of a web server with TLS, whose routes tell browsers about it
+# with response_headers = { set = { "Alt-Svc" = 'h3=":8443"' } }.
+[listeners.hysteria]
+listen = ["0.0.0.0:8443"]
+protocol = "hysteria2"
+tls = { certificates = ["site"] }
+fallback = "websecure"
+# max_send and max_receive limit each client, by default to nothing. ignore_client_bandwidth = true
+# finds out how fast each one is, which does not press others aside. salamander = "password" makes
+# everything look like random bytes, for networks that block QUIC: nobody else gets an answer
+# then, so there is no fallback.
+hysteria2 = { max_send = "100MiB", max_receive = "100MiB", ignore_client_bandwidth = false }
+proxy = { udp = true }                   # as above, but for auth, udp_ports and udp_address
 
 # Where the connections of the proxies go: outbound is "direct", "block" or one of [outbounds].
 # Of the rules that match, the one with the highest priority decides, then the first by name;

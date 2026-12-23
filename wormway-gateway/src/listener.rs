@@ -2,7 +2,6 @@
 //! listeners with TLS their own TLS settings.
 
 use std::any::Any;
-use std::net::SocketAddr;
 use std::os::unix::io::AsRawFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
@@ -20,7 +19,6 @@ use pingora::protocols::{GetSocketDigest, SocketDigest, Stream};
 use pingora::proxy::{HttpProxy, http_proxy};
 use pingora::server::configuration::ServerConf;
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
 use tracing::debug;
 use wormway_accounts::Accounts;
 use wormway_core::config::{Listener, Name};
@@ -259,7 +257,10 @@ async fn read_preface(mut stream: L4Stream, limit: Duration) -> Option<L4Stream>
 
 /// Turns an accepted connection into a Pingora stream that knows the address of its client.
 fn l4_stream(conn: Connection) -> L4Stream {
-    let digest = digest(&conn.stream, conn.peer);
+    // The same digest as Pingora's own listeners set up, so that `client_addr()` works: here it is
+    // the client, who may have come through a proxy.
+    let digest = SocketDigest::from_raw_fd(conn.stream.as_raw_fd());
+    let _ = digest.peer_addr.set(Some(conn.peer.into()));
     let mut stream = L4Stream::from(conn.stream);
     // The write buffer of Pingora's own listeners, so that a small response leaves with its
     // header at once, instead of a write each. Reads stay unbuffered: Pingora reads into
@@ -269,16 +270,10 @@ fn l4_stream(conn: Connection) -> L4Stream {
     stream
 }
 
-/// Returns the same digest as Pingora's own listeners set up, so that `client_addr()` works: here
-/// it is `peer`, who may have come through a proxy.
-pub(crate) fn digest(stream: &TcpStream, peer: SocketAddr) -> SocketDigest {
-    let digest = SocketDigest::from_raw_fd(stream.as_raw_fd());
-    let _ = digest.peer_addr.set(Some(peer.into()));
-    digest
-}
-
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpStream;
+
     use super::*;
 
     /// The first bytes come back for Pingora to read, and a client that sends too few in time

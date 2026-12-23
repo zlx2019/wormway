@@ -976,7 +976,7 @@
               "type": "null"
             }
           ],
-          "description": "The password of Salamander, which makes everything look like random bytes: for networks that\nblock QUIC or slow it down. Clients need it besides their own password, and whoever does not\nknow it gets no answer at all. Default: none, so that the listener looks like a web server\nthat speaks HTTP/3."
+          "description": "The password of Salamander, which makes everything look like random bytes: for networks that\nblock QUIC or slow it down. Clients need it besides their own password, and whoever does not\nknow it gets no answer at all. It has four bytes at least. Default: none, so that the listener\nlooks like a web server that speaks HTTP/3."
         }
       },
       "type": "object"

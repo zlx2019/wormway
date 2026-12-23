@@ -20,8 +20,8 @@ use wormway_dns::Resolver;
 use wormway_outbound::{Addresses, ConnectError, Destination, Kind, Outbound, Trails};
 use wormway_protocols::shadowsocks::Replays;
 use wormway_runtime::{
-    AccessLog, BoxError, BoxFuture, Connection, Connections, DatagramClient, Handover, Service,
-    ServiceFactory, Shutdown, StartedFlow, Stream, keep_alive,
+    AccessLog, BoxError, BoxFuture, Connection, Connections, DatagramClient, Handover, Newcomer,
+    QuicSettings, Service, ServiceFactory, Shutdown, StartedFlow, Stream, keep_alive,
 };
 use wormway_tls::Certificates;
 
@@ -33,7 +33,7 @@ use crate::refusal::Refusal;
 use crate::rules::{Asked, Rules};
 use crate::telemetry::ListenerMetrics;
 use crate::tunnel::Tunnel;
-use crate::{disguise, http, shadowsocks, socks5};
+use crate::{disguise, http, hysteria2, shadowsocks, socks5};
 
 /// How long a client may take to complete the TLS handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,6 +66,8 @@ pub(crate) struct Shared {
     pub(crate) users: Arc<ArcSwap<disguise::Users>>,
     /// Has a real web server answer the others there.
     pub(crate) handover: Handover,
+    /// What hides the listeners that nobody is to know anything of.
+    pub(crate) salamanders: Arc<ArcSwap<hysteria2::Salamanders>>,
     /// Keeps clients on the internet.
     pub(crate) guard: Guard,
     /// The open connections, for the Admin API.
@@ -83,10 +85,13 @@ impl ServiceFactory for ProxyListeners {
     fn create(&self, name: &Name, listener: &Listener) -> Result<Arc<dyn Service>, BoxError> {
         let alpn = match listener.protocol {
             Protocol::Socks5 => &[],
+            Protocol::Hysteria2 => &hysteria2::ALPN[..],
             _ => &ALPN[..],
         };
         let server_config = |tls| self.0.certificates.server_config(name, tls, alpn);
         let tls = listener.tls.as_ref().map(server_config).transpose()?;
+        let hysteria2 = tls.clone().filter(|_| listener.protocol.is_quic());
+        let hysteria2 = hysteria2.map(|tls| hysteria2::Settings::new(&listener.hysteria2, tls));
         let settings = &listener.proxy;
         let consumers = settings.consumers.iter().cloned().collect::<HashSet<_>>();
         Ok(Arc::new(ProxyService {
@@ -104,6 +109,7 @@ impl ServiceFactory for ProxyListeners {
             udp_address: settings.udp_address,
             udp_turn: AtomicU16::new(0),
             fallback: listener.fallback.clone(),
+            hysteria2: hysteria2.transpose()?,
             strangers: self.0.accounts.strangers(name),
             metrics: ListenerMetrics::new(name.clone()),
         }))
@@ -141,6 +147,8 @@ pub(crate) struct ProxyService {
     udp_turn: AtomicU16,
     /// The listener that serves whoever does not know a password, if it looks like a web server.
     pub(crate) fallback: Option<Name>,
+    /// What it needs to speak Hysteria 2.
+    pub(crate) hysteria2: Option<hysteria2::Settings>,
     /// Counts what goes through for clients that do not sign in.
     pub(crate) strangers: Counter,
     /// Its metrics.
@@ -177,6 +185,21 @@ impl Service for ProxyService {
         shutdown: Shutdown,
     ) -> Option<StartedFlow> {
         shadowsocks::start_session(self, &client, first, shutdown)
+    }
+
+    /// Returns how clients that speak Hysteria 2 are answered, and what hides all that.
+    fn quic(&self) -> Option<QuicSettings> {
+        let salamanders = self.shared.salamanders.load();
+        Some(QuicSettings {
+            server: self.hysteria2.as_ref()?.server(),
+            salamander: salamanders.get(&self.listener).cloned(),
+        })
+    }
+
+    /// Serves a client that speaks Hysteria 2 until it is gone. While the listener drains, it can go
+    /// on until nothing is under way for a moment.
+    fn serve_quic(self: Arc<Self>, client: Newcomer, shutdown: Shutdown) -> BoxFuture<'static> {
+        Box::pin(hysteria2::serve(self, client, shutdown))
     }
 }
 
@@ -240,7 +263,7 @@ impl ProxyService {
 
     /// Notes that the connection of `client` is closed because of `refusal`, before it is clear
     /// what it wants.
-    fn close(&self, client: &Client, refusal: Refusal) {
+    pub(crate) fn close(&self, client: &Client, refusal: Refusal) {
         self.metrics.record(None, refusal.status);
         tracing::debug!(
             listener = %self.listener, client = %client.address,
@@ -391,7 +414,11 @@ impl ProxyService {
             .await;
         passage.rule = found.rule;
         let outbound = passage.outbound.insert(found.outbound);
-        let trail = passage.client.trail(&self.shared.trails, Transport::Tcp);
+        let transport = match self.protocol {
+            Protocol::Hysteria2 => Transport::Udp,
+            _ => Transport::Tcp,
+        };
+        let trail = passage.client.trail(&self.shared.trails, transport);
         let addresses = found.addresses?;
         let connected = outbound.connect(destination, &addresses, &trail).await?;
         passage.target = Some(connected.peer);

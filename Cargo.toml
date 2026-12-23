@@ -51,6 +51,9 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 fastrand = "2.5.0"
 getrandom = "0.4.3"
 h2 = "0.4.20"
+# HTTP/3, over which the clients of Hysteria 2 sign in, and which it looks like to everyone else.
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 # Looks up the names of the destinations of the proxies, over TLS and HTTPS as well.
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["https-aws-lc-rs", "system-config", "tls-aws-lc-rs", "tokio"] }
 # The HTTP types of Pingora, for headers parsed once and reused by every request.

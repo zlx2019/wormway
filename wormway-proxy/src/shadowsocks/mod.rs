@@ -2,7 +2,6 @@
 //! where they want to go in the first bytes, so there is nothing to tell them, not even why they
 //! do not get there.
 
-mod inbox;
 mod server;
 mod session;
 

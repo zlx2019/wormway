@@ -602,7 +602,7 @@ mod tests {
     }
 
     /// Consumers that are turned off or have expired are not let in, whatever they show, and
-    /// their sessions end; those that stay keep theirs.
+    /// their sessions end, as do connections that carry some; those that stay keep theirs.
     #[tokio::test]
     async fn ends_sessions_of_consumers_that_leave() {
         let accounts = Accounts::new("");
@@ -620,6 +620,8 @@ mod tests {
         apply(&accounts, &all("")).await;
         let session = |name: &str| accounts.find(name).unwrap().open(&web()).unwrap();
         let sessions = ["off", "past", "gone", "stays"].map(session);
+        let watch = |session: &Session| session.account().watch().unwrap();
+        let watches = sessions.each_ref().map(watch);
         let next = [
             consumer("off", "enabled = false"),
             consumer("past", "expires_at = 2020-01-01T00:00:00Z"),
@@ -632,13 +634,16 @@ mod tests {
         }
         let still = tokio::time::timeout(Duration::from_millis(50), sessions[3].ended()).await;
         assert!(still.is_err());
+        let over = watches.each_ref().map(|watch| watch.is_cancelled());
+        assert_eq!(over, [true, true, true, false]);
         for (user, refusal) in [("off", Refusal::TurnedOff), ("past", Refusal::Expired)] {
             assert_eq!(
                 name(accounts.sign_in(user, b"secret", HERE).await),
                 Err(refusal)
             );
-            let refused = accounts.find(user).unwrap().open(&web()).err();
-            assert_eq!(refused, Some(refusal));
+            let account = accounts.find(user).unwrap();
+            assert_eq!(account.open(&web()).err(), Some(refusal));
+            assert_eq!(account.watch().err(), Some(refusal));
         }
         // Nobody comes back through what was found before.
         let refused = sessions[2].account().open(&web()).err();

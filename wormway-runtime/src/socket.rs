@@ -312,12 +312,10 @@ impl Socket {
         Arc::ptr_eq(&self.target.load(), host)
     }
 
-    /// Has new connections go to `host` from now on, the one of listener `owner`.
+    /// Has new connections go to `host` from now on, the one of listener `owner`. What the service
+    /// needs of a socket for QUIC may have changed also if it is the same one as before.
     pub(crate) fn lead_to(&mut self, owner: Name, host: Arc<Host>) {
         self.owner = owner;
-        if self.leads_to(&host) {
-            return;
-        }
         if let Some(entrance) = &self.entrance {
             entrance.serve(&host);
         }

@@ -75,6 +75,7 @@ impl Service for Passer {
         Box::pin(async move {
             let decrypted = Decrypted {
                 peer: conn.peer,
+                local: conn.stream.local_addr().expect("local address"),
                 tls: TlsFacts {
                     version: "TLSv1_3",
                     cipher: "TLS13_AES_128_GCM_SHA256",

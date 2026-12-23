@@ -21,28 +21,30 @@ import { randomKey } from "@/components/password"
 import { FieldGroup } from "@/components/ui/field"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import type { Json, JsonObject } from "@/lib/api"
-import { isObject, setIn, without } from "@/lib/draft"
+import { getIn, isObject, setIn, without } from "@/lib/draft"
 
 /** The protocols of listeners, and the settings that each one does not have. */
 const PROTOCOLS = {
-  http: ["proxy", "shadowsocks", "fallback"],
-  tcp: ["http", "proxy", "shadowsocks", "fallback"],
-  tls: ["http", "proxy", "shadowsocks", "fallback", "tls"],
+  http: ["proxy", "shadowsocks", "hysteria2", "fallback"],
+  tcp: ["http", "proxy", "shadowsocks", "hysteria2", "fallback"],
+  tls: ["http", "proxy", "shadowsocks", "hysteria2", "fallback", "tls"],
   udp: [
     "http",
     "proxy",
     "shadowsocks",
+    "hysteria2",
     "fallback",
     "tls",
     "trusted_proxies",
     "proxy_protocol",
   ],
-  mixed: ["http", "shadowsocks", "fallback"],
-  socks5: ["http", "shadowsocks", "fallback"],
-  http_proxy: ["http", "shadowsocks", "fallback"],
-  shadowsocks: ["http", "fallback", "tls"],
-  trojan: ["http", "shadowsocks"],
-  vless: ["http", "shadowsocks"],
+  mixed: ["http", "shadowsocks", "hysteria2", "fallback"],
+  socks5: ["http", "shadowsocks", "hysteria2", "fallback"],
+  http_proxy: ["http", "shadowsocks", "hysteria2", "fallback"],
+  shadowsocks: ["http", "hysteria2", "fallback", "tls"],
+  trojan: ["http", "shadowsocks", "hysteria2"],
+  vless: ["http", "shadowsocks", "hysteria2"],
+  hysteria2: ["http", "shadowsocks", "trusted_proxies", "proxy_protocol"],
 } as const
 
 /** A protocol of a listener. */
@@ -62,7 +64,9 @@ export function isProxy(protocol: Json | undefined): boolean {
 /** Whether listeners with `protocol` look like a web server to those who do not know a
  * password. */
 function isDisguised(protocol: Json | undefined): boolean {
-  return protocol === "trojan" || protocol === "vless"
+  return (
+    protocol === "trojan" || protocol === "vless" || protocol === "hysteria2"
+  )
 }
 
 /** The methods of Shadowsocks, with the bytes that the key of the listener has; the older ones
@@ -121,6 +125,7 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
         { value: "shadowsocks", label: t("listeners.shadowsocks") },
         { value: "trojan", label: t("listeners.trojan") },
         { value: "vless", label: t("listeners.vless") },
+        { value: "hysteria2", label: t("listeners.hysteria2") },
       ]}
       onChange={(next) => choose(next as Protocol)}
     />
@@ -172,9 +177,44 @@ function ShadowsocksSettings() {
   )
 }
 
+/** How fast a listener with Hysteria 2 sends, and whether anyone can see what it is. */
+function Hysteria2Settings() {
+  const { t } = useTranslation()
+  return (
+    <Group title="Hysteria 2" hint={t("listeners.hysteria2Hint")}>
+      <TextSetting
+        path="hysteria2.max_send"
+        label={t("listeners.maxSend")}
+        hint={t("listeners.maxSendHint")}
+        placeholder="25MiB"
+      />
+      <TextSetting
+        path="hysteria2.max_receive"
+        label={t("listeners.maxReceive")}
+        hint={t("listeners.maxReceiveHint")}
+        placeholder="25MiB"
+      />
+      <SwitchSetting
+        path="hysteria2.ignore_client_bandwidth"
+        label={t("listeners.ignoreSpeed")}
+        hint={t("listeners.ignoreSpeedHint")}
+      />
+      <SecretSetting
+        path="hysteria2.salamander"
+        label={t("listeners.salamander")}
+        hint={t("listeners.salamanderHint")}
+        variable="SALAMANDER_PASSWORD"
+        file="secrets/salamander.txt"
+        generate={() => randomKey(16)}
+      />
+    </Group>
+  )
+}
+
 /** The listener that answers whoever is no client of the proxy, one of those that speak HTTP. */
 function FallbackSetting() {
   const { t } = useTranslation()
+  const { draft } = useDraft()
   const listeners = useEntities("listeners")
   const names = Object.keys(listeners).filter(
     (name) => listeners[name]?.protocol === "http"
@@ -185,9 +225,30 @@ function FallbackSetting() {
       label={t("listeners.fallback")}
       hint={t("listeners.fallbackHint")}
       options={names.sort().map((name) => ({ value: name, label: name }))}
-      fallback={t("listeners.noFallback")}
+      fallback={t(
+        draft.protocol === "hysteria2"
+          ? "listeners.noFallbackPages"
+          : "listeners.noFallback"
+      )}
     />
   )
+}
+
+/** The text that says what TLS is for with `protocol`. */
+function tlsHint(protocol: Protocol) {
+  switch (protocol) {
+    case "http":
+      return "listeners.tlsHint"
+    case "trojan":
+    case "vless":
+      return "listeners.tlsDisguisedHint"
+    case "hysteria2":
+      return "listeners.tlsQuicHint"
+    default:
+      return isProxy(protocol)
+        ? "listeners.tlsProxyHint"
+        : "listeners.tlsEndHint"
+  }
 }
 
 /** The text that says how datagrams come in with `protocol`. */
@@ -197,6 +258,7 @@ function udpHint(protocol: Protocol) {
       return "listeners.udpHereHint"
     case "trojan":
     case "vless":
+    case "hysteria2":
       return "listeners.udpInsideHint"
     default:
       return "listeners.udpHint"
@@ -287,6 +349,8 @@ export function ListenerForm() {
   /** Whether listeners of this protocol have `setting`. */
   const has = (setting: string) =>
     !(PROTOCOLS[protocol] as readonly string[]).includes(setting)
+  /** Whether nobody else gets an answer, whom a web server could give one. */
+  const hides = getIn(draft, "hysteria2.salamander") !== undefined
   return (
     <FieldGroup>
       <LinesSetting
@@ -301,15 +365,7 @@ export function ListenerForm() {
         <Section
           path="tls"
           title={t("listeners.tls")}
-          hint={t(
-            protocol === "http"
-              ? "listeners.tlsHint"
-              : isDisguised(protocol)
-                ? "listeners.tlsDisguisedHint"
-                : has("proxy")
-                  ? "listeners.tlsProxyHint"
-                  : "listeners.tlsEndHint"
-          )}
+          hint={t(tlsHint(protocol))}
           initial={{ certificates: [] }}
         >
           <RowsSetting
@@ -374,7 +430,10 @@ export function ListenerForm() {
         </Section>
       )}
       {has("shadowsocks") && <ShadowsocksSettings />}
-      {has("fallback") && <FallbackSetting />}
+      {has("hysteria2") && <Hysteria2Settings />}
+      {has("fallback") && (!hides || draft.fallback !== undefined) && (
+        <FallbackSetting />
+      )}
       {has("proxy") && <ProxySettings protocol={protocol} />}
       {has("trusted_proxies") && (
         <Group title={t("listeners.proxies")} hint={t("listeners.proxiesHint")}>
