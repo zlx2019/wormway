@@ -195,12 +195,6 @@ async fn tells_why_there_is_no_connection() {
             501,
             "does not support",
         ),
-        (
-            by_name(3, "site.test", echo.port()),
-            7,
-            501,
-            "does not support",
-        ),
         (unknown_address.to_vec(), 8, 400, "unknown kind of address"),
     ] {
         let (mut stream, got) = ask(proxy, &request).await;

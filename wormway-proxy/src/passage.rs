@@ -9,12 +9,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use http::Method;
 use wormway_accounts::{Account, Session};
-use wormway_core::config::Name;
+use wormway_core::config::{Name, Transport};
 use wormway_runtime::{Counted, Direction, Endpoint, Meter, Pass, Record};
 
 use crate::destination::{Destination, Host};
 use crate::refusal::Refusal;
-use crate::rules::Outbound;
+use crate::rules::{Asked, Outbound};
 use crate::service::ProxyService;
 
 /// A client of a proxy.
@@ -24,13 +24,37 @@ pub(crate) struct Client {
     pub(crate) address: SocketAddr,
     /// The trusted proxy that told it.
     pub(crate) proxy: Option<IpAddr>,
+    /// The address of this machine that it has connected to.
+    pub(crate) local: IpAddr,
     /// The version of the TLS that it speaks with this proxy.
     pub(crate) tls: Option<&'static str>,
 }
 
-/// One thing that a client asked for: a connection to a destination, or a plain HTTP request. It
-/// is counted and gets its line in the access log when it is dropped, which is also how the
-/// runtime cuts it at the shutdown timeout.
+/// What a client asked for.
+#[derive(Clone, Debug)]
+pub(crate) enum Wish {
+    /// A connection to its destination.
+    Connection,
+    /// To send datagrams there.
+    Datagrams,
+    /// A plain HTTP request with this method.
+    Request(Method),
+}
+
+impl Wish {
+    /// Returns what the access log has for it in place of a method.
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Connection => "CONNECT",
+            Self::Datagrams => "UDP",
+            Self::Request(method) => method.as_str(),
+        }
+    }
+}
+
+/// One thing that a client asked for: a connection to a destination, to send datagrams there, or a
+/// plain HTTP request. It is counted and gets its line in the access log when it is dropped, which
+/// is also how the runtime cuts it at the shutdown timeout.
 pub(crate) struct Passage {
     /// The proxy.
     service: Arc<ProxyService>,
@@ -40,8 +64,8 @@ pub(crate) struct Passage {
     started: Instant,
     /// The protocol that it asked with.
     protocol: &'static str,
-    /// The method of a request; `CONNECT` for connections, whatever the protocol.
-    pub(crate) method: Method,
+    /// What it asked for.
+    pub(crate) wish: Wish,
     /// Where it wants to go: the destination of a connection, the URL of a request.
     pub(crate) uri: Option<String>,
     /// The host of the destination.
@@ -66,6 +90,8 @@ pub(crate) struct Passage {
     pub(crate) status: u16,
     /// Why it failed or ended early.
     pub(crate) error: Option<Cow<'static, str>>,
+    /// Whether it counts for nothing, because others stand for it.
+    withdrawn: bool,
 }
 
 /// What the access log keeps of the headers of a request and of its answer.
@@ -91,7 +117,7 @@ impl Passage {
             client,
             started: Instant::now(),
             protocol,
-            method: Method::CONNECT,
+            wish: Wish::Connection,
             uri: None,
             host: None,
             headers: LoggedHeaders::default(),
@@ -104,7 +130,13 @@ impl Passage {
             before: (0, 0),
             status: left.status,
             error: Some(left.into_error()),
+            withdrawn: false,
         }
+    }
+
+    /// Ends it without counting it or writing a line: others stand for it.
+    pub(crate) fn withdraw(mut self) {
+        self.withdrawn = true;
     }
 
     /// Returns how long it may be silent.
@@ -124,6 +156,22 @@ impl Passage {
         self.uri.get_or_insert_with(|| destination.to_string());
     }
 
+    /// Returns what the rules go by for a connection to `destination` that came in on
+    /// `listener`.
+    pub(crate) fn asks<'a>(
+        &'a self,
+        listener: &'a Name,
+        destination: &'a Destination,
+    ) -> Asked<'a> {
+        Asked {
+            listener,
+            consumer: self.consumer.as_ref(),
+            client: self.client.address.ip(),
+            destination,
+            transport: Transport::Tcp,
+        }
+    }
+
     /// Notes that it was refused.
     pub(crate) fn refuse(&mut self, refusal: Refusal) {
         self.status = refusal.status;
@@ -134,19 +182,23 @@ impl Passage {
     /// clients have to say who they are.
     pub(crate) fn count(&mut self, account: Option<&Arc<Account>>) -> Result<Arc<Tally>, Refusal> {
         let session = account.map(|account| account.open()).transpose()?;
-        let tally = Arc::new(Tally {
-            service: self.service.clone(),
-            session,
-            counted: Counted::default(),
-        });
+        Ok(self.count_for(session.map(Arc::new)))
+    }
+
+    /// Starts to count what goes through as part of `session`.
+    pub(crate) fn count_for(&mut self, session: Option<Arc<Session>>) -> Arc<Tally> {
+        let tally = Arc::new(Tally::new(self.service.clone(), session));
         self.before = (0, 0);
-        Ok(self.tally.insert(tally).clone())
+        self.tally.insert(tally).clone()
     }
 }
 
 impl Drop for Passage {
     /// Counts it and writes its line.
     fn drop(&mut self) {
+        if self.withdrawn {
+            return;
+        }
         let outbound = self.outbound.as_ref().map(|outbound| &outbound.name);
         self.service.metrics.record(outbound, self.status);
         let Some(access_log) = &self.service.shared.access_log else {
@@ -159,7 +211,7 @@ impl Drop for Passage {
             client_ip: Some(self.client.address.ip()),
             client_port: Some(self.client.address.port()),
             proxy_ip: self.client.proxy,
-            method: Some(self.method.to_string()),
+            method: Some(self.wish.as_str().to_owned()),
             host: self.host.take(),
             uri: self.uri.take(),
             protocol: self.protocol,
@@ -188,18 +240,32 @@ impl Drop for Passage {
     }
 }
 
-/// Counts the bytes of a connection to a destination: for the access log, for the metrics of the
-/// listener, and for the consumer, whose limits hold for it.
+/// Counts the bytes of a connection to a destination, or of the datagrams that go there: for the
+/// access log, for the metrics of the listener, and for the consumer, whose limits hold for it.
 pub(crate) struct Tally {
     /// The proxy.
     service: Arc<ProxyService>,
     /// The connection of the consumer.
-    session: Option<Session>,
+    session: Option<Arc<Session>>,
     /// The bytes that went each way.
     counted: Counted,
 }
 
 impl Tally {
+    /// Counts for `service`, and for the consumer with `session`.
+    pub(crate) fn new(service: Arc<ProxyService>, session: Option<Arc<Session>>) -> Self {
+        Self {
+            service,
+            session,
+            counted: Counted::default(),
+        }
+    }
+
+    /// Returns the connection of the consumer, for others that belong to it.
+    pub(crate) fn session(&self) -> Option<Arc<Session>> {
+        self.session.clone()
+    }
+
     /// Returns the bytes from the client and those to it so far.
     pub(crate) fn passed(&self) -> (u64, u64) {
         (self.counted.up(), self.counted.down())

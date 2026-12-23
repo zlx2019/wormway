@@ -10,6 +10,9 @@
 //! What clients ask for counts towards the limits of their consumer, and each connection and each
 //! request gets a line in the access log.
 
+mod address;
+mod association;
+mod datagrams;
 mod destination;
 mod dial;
 mod guard;

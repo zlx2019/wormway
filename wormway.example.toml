@@ -119,18 +119,22 @@ max_connections = 16384                  # default with "udp", where it counts f
 # takes loopback addresses or access.allow. private_networks = true lets clients reach addresses
 # that are not on the internet as well, such as those of this machine and its network. With tls,
 # clients speak HTTPS to the proxy, over HTTP/2 or HTTP/1.1.
+# With SOCKS5, clients send datagrams too, unless udp = false: each one to a UDP port of its own,
+# one of udp_ports, which firewalls have to let in, or any free one without it. Clients are told
+# to send them to the address that they have connected to, or to udp_address.
 [listeners.proxy]
 listen = ["0.0.0.0:1080"]
 protocol = "mixed"
-proxy = { auth = true, consumers = ["alice"], private_networks = false, connect_timeout = "10s", idle_timeout = "10m" }
+proxy = { auth = true, consumers = ["alice"], private_networks = false, connect_timeout = "10s", idle_timeout = "10m", udp = true, udp_ports = "40000-40999" }
 
 # Where the connections of the proxies go: outbound is "direct" or "block". Of the rules that
 # match, the one with the highest priority decides, then the first by name; without any,
 # connections go straight to their destination. Every condition set has to hold: domains stand
-# for the names below them too, unless they are exact, and ips have names looked up first.
+# for the names below them too, unless they are exact, ips have names looked up first, and
+# transports are "tcp" for connections and "udp" for datagrams.
 [rules.no-mail]
 priority = 10                            # default 0
-match = { ports = [25, "465-587"], domains = ["example.com", { exact = "mail.example.org" }, { regex = "^smtp[0-9]*\\." }], ips = ["198.51.100.0/24"], listeners = ["proxy"], consumers = ["alice"], client_ips = ["0.0.0.0/0"] }
+match = { ports = [25, "465-587"], domains = ["example.com", { exact = "mail.example.org" }, { regex = "^smtp[0-9]*\\." }], ips = ["198.51.100.0/24"], transports = ["tcp"], listeners = ["proxy"], consumers = ["alice"], client_ips = ["0.0.0.0/0"] }
 outbound = "block"
 
 # Requests go to the matching route with the highest priority; among equal ones, the most

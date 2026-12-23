@@ -91,6 +91,44 @@ pub fn send_datagram(socket: &UdpSocket, header: &[u8], datagram: &[u8]) -> io::
     .map(drop)
 }
 
+/// Sends `datagram` to `to` over `socket`, without waiting, see [`send_datagram`].
+pub fn send_datagram_to(socket: &UdpSocket, datagram: &[u8], to: SocketAddr) -> io::Result<()> {
+    SockRef::from(socket)
+        .send_to(datagram, &to.into())
+        .map(drop)
+}
+
+/// Has `socket` take datagrams from `peer` only from now on, and send there. What had come in from
+/// others before is still received.
+pub fn connect_datagrams(socket: &UdpSocket, peer: SocketAddr) -> io::Result<()> {
+    SockRef::from(socket).connect(&peer.into())
+}
+
+/// Opens a socket for datagrams at `addr` with room for bursts of them. One for IPv6 takes
+/// nothing else.
+pub fn bind_datagrams(addr: SocketAddr) -> io::Result<UdpSocket> {
+    UdpSocket::from_std(bind(addr, |_| Ok(()))?)
+}
+
+/// Opens a socket for datagrams at `addr`, see [`bind_datagrams`], after `prepare` has set what
+/// it needs besides.
+fn bind(
+    addr: SocketAddr,
+    prepare: impl FnOnce(&Socket) -> io::Result<()>,
+) -> io::Result<std::net::UdpSocket> {
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    // The system gives less where it is told to.
+    let _ = socket.set_recv_buffer_size(BUFFER);
+    let _ = socket.set_send_buffer_size(BUFFER);
+    prepare(&socket)?;
+    socket.bind(&addr.into())?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
 /// The socket of a UDP listener.
 pub(crate) struct DatagramSocket {
     /// The socket.
@@ -103,31 +141,24 @@ impl DatagramSocket {
     /// Opens a socket bound to `addr`, which shares it with others if `shared`. IPv6 sockets take
     /// IPv6 datagrams only, so that the same port can listen on IPv4 too.
     pub(crate) fn open(addr: SocketAddr, shared: bool) -> io::Result<std::net::UdpSocket> {
-        let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
-        if addr.is_ipv6() {
-            socket.set_only_v6(true)?;
-        }
-        #[cfg(target_os = "linux")]
-        if shared {
-            socket.set_reuse_port(true)?;
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = shared;
-        // The system gives less where it is told to.
-        let _ = socket.set_recv_buffer_size(BUFFER);
-        let _ = socket.set_send_buffer_size(BUFFER);
-        // A socket for every address of the machine has to learn which one each datagram was
-        // sent to, or answers would leave from another one, which clients do not take.
-        if addr.ip().is_unspecified() {
-            if addr.is_ipv4() {
-                setsockopt(&socket, sockopt::Ipv4PacketInfo, &true)?;
-            } else {
-                setsockopt(&socket, sockopt::Ipv6RecvPacketInfo, &true)?;
+        bind(addr, |socket| {
+            #[cfg(target_os = "linux")]
+            if shared {
+                socket.set_reuse_port(true)?;
             }
-        }
-        socket.bind(&addr.into())?;
-        socket.set_nonblocking(true)?;
-        Ok(socket.into())
+            #[cfg(not(target_os = "linux"))]
+            let _ = shared;
+            // A socket for every address of the machine has to learn which one each datagram was
+            // sent to, or answers would leave from another one, which clients do not take.
+            if addr.ip().is_unspecified() {
+                if addr.is_ipv4() {
+                    setsockopt(socket, sockopt::Ipv4PacketInfo, &true)?;
+                } else {
+                    setsockopt(socket, sockopt::Ipv6RecvPacketInfo, &true)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Registers `socket` with the current runtime.

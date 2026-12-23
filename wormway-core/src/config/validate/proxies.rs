@@ -1,6 +1,6 @@
 //! Rules of the listeners that are proxies, and of the rules for where their connections go.
 
-use super::super::{Config, Issue, Listener, Name, Rule};
+use super::super::{Config, Issue, Listener, Name, Protocol, Rule};
 use super::check_timeouts;
 
 /// Listener `name` has settings of a proxy only if it is one, which has none for HTTP, lets in
@@ -31,6 +31,23 @@ pub(super) fn check_listener(
         ],
         issues,
     );
+    let datagrams = [
+        ("udp", proxy.udp.is_some()),
+        ("udp_ports", proxy.udp_ports.is_some()),
+        ("udp_address", proxy.udp_address.is_some()),
+    ];
+    for (field, set) in datagrams {
+        let problem = if listener.protocol == Protocol::HttpProxy {
+            "only for protocols \"socks5\" and \"mixed\": HTTP has no datagrams"
+        } else if field != "udp" && !proxy.udp(listener.tls.is_some()) {
+            "needs udp, which is off"
+        } else {
+            continue;
+        };
+        if set {
+            issues.push(Issue::new(at(&format!("proxy.{field}")), problem));
+        }
+    }
     if proxy.auth() {
         for (i, consumer) in proxy.consumers.iter().enumerate() {
             let problem = match config.consumers.get(consumer) {
@@ -118,6 +135,7 @@ mod tests {
             trusted_proxies = ["10.0.0.0/8"]
             proxy_protocol = true
             max_connections = 1000
+            proxy = {{ udp_ports = "40000-40999", udp_address = "203.0.113.5" }}
             [listeners.few]
             listen = ["0.0.0.0:8443"]
             protocol = "http_proxy"
@@ -127,6 +145,11 @@ mod tests {
             listen = ["127.0.0.1:1081", "[::1]:1081"]
             protocol = "socks5"
             proxy = {{ auth = false }}
+            [listeners.secure]
+            listen = ["0.0.0.0:1443"]
+            protocol = "socks5"
+            tls = {{ certificates = ["site"] }}
+            proxy = {{ udp = true, udp_ports = 40000 }}
             [listeners.office]
             listen = ["0.0.0.0:1082"]
             protocol = "socks5"
@@ -160,6 +183,14 @@ mod tests {
             listen = ["127.0.0.1:1083"]
             protocol = "http"
             proxy = {{ private_networks = true }}
+            [listeners.d-http]
+            listen = ["127.0.0.1:1084"]
+            protocol = "http_proxy"
+            proxy = {{ udp = false }}
+            [listeners.e-off]
+            listen = ["127.0.0.1:1085"]
+            protocol = "socks5"
+            proxy = {{ udp = false, udp_ports = "1-2", udp_address = "::1" }}
             [routes.r]
             listeners = ["b-odd"]
             respond = {{ status = 204 }}
@@ -176,6 +207,9 @@ mod tests {
             "listeners.b-odd.proxy.consumers[1]",
             "listeners.b-odd.proxy.consumers[2]",
             "listeners.c-web.proxy",
+            "listeners.d-http.proxy.udp",
+            "listeners.e-off.proxy.udp_ports",
+            "listeners.e-off.proxy.udp_address",
             "routes.r.listeners[0]",
             "rules.r.outbound",
             "rules.r.match.listeners[1]",

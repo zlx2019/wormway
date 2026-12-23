@@ -1442,6 +1442,42 @@
             "boolean",
             "null"
           ]
+        },
+        "udp": {
+          "description": "Pass datagrams on as well, for clients that speak SOCKS5: each one that asks for it gets a\nUDP port of its own. Datagrams are not encrypted, so with `tls` the default is `false`,\notherwise `true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "udp_address": {
+          "description": "The IP address that clients are told to send their datagrams to. Default: the one that they\nhave connected to; if that is a private one behind address translation, clients are told\nto use the address that they know, which most do.",
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "udp_ports": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?$",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The ports that clients send their datagrams to, such as `\"40000-40999\"`, one for each\nclient at a time. Firewalls have to let them in. Default: any free port."
         }
       },
       "type": "object"
@@ -2087,6 +2123,13 @@
             ]
           },
           "type": "array"
+        },
+        "transports": {
+          "description": "What is sent there: `\"tcp\"` for connections, `\"udp\"` for datagrams.",
+          "items": {
+            "$ref": "#/definitions/Transport"
+          },
+          "type": "array"
         }
       },
       "type": "object"
@@ -2286,6 +2329,21 @@
         }
       },
       "type": "object"
+    },
+    "Transport": {
+      "description": "What proxies pass on.",
+      "oneOf": [
+        {
+          "const": "tcp",
+          "description": "Connections.",
+          "type": "string"
+        },
+        {
+          "const": "udp",
+          "description": "Datagrams.",
+          "type": "string"
+        }
+      ]
     },
     "UnknownSni": {
       "description": "Handling of a TLS handshake for a host name that no certificate of the listener covers.",

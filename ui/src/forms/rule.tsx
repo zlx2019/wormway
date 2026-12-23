@@ -55,6 +55,12 @@ export function RuleForm() {
           hint={t("rules.portsHint")}
           placeholder={"25\n6881-6889"}
         />
+        <NamesSetting
+          path="match.transports"
+          label={t("rules.transports")}
+          hint={t("rules.transportsHint")}
+          names={["tcp", "udp"]}
+        />
       </Group>
       <Group title={t("rules.client")}>
         <NamesSetting

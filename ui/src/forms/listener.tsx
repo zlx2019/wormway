@@ -75,9 +75,11 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
   )
 }
 
-/** The settings of a proxy: who may use it, and how far it goes. */
-function ProxySettings() {
+/** The settings of a proxy with `protocol`: who may use it, how far it goes, and what it does
+ * with datagrams. */
+function ProxySettings({ protocol }: { protocol: Protocol }) {
   const { t } = useTranslation()
+  const { draft } = useDraft()
   const consumers = useNames("consumers")
   return (
     <Group title={t("listeners.proxy")} hint={t("listeners.proxyHint")}>
@@ -110,6 +112,28 @@ function ProxySettings() {
         hint={t("listeners.idleTimeoutHint")}
         placeholder="10m"
       />
+      {protocol !== "http_proxy" && (
+        <>
+          <SwitchSetting
+            path="proxy.udp"
+            label={t("listeners.udp")}
+            hint={t("listeners.udpHint")}
+            fallback={draft.tls === undefined}
+          />
+          <TextSetting
+            path="proxy.udp_ports"
+            label={t("listeners.udpPorts")}
+            hint={t("listeners.udpPortsHint")}
+            placeholder="40000-40999"
+          />
+          <TextSetting
+            path="proxy.udp_address"
+            label={t("listeners.udpAddress")}
+            hint={t("listeners.udpAddressHint")}
+            placeholder="203.0.113.5"
+          />
+        </>
+      )}
     </Group>
   )
 }
@@ -210,7 +234,7 @@ export function ListenerForm() {
           )}
         </Section>
       )}
-      {has("proxy") && <ProxySettings />}
+      {has("proxy") && <ProxySettings protocol={protocol} />}
       {has("trusted_proxies") && (
         <Group title={t("listeners.proxies")} hint={t("listeners.proxiesHint")}>
           <LinesSetting

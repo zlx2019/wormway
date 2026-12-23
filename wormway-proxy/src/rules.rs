@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use wormway_core::config::{
-    Config, DomainPattern, Issue, Name, PortRange, Rule, RuleMatch, TextRegex,
+    Config, DomainPattern, Issue, Name, PortRange, Rule, RuleMatch, TextRegex, Transport,
 };
 use wormway_core::net::IpSet;
 use wormway_runtime::{BoxFuture, Engine, Staged};
@@ -20,8 +20,8 @@ pub(crate) struct Rules {
     rules: Vec<CompiledRule>,
     /// Where connections go that no rule matches.
     direct: Arc<Outbound>,
-    /// The ports that Wormway itself listens on for TCP.
-    pub(crate) own_ports: HashSet<u16>,
+    /// The ports that Wormway itself listens on, for TCP and for UDP.
+    own_ports: [HashSet<u16>; 2],
 }
 
 /// A rule, ready to be compared with connections. Conditions that are `None` hold for all of them.
@@ -36,6 +36,8 @@ struct CompiledRule {
     ips: Option<IpSet>,
     /// The ports of destinations.
     ports: Option<Box<[PortRange]>>,
+    /// What is sent there.
+    transport: Option<Transport>,
     /// The listeners.
     listeners: Option<HashSet<Name>>,
     /// The consumers.
@@ -72,6 +74,8 @@ pub(crate) struct Asked<'a> {
     pub(crate) client: IpAddr,
     /// Where it wants to go.
     pub(crate) destination: &'a Destination,
+    /// What it wants to send there.
+    pub(crate) transport: Transport,
 }
 
 impl Rules {
@@ -100,16 +104,28 @@ impl Rules {
         }
         // Stable, so that rules of the same priority stay in the order of their names.
         rules.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
-        let listeners = config.listeners.values();
-        let over_tcp = listeners.filter(|listener| !listener.protocol.takes_datagrams());
-        let own_ports = over_tcp
-            .flat_map(|listener| &listener.listen)
-            .map(|address| address.port());
+        let own_ports = |datagrams: bool| {
+            let listeners = config.listeners.values();
+            listeners
+                .filter(|listener| listener.protocol.takes_datagrams() == datagrams)
+                .flat_map(|listener| &listener.listen)
+                .map(|address| address.port())
+                .collect()
+        };
         Ok(Self {
             rules: rules.into_iter().map(|(_, rule)| rule).collect(),
             direct,
-            own_ports: own_ports.collect(),
+            own_ports: [own_ports(false), own_ports(true)],
         })
+    }
+
+    /// Returns the ports that Wormway itself listens on for `transport`.
+    pub(crate) fn own_ports(&self, transport: Transport) -> &HashSet<u16> {
+        let [tcp, udp] = &self.own_ports;
+        match transport {
+            Transport::Tcp => tcp,
+            Transport::Udp => udp,
+        }
     }
 
     /// Returns where the connection that `asked` describes goes, with the name of the rule that
@@ -154,6 +170,11 @@ impl CompiledRule {
             domains: (!matches.domains.is_empty()).then(|| Domains::new(&matches.domains)),
             ips: networks(&matches.ips),
             ports: (!matches.ports.is_empty()).then(|| matches.ports.as_slice().into()),
+            transport: match matches.transports.as_slice() {
+                [first, rest @ ..] if rest.iter().all(|other| other == first) => Some(*first),
+                // Both of them are as good as none.
+                _ => None,
+            },
             listeners: names(&matches.listeners),
             consumers: names(&matches.consumers),
             client_ips: networks(&matches.client_ips),
@@ -165,6 +186,9 @@ impl CompiledRule {
         let Destination { host, port } = asked.destination;
         let ports = self.ports.as_deref();
         ports.is_none_or(|ports| ports.iter().any(|range| range.contains(*port)))
+            && self
+                .transport
+                .is_none_or(|transport| transport == asked.transport)
             && self
                 .listeners
                 .as_ref()
@@ -318,6 +342,7 @@ mod tests {
             consumer: consumer.as_ref(),
             client: client.parse().unwrap(),
             destination: &destination,
+            transport: Transport::Tcp,
         };
         let mut addresses = Addresses::new(&resolver, &destination.host);
         let (outbound, rule) = rules.decide(&asked, &mut addresses).await;
@@ -428,6 +453,30 @@ mod tests {
         assert_eq!(of("high.test", 80).await, ("c".to_owned(), Way::Block));
         assert_eq!(of("low.test", 443).await, ("d".to_owned(), Way::Block));
         assert_eq!(of("low.test", 8443).await, ("-".to_owned(), Way::Direct));
-        assert_eq!(rules.own_ports, HashSet::from([1080, 1081, 1082]));
+        let own = |transport| rules.own_ports(transport).clone();
+        assert_eq!(own(Transport::Tcp), HashSet::from([1080, 1081, 1082]));
+        assert_eq!(own(Transport::Udp), HashSet::from([53]));
+    }
+
+    /// Rules may be for connections or for datagrams only.
+    #[test]
+    fn tells_connections_from_datagrams() {
+        let of = |transports: &str| {
+            let rule = format!("[rules.a]\nmatch = {{ {transports} }}\noutbound = \"block\"\n");
+            let rules = rules(&rule);
+            [Transport::Tcp, Transport::Udp].map(|transport| {
+                rules.rules[0].matches(&Asked {
+                    listener: &"home".parse().unwrap(),
+                    consumer: None,
+                    client: IpAddr::from([127, 0, 0, 1]),
+                    destination: &Destination::new(Host::parse("a.test").unwrap(), 1).unwrap(),
+                    transport,
+                })
+            })
+        };
+        assert_eq!(of("transports = [\"tcp\"]"), [true, false]);
+        assert_eq!(of("transports = [\"udp\", \"udp\"]"), [false, true]);
+        assert_eq!(of("transports = [\"udp\", \"tcp\"]"), [true, true]);
+        assert_eq!(of(""), [true, true]);
     }
 }

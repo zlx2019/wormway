@@ -3,6 +3,8 @@
 
 use std::borrow::Borrow;
 use std::fmt;
+use std::net::IpAddr;
+use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use serde::de::value::MapAccessDeserializer;
@@ -39,6 +41,20 @@ pub struct ProxySettings {
     /// How long both sides of a connection may be silent before it is closed. Default: `"10m"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout: Option<Duration>,
+    /// Pass datagrams on as well, for clients that speak SOCKS5: each one that asks for it gets a
+    /// UDP port of its own. Datagrams are not encrypted, so with `tls` the default is `false`,
+    /// otherwise `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<bool>,
+    /// The ports that clients send their datagrams to, such as `"40000-40999"`, one for each
+    /// client at a time. Firewalls have to let them in. Default: any free port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_ports: Option<PortRange>,
+    /// The IP address that clients are told to send their datagrams to. Default: the one that they
+    /// have connected to; if that is a private one behind address translation, clients are told
+    /// to use the address that they know, which most do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_address: Option<IpAddr>,
 }
 
 impl ProxySettings {
@@ -66,6 +82,12 @@ impl ProxySettings {
     /// Returns how long both sides of a connection may be silent.
     pub fn idle_timeout(&self) -> Duration {
         self.idle_timeout.unwrap_or(Self::DEFAULT_IDLE_TIMEOUT)
+    }
+
+    /// Whether clients that speak SOCKS5 may send datagrams, on a listener with TLS if
+    /// `encrypted`.
+    pub fn udp(&self, encrypted: bool) -> bool {
+        self.udp.unwrap_or(!encrypted)
     }
 
     /// Whether every setting is left out.
@@ -121,6 +143,9 @@ pub struct RuleMatch {
     /// Ports of destinations, such as `25` or `"6881-6889"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<PortRange>,
+    /// What is sent there: `"tcp"` for connections, `"udp"` for datagrams.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transports: Vec<Transport>,
     /// Listeners that the connections come in on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Name>,
@@ -137,6 +162,17 @@ impl RuleMatch {
     fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// What proxies pass on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    /// Connections.
+    Tcp,
+    /// Datagrams.
+    Udp,
 }
 
 /// A condition on the name of a destination.
@@ -357,7 +393,12 @@ pub struct PortRange {
 impl PortRange {
     /// Whether `port` is in the range.
     pub fn contains(self, port: u16) -> bool {
-        (self.first..=self.last).contains(&port)
+        self.ports().contains(&port)
+    }
+
+    /// Returns the ports, with both ends.
+    pub fn ports(self) -> RangeInclusive<u16> {
+        self.first..=self.last
     }
 }
 
@@ -488,6 +529,7 @@ mod tests {
             domains = ["Example.COM.", { exact = "www.example.org" }, { regex = "^ads?[0-9]*\\." }]
             ips = ["203.0.113.0/24", "2001:db8::1"]
             ports = [25, "465", "6881-6889"]
+            transports = ["tcp", "udp"]
             listeners = ["proxy"]
             consumers = ["alice"]
             client_ips = ["10.0.0.0/8"]
@@ -497,7 +539,7 @@ mod tests {
         let json = serde_json::to_string(&rule).unwrap();
         assert_eq!(
             json,
-            r#"{"priority":10,"match":{"domains":["example.com",{"exact":"www.example.org"},{"regex":"^ads?[0-9]*\\."}],"ips":["203.0.113.0/24","2001:db8::1"],"ports":[25,465,"6881-6889"],"listeners":["proxy"],"consumers":["alice"],"client_ips":["10.0.0.0/8"]},"outbound":"block"}"#
+            r#"{"priority":10,"match":{"domains":["example.com",{"exact":"www.example.org"},{"regex":"^ads?[0-9]*\\."}],"ips":["203.0.113.0/24","2001:db8::1"],"ports":[25,465,"6881-6889"],"transports":["tcp","udp"],"listeners":["proxy"],"consumers":["alice"],"client_ips":["10.0.0.0/8"]},"outbound":"block"}"#
         );
         assert_eq!(serde_json::from_str::<Rule>(&json).unwrap(), rule);
         let toml = toml::to_string(&rule).unwrap();
@@ -533,6 +575,7 @@ mod tests {
             "ports = [\"80-\"]",
             "ports = [\"+80\"]",
             "ports = [\"http\"]",
+            "transports = [\"icmp\"]",
             "ips = [\"example.com\"]",
             "names = [\"example.com\"]",
         ] {
@@ -564,16 +607,20 @@ mod tests {
         assert!(plain.auth() && !plain.private_networks() && plain.is_default());
         assert_eq!(plain.connect_timeout(), Duration::from_secs(10));
         assert_eq!(plain.idle_timeout(), Duration::from_secs(600));
+        // Datagrams are not encrypted, which clients of a proxy with TLS may not expect.
+        assert!(plain.udp(false) && !plain.udp(true));
         let settings: ProxySettings = toml::from_str(
-            "auth = false\nconsumers = [\"alice\"]\nprivate_networks = true\nconnect_timeout = \"5s\"\nidle_timeout = \"1h\"\n",
+            "auth = false\nconsumers = [\"alice\"]\nprivate_networks = true\nconnect_timeout = \"5s\"\nidle_timeout = \"1h\"\nudp = true\nudp_ports = \"40000-40999\"\nudp_address = \"203.0.113.5\"\n",
         )
         .unwrap();
-        assert!(!settings.auth() && settings.private_networks());
+        assert!(!settings.auth() && settings.private_networks() && settings.udp(true));
+        let ports = settings.udp_ports.map(PortRange::ports);
+        assert_eq!(ports, Some(40000..=40999));
         assert_eq!(settings.connect_timeout(), Duration::from_secs(5));
         let json = serde_json::to_string(&settings).unwrap();
         assert_eq!(
             json,
-            r#"{"auth":false,"consumers":["alice"],"private_networks":true,"connect_timeout":"5s","idle_timeout":"1h"}"#
+            r#"{"auth":false,"consumers":["alice"],"private_networks":true,"connect_timeout":"5s","idle_timeout":"1h","udp":true,"udp_ports":"40000-40999","udp_address":"203.0.113.5"}"#
         );
     }
 }

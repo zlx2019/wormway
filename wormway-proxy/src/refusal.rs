@@ -90,6 +90,14 @@ impl Refusal {
         Self::new(499, Reply::Failed, "the client left")
     }
 
+    /// There is no port for the datagrams of the client.
+    pub(crate) fn no_port(error: io::Error) -> Self {
+        Self {
+            detail: Some(format!("no port for datagrams: {error}")),
+            ..Self::new(503, Reply::Failed, "no port for datagrams")
+        }
+    }
+
     /// There was no time left to connect to the destination.
     pub(crate) const fn timed_out() -> Self {
         Self::new(504, Reply::HostUnreachable, "connecting timed out")

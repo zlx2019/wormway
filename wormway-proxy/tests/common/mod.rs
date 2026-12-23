@@ -25,6 +25,7 @@ const HOSTS: &str = r#"
 "#;
 
 /// Starts a destination that sends back whatever it gets.
+#[allow(dead_code, reason = "not every test needs one")]
 pub async fn echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("local address");
@@ -62,9 +63,10 @@ pub fn consumer(name: &str, more: &str) -> String {
     format!("[consumers.{name}]\npassword_hash = \"{hash}\"\n{more}\n")
 }
 
-/// Parses a configuration, with the names of the tests.
+/// Parses a configuration, with the names of the tests unless it has `[dns]` settings itself.
 pub fn parse(text: &str) -> Config {
-    let config = Config::from_toml(&format!("version = 1\n{HOSTS}\n{text}"));
+    let hosts = if text.starts_with("[dns]") { "" } else { HOSTS };
+    let config = Config::from_toml(&format!("version = 1\n{hosts}\n{text}"));
     config.unwrap_or_else(|error| panic!("invalid: {error}"))
 }
 

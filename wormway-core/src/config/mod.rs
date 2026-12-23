@@ -62,7 +62,7 @@ pub use log_line::{AccessLogFormat, InvalidLogFormat, LogField, LogLine};
 pub use name::{InvalidName, Name};
 pub use proxy::{
     DomainName, DomainPattern, InvalidDomainName, InvalidPortRange, PortRange, ProxySettings, Rule,
-    RuleMatch,
+    RuleMatch, Transport,
 };
 pub use route::{
     HostPattern, InvalidHostPattern, InvalidRegex, PathPattern, ProxyProtocol, Route, RouteMatch,

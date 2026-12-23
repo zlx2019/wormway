@@ -28,7 +28,10 @@ mod telemetry;
 mod tls;
 
 pub use access_log::{AccessLog, Endpoint, Record};
-pub use datagram::{DatagramClient, Flow, StartedFlow, send_datagram};
+pub use datagram::{
+    DatagramClient, Flow, StartedFlow, bind_datagrams, connect_datagrams, send_datagram,
+    send_datagram_to,
+};
 pub use engine::{Engine, Staged};
 pub use health::{HealthReport, TargetReport, TargetState, UpstreamReport};
 pub use proxy_protocol::{datagram_header, proxy_header};

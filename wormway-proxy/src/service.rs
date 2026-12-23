@@ -2,18 +2,19 @@
 //! their destinations.
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use tokio::io::AsyncBufReadExt;
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
-use wormway_accounts::{Account, Accounts};
-use wormway_core::config::{Listener, Name, Protocol};
+use wormway_accounts::{Account, Accounts, Session};
+use wormway_core::config::{Listener, Name, PortRange, Protocol};
 use wormway_dns::Resolver;
 use wormway_runtime::{
     AccessLog, BoxError, BoxFuture, Connection, Service, ServiceFactory, Shutdown, Stream,
@@ -21,11 +22,13 @@ use wormway_runtime::{
 };
 use wormway_tls::Certificates;
 
+use crate::association::{self, Association};
+use crate::datagrams::Datagrams;
 use crate::destination::{Addresses, Destination};
 use crate::guard::Guard;
 use crate::passage::{Client, Passage};
 use crate::refusal::Refusal;
-use crate::rules::{Asked, Rules, Way};
+use crate::rules::{Asked, Outbound, Rules, Way};
 use crate::telemetry::ListenerMetrics;
 use crate::tunnel::Tunnel;
 use crate::{dial, http, socks5};
@@ -82,6 +85,10 @@ impl ServiceFactory for ProxyListeners {
             private_networks: settings.private_networks(),
             connect_timeout: settings.connect_timeout().get(),
             idle_timeout: settings.idle_timeout().get(),
+            udp: settings.udp(listener.tls.is_some()),
+            udp_ports: settings.udp_ports,
+            udp_address: settings.udp_address,
+            udp_turn: AtomicU16::new(0),
             metrics: ListenerMetrics::new(name.clone()),
         }))
     }
@@ -104,9 +111,18 @@ pub(crate) struct ProxyService {
     /// Whether they may leave the internet.
     private_networks: bool,
     /// How long getting to a destination may take.
-    connect_timeout: Duration,
+    pub(crate) connect_timeout: Duration,
     /// How long a connection may be silent.
     pub(crate) idle_timeout: Duration,
+    /// Whether its clients may send datagrams with SOCKS5.
+    pub(crate) udp: bool,
+    /// The ports that they send them to, unless any will do.
+    udp_ports: Option<PortRange>,
+    /// The address that they are told to send them to, unless it is the one that they have
+    /// connected to.
+    udp_address: Option<IpAddr>,
+    /// Which of the ports comes next.
+    udp_turn: AtomicU16,
     /// Its metrics.
     pub(crate) metrics: ListenerMetrics,
 }
@@ -118,12 +134,25 @@ impl Service for ProxyService {
         Box::pin(async move {
             // The steps up to a tunnel are boxed, so that it does not hold on to what only they
             // need.
-            let tunnel = Box::pin(self.open(conn, shutdown)).await;
-            if let Some(tunnel) = tunnel {
-                tunnel.run().await;
+            match Box::pin(self.open(conn, shutdown)).await {
+                Some(Opened::Tunnel(tunnel)) => tunnel.run().await,
+                Some(Opened::Association(association)) => Box::pin(association.run()).await,
+                None => {}
             }
         })
     }
+}
+
+/// What the connection of a client has become.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every one is a tunnel, which needs the room anyway"
+)]
+pub(crate) enum Opened {
+    /// A connection to its destination.
+    Tunnel(Tunnel),
+    /// The one that it keeps open while it sends datagrams.
+    Association(Box<Association>),
 }
 
 /// What a client speaks.
@@ -138,11 +167,14 @@ enum Spoken {
 }
 
 impl ProxyService {
-    /// Serves a client until it is done, or until its connection is a tunnel, which is returned.
-    async fn open(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> Option<Tunnel> {
+    /// Serves a client until it is done, or until its connection is something else than one that
+    /// asks for things, which is returned.
+    async fn open(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> Option<Opened> {
         let mut client = Client {
             address: SocketAddr::new(conn.peer.ip().to_canonical(), conn.peer.port()),
             proxy: conn.proxy.map(|proxy| proxy.ip().to_canonical()),
+            // An error means that the client is gone.
+            local: conn.stream.local_addr().ok()?.ip(),
             tls: None,
         };
         // The connection works without it.
@@ -160,7 +192,10 @@ impl ProxyService {
         };
         match spoken {
             Spoken::Socks5 => socks5::serve(self, stream, client).await,
-            Spoken::Http1 => http::serve_http1(self, stream, client, shutdown).await,
+            Spoken::Http1 => {
+                let tunnel = http::serve_http1(self, stream, client, shutdown).await;
+                tunnel.map(Opened::Tunnel)
+            }
             Spoken::Http2 => {
                 http::serve_http2(self, stream, client, shutdown).await;
                 None
@@ -266,39 +301,85 @@ impl ProxyService {
         destination: &Destination,
         passage: &mut Passage,
     ) -> Result<Stream, Refusal> {
-        let Shared {
-            resolver, guard, ..
-        } = &*self.shared;
+        let rules = self.rules()?;
+        let found = self
+            .find(&rules, &passage.asks(&self.listener, destination))
+            .await;
+        passage.rule = found.rule;
+        passage.outbound = Some(found.outbound);
+        let stream = dial::connect(&found.addresses?, destination.port).await?;
+        passage.target = stream.peer_addr().ok();
+        // The connection works without it.
+        let _ = keep_alive(&stream);
+        Ok(stream.into())
+    }
+
+    /// Opens a port for the datagrams of `client`, a consumer with `session` if clients have to
+    /// say who they are. Returns the address to tell the client, and what becomes of `control`, its
+    /// connection, then.
+    pub(crate) fn open_port(
+        self: &Arc<Self>,
+        client: Client,
+        session: Option<Arc<Session>>,
+    ) -> Result<(SocketAddr, UdpSocket, Datagrams), Refusal> {
+        let from = client.address.ip();
+        let turn = self.udp_turn.fetch_add(1, Ordering::Relaxed);
+        let opened = association::open(client.local, self.udp_ports, turn);
+        let opened = opened.and_then(|socket| Ok((socket.local_addr()?.port(), socket)));
+        let (port, socket) = opened.map_err(Refusal::no_port)?;
+        let told = self.udp_address;
+        let told = told.unwrap_or_else(|| association::told(client.local, from));
+        let datagrams = Datagrams::new(self.clone(), client, "SOCKS5", session)?;
+        Ok((SocketAddr::new(told, port), socket, datagrams))
+    }
+
+    /// Returns the rules in effect.
+    pub(crate) fn rules(&self) -> Result<Arc<Rules>, Refusal> {
         let rules = self.shared.rules.load_full();
-        let rules = rules.ok_or_else(|| Refusal::no_answer("no rules yet".to_owned()))?;
-        let mut addresses = Addresses::new(resolver, &destination.host);
-        let asked = Asked {
-            listener: &self.listener,
-            consumer: passage.consumer.as_ref(),
-            client: passage.client.address.ip(),
-            destination,
-        };
-        let (outbound, rule) = rules.decide(&asked, &mut addresses).await;
-        passage.rule = rule.cloned();
-        passage.outbound = Some(outbound.clone());
-        match outbound.way {
+        rules.ok_or_else(|| Refusal::no_answer("no rules yet".to_owned()))
+    }
+
+    /// Finds out where what `asked` describes goes, by `rules`, and at which addresses its
+    /// destination is.
+    pub(crate) async fn find(&self, rules: &Rules, asked: &Asked<'_>) -> Found {
+        let Destination { host, port } = asked.destination;
+        let mut addresses = Addresses::new(&self.shared.resolver, host);
+        let (outbound, rule) = rules.decide(asked, &mut addresses).await;
+        let (outbound, rule) = (outbound.clone(), rule.cloned());
+        let addresses = match outbound.way {
             Way::Block => Err(Refusal::forbidden("blocked by a rule")),
-            Way::Direct => {
-                let mut found = addresses.get().await.clone()?;
-                if !self.private_networks {
-                    found.retain(|ip| guard.admits(*ip, destination.port, &rules.own_ports));
+            Way::Direct => match addresses.get().await {
+                Ok(found) if self.private_networks => Ok(found.clone()),
+                Ok(found) => {
+                    let (guard, own_ports) = (&self.shared.guard, rules.own_ports(asked.transport));
+                    let mut found = found.clone();
+                    found.retain(|ip| guard.admits(*ip, *port, own_ports));
                     if found.is_empty() {
-                        return Err(Refusal::forbidden("the destination is not on the internet"));
+                        Err(Refusal::forbidden("the destination is not on the internet"))
+                    } else {
+                        Ok(found)
                     }
                 }
-                let stream = dial::connect(&found, destination.port).await?;
-                passage.target = stream.peer_addr().ok();
-                // The connection works without it.
-                let _ = keep_alive(&stream);
-                Ok(stream.into())
-            }
+                Err(error) => Err(error.clone().into()),
+            },
+        };
+        Found {
+            outbound,
+            rule,
+            addresses,
         }
     }
+}
+
+/// Where a destination is, and how to get there.
+pub(crate) struct Found {
+    /// Where the rules send what goes there.
+    pub(crate) outbound: Arc<Outbound>,
+    /// The rule that says so.
+    pub(crate) rule: Option<Name>,
+    /// Its addresses, at least one, in the order to try them, or why the client does not get
+    /// there.
+    pub(crate) addresses: Result<Vec<IpAddr>, Refusal>,
 }
 
 /// Returns what a client speaks whose first byte is in `first`, or `None` if it sent nothing.

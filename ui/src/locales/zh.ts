@@ -447,6 +447,15 @@ export const zh: Messages = {
     connectTimeoutHint: "到达目的地最长可以用多久，包括解析域名。",
     idleTimeout: "空闲超时",
     idleTimeoutHint: "连接两端都安静多久后关闭。",
+    udp: "数据报（UDP）",
+    udpHint:
+      "SOCKS5 客户端请求时会得到一个自己专用的 UDP 端口。数据报没有加密，因此启用 TLS 时默认关闭。",
+    udpPorts: "UDP 端口",
+    udpPortsHint:
+      "客户端把数据报发往这些端口，同一时间每个客户端占用一个，防火墙需要放行；留空则使用任意空闲端口。",
+    udpAddress: "UDP 地址",
+    udpAddressHint:
+      "告诉客户端把数据报发往哪个 IP 地址；留空则为客户端所连接的地址。",
     certificates: "证书",
     certificatesHint: "按顺序：每次握手使用第一张覆盖客户端所发主机名的证书。",
     unknownSni: "未知主机名",
@@ -602,6 +611,8 @@ export const zh: Messages = {
     ipsHint: "每行一个 IP 地址或网段。域名会先解析，任一地址在其中即匹配。",
     ports: "端口",
     portsHint: "每行一个端口或范围，如 25 或 6881-6889。",
+    transports: "传输方式",
+    transportsHint: "tcp 是连接，udp 是数据报；不选则两者都算。",
     client: "客户端",
     listeners: "监听器",
     listenersHint: "连接从哪些监听器进来；不选则为任意代理。",

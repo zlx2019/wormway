@@ -466,6 +466,15 @@ export const en = {
     idleTimeout: "Idle time limit",
     idleTimeoutHint:
       "How long both sides of a connection may be silent before it is closed.",
+    udp: "Datagrams (UDP)",
+    udpHint:
+      "Clients that speak SOCKS5 get a UDP port of their own when they ask for one. Datagrams are not encrypted, so this is off by default with TLS.",
+    udpPorts: "UDP ports",
+    udpPortsHint:
+      "Where clients send their datagrams, one port for each client at a time; firewalls have to let them in. Any free port when empty.",
+    udpAddress: "UDP address",
+    udpAddressHint:
+      "The IP address that clients are told to send their datagrams to; the one that they have connected to when empty.",
     tls: "TLS",
     tlsHint:
       "Serves HTTPS with the certificates chosen; HTTP/2 is agreed on in the handshake.",
@@ -647,6 +656,8 @@ export const en = {
       "One IP address or network per line. Names are looked up first, and match with any of their addresses.",
     ports: "Ports",
     portsHint: "One port or range per line, such as 25 or 6881-6889.",
+    transports: "Transports",
+    transportsHint: "tcp for connections, udp for datagrams; both when none.",
     client: "Client",
     listeners: "Listeners",
     listenersHint:

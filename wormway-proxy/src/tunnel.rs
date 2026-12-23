@@ -10,7 +10,7 @@ use wormway_runtime::{Direction, End, Meter, Stream, relay};
 use crate::passage::Passage;
 
 /// Why a tunnel ended that was closed while both sides were still there.
-const CUT: &str = "closed at the shutdown timeout";
+pub(crate) const CUT: &str = "closed at the shutdown timeout";
 /// Why a connection ended whose consumer was removed, turned off, or has expired.
 pub(crate) const CONSUMER_GONE: &str = "the consumer may not be connected any longer";
 /// Why a connection ended without any traffic.

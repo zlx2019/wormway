@@ -1,7 +1,7 @@
 //! SOCKS5, as RFC 1928 has it, with the names and passwords of RFC 1929.
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,10 +11,12 @@ use tokio::time::{Instant, timeout, timeout_at};
 use wormway_accounts::Account;
 use wormway_runtime::Stream;
 
+use crate::address::{self, Written};
+use crate::association::Association;
 use crate::destination::{Destination, Host};
-use crate::passage::{Client, Passage};
+use crate::passage::{Client, Passage, Wish};
 use crate::refusal::{Refusal, Reply};
-use crate::service::ProxyService;
+use crate::service::{Opened, ProxyService};
 use crate::tunnel::Tunnel;
 
 /// The version of the protocol.
@@ -29,49 +31,81 @@ const PASSWORD: u8 = 2;
 const NO_METHOD: u8 = 0xff;
 /// The command that asks for a connection.
 const CONNECT: u8 = 1;
+/// The command that asks for a port to send datagrams to.
+const ASSOCIATE: u8 = 3;
 /// How long a client may take until it has said where it wants to go.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long telling a client that it gets nothing may take.
 const FAREWELL_TIMEOUT: Duration = Duration::from_secs(1);
 /// What the messages of a client are read into; each one fits.
 const BUFFER: usize = 1024;
+/// The address in replies that have none to tell. The one that a destination is reached from is
+/// nobody's business.
+const NOWHERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
-/// Serves a client until it has a connection to its destination, which is returned with its own,
-/// or until it is told that it gets none.
+/// What a client asks for.
+enum Command {
+    /// A connection to this destination.
+    Connect(Destination),
+    /// A port to send datagrams to.
+    Associate,
+}
+
+/// Serves a client until it has what it asked for, a connection to its destination or a port for
+/// its datagrams, which is returned with its own connection, or until it is told that it gets
+/// none.
 pub(crate) async fn serve(
     service: Arc<ProxyService>,
     stream: Stream,
     client: Client,
-) -> Option<Tunnel> {
+) -> Option<Opened> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut wire = Wire::new(stream);
     // Whoever only looks whether somebody listens leaves without a word.
     timeout_at(deadline, wire.fill()).await.ok()?.ok()?;
     let mut passage = Passage::new(service.clone(), client, "SOCKS5");
     let asked = timeout_at(deadline, wire.shake_hands(&service, &mut passage)).await;
-    let reached = match asked.unwrap_or_else(|_| Err(Refusal::late())) {
-        Ok(destination) => service.reach(&destination, &mut passage).await,
-        Err(refusal) => Err(refusal),
+    let refusal = match asked.unwrap_or_else(|_| Err(Refusal::late())) {
+        Ok(Command::Connect(destination)) => {
+            match service.reach(&destination, &mut passage).await {
+                Ok(upstream) => {
+                    wire.reply(Reply::Succeeded, NOWHERE).await.ok()?;
+                    return Some(Opened::Tunnel(Tunnel {
+                        first: Bytes::copy_from_slice(&wire.buffer[wire.start..wire.end]),
+                        client: wire.stream,
+                        upstream,
+                        passage,
+                    }));
+                }
+                Err(refusal) => refusal,
+            }
+        }
+        Ok(Command::Associate) => {
+            let session = passage.tally.as_ref().and_then(|tally| tally.session());
+            match service.open_port(client, session) {
+                Ok((told, socket, datagrams)) => {
+                    wire.reply(Reply::Succeeded, told).await.ok()?;
+                    // Each destination that the client sends to has a line of its own.
+                    passage.withdraw();
+                    return Some(Opened::Association(Box::new(Association {
+                        control: wire.stream,
+                        socket,
+                        from: client.address.ip(),
+                        datagrams,
+                        idle: service.idle_timeout,
+                    })));
+                }
+                Err(refusal) => refusal,
+            }
+        }
+        Err(refusal) => refusal,
     };
-    match reached {
-        Ok(upstream) => {
-            wire.reply(Reply::Succeeded).await.ok()?;
-            Some(Tunnel {
-                first: Bytes::copy_from_slice(&wire.buffer[wire.start..wire.end]),
-                client: wire.stream,
-                upstream,
-                passage,
-            })
-        }
-        Err(refusal) => {
-            let reply = refusal.reply;
-            passage.refuse(refusal);
-            // The rest is not for the access log, which has its line now.
-            drop(passage);
-            let _ = timeout(FAREWELL_TIMEOUT, wire.turn_away(reply)).await;
-            None
-        }
-    }
+    let reply = refusal.reply;
+    passage.refuse(refusal);
+    // The rest is not for the access log, which has its line now.
+    drop(passage);
+    let _ = timeout(FAREWELL_TIMEOUT, wire.turn_away(reply)).await;
+    None
 }
 
 /// The connection of a client that sends its messages.
@@ -100,13 +134,13 @@ impl Wire {
         }
     }
 
-    /// Has the client show who it is, if `service` wants to know, and returns where it wants to
-    /// go. `passage` gets to know both.
+    /// Has the client show who it is, if `service` wants to know, and returns what it asks for.
+    /// `passage` gets to know both.
     async fn shake_hands(
         &mut self,
         service: &ProxyService,
         passage: &mut Passage,
-    ) -> Result<Destination, Refusal> {
+    ) -> Result<Command, Refusal> {
         let [version, count] = self.read().await?;
         if version != VERSION {
             return Err(Refusal::malformed("not SOCKS5"));
@@ -125,9 +159,9 @@ impl Wire {
             Some(_) => Ok(None),
             None => return Err(Refusal::credentials("no credentials")),
         };
-        let destination = self.request(passage).await?;
+        let command = self.request(service, passage).await?;
         passage.count(account?.as_ref())?;
-        Ok(destination)
+        Ok(command)
     }
 
     /// Reads the name and the password of the client, and returns the account that they belong
@@ -158,35 +192,48 @@ impl Wire {
         }
     }
 
-    /// Reads what the client asks for, and returns where it wants to go.
-    async fn request(&mut self, passage: &mut Passage) -> Result<Destination, Refusal> {
+    /// Reads what the client asks for, which `service` may not have.
+    async fn request(
+        &mut self,
+        service: &ProxyService,
+        passage: &mut Passage,
+    ) -> Result<Command, Refusal> {
         let [version, command, _, kind] = self.read().await?;
         if version != VERSION {
             return Err(Refusal::malformed("malformed request"));
         }
         self.asked = true;
         let host = match kind {
-            1 => Some(IpAddr::from(self.read::<4>().await?).into()),
-            3 => {
+            address::IPV4 => Some(IpAddr::from(self.read::<4>().await?).into()),
+            address::NAME => {
                 let [length] = self.read().await?;
                 Host::parse(&String::from_utf8_lossy(self.take(length).await?))
             }
-            4 => Some(IpAddr::from(self.read::<16>().await?).into()),
+            address::IPV6 => Some(IpAddr::from(self.read::<16>().await?).into()),
             _ => return Err(Refusal::address()),
         };
         let port = u16::from_be_bytes(self.read().await?);
+        if command == ASSOCIATE {
+            passage.wish = Wish::Datagrams;
+            // Where the client says that it sends from means little behind address translation.
+            return service
+                .udp
+                .then_some(Command::Associate)
+                .ok_or(Refusal::command());
+        }
         let destination = host.and_then(|host| Destination::new(host, port));
         let destination = destination.ok_or(Refusal::malformed("no such host or port"))?;
         passage.heads_for(&destination);
         if command != CONNECT {
             return Err(Refusal::command());
         }
-        Ok(destination)
+        Ok(Command::Connect(destination))
     }
 
-    /// Tells the client how it went. The address that it is reached from is nobody's business.
-    async fn reply(&mut self, reply: Reply) -> io::Result<()> {
-        let reply = [VERSION, reply as u8, 0, 1, 0, 0, 0, 0, 0, 0];
+    /// Tells the client how it went, and an address that goes with it.
+    async fn reply(&mut self, reply: Reply, address: SocketAddr) -> io::Result<()> {
+        let address = Written::from(address);
+        let reply = [&[VERSION, reply as u8, 0], address.as_bytes()].concat();
         self.stream.write_all(&reply).await?;
         self.stream.flush().await
     }
@@ -195,7 +242,7 @@ impl Wire {
     /// connection.
     async fn turn_away(&mut self, reply: Reply) -> io::Result<()> {
         if self.asked {
-            self.reply(reply).await?;
+            self.reply(reply, NOWHERE).await?;
         }
         self.stream.shutdown().await?;
         // Bytes that nobody reads would have the system take back what the client did not get yet.

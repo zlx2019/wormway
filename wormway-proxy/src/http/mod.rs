@@ -34,7 +34,7 @@ use self::forward::{Answer, Server};
 use self::stream::WriteTimeout;
 use self::tasks::Tasks;
 use crate::destination::{Destination, Host};
-use crate::passage::{Client, Passage};
+use crate::passage::{Client, Passage, Wish};
 use crate::refusal::Refusal;
 use crate::service::ProxyService;
 use crate::tunnel::Tunnel;
@@ -254,7 +254,9 @@ impl Visit {
             _ => "HTTP/1.1",
         };
         let mut passage = Passage::new(self.service.clone(), self.client, protocol);
-        passage.method = request.method().clone();
+        if request.method() != Method::CONNECT {
+            passage.wish = Wish::Request(request.method().clone());
+        }
         if let Some(access_log) = &self.service.shared.access_log {
             let headers = request.headers();
             let value = |name: &str| headers.get(name).map(HeaderValue::as_bytes);
