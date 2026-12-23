@@ -273,3 +273,69 @@ impl Carried {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::time::Duration;
+
+    use tokio::io::AsyncWrite;
+    use wormway_protocols::trojan::Frames;
+
+    use super::*;
+
+    /// A connection that takes nothing any longer, and has nothing to say either.
+    struct Deaf;
+
+    impl AsyncRead for Deaf {
+        /// Waits for ever.
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Deaf {
+        /// Fails.
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        /// There is nothing to flush.
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        /// Ends.
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The way is closed once nothing gets there, whether or not something could still come back.
+    #[tokio::test]
+    async fn closes_when_nothing_gets_there() {
+        let proxy = "192.0.2.1:443".parse().unwrap();
+        let framing = Box::new(Frames::default());
+        let mut relayed = Relayed::over(Stream::boxed(Deaf), framing, proxy);
+        relayed
+            .send(&[1, 192, 0, 2, 9, 0, 53], b"question")
+            .unwrap();
+        let received = poll_fn(|cx| {
+            relayed.flush(cx);
+            let mut scratch = [0; 100];
+            relayed
+                .poll_receive(cx, &mut scratch)
+                .map(|received| received.is_some())
+        });
+        let received = tokio::time::timeout(Duration::from_secs(5), received).await;
+        assert!(!received.expect("in time"));
+    }
+}

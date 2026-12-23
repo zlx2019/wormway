@@ -808,6 +808,13 @@ mod tests {
             }
         }
 
+        // Whoever has no room for anything learns nothing.
+        let mut client = Answered {
+            stream: &b""[..],
+            missing: Missing::Version,
+        };
+        assert_eq!(client.read(&mut []).await.unwrap(), 0);
+
         for (answer, kind) in [
             (&b""[..], io::ErrorKind::ConnectionAborted),
             (b"\0\x03ab", io::ErrorKind::ConnectionAborted),

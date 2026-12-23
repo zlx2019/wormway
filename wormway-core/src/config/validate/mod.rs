@@ -1672,6 +1672,12 @@ mod tests {
             targets = ["10.0.0.1:443"]
             protocol = "h2"
             tls = { sni = "10.0.0.1", ca = "ca.pem", cert = "wormway.crt", key = "wormway.key" }
+            [upstreams.open]
+            targets = ["10.0.0.1:443"]
+            tls = { verify = false, pins = ["sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] }
+            [upstreams.pinned]
+            targets = ["10.0.0.1:443"]
+            tls = { pins = ["sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] }
             "#,
         );
         let issues = errors(&config);
@@ -1682,11 +1688,13 @@ mod tests {
                 "upstreams.mixed.tls.sni",
                 "upstreams.mixed.tls.ca",
                 "upstreams.mixed.tls",
+                "upstreams.open.tls.pins",
                 "upstreams.plain.protocol",
             ]
         );
         assert_eq!(issues[3].message, "set cert and key together");
-        assert_eq!(issues[4].message, "h2 needs tls; h2c is HTTP/2 without TLS");
+        assert_eq!(issues[4].message, "unused while verify is false");
+        assert_eq!(issues[5].message, "h2 needs tls; h2c is HTTP/2 without TLS");
     }
 
     /// Health checks have sound settings, the request settings only with "http", and passive

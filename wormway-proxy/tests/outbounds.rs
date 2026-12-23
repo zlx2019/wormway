@@ -645,6 +645,43 @@ async fn tells_encrypted_proxies_that_fail() {
     assert_eq!(error, "upstream: the server has left without an answer");
 }
 
+/// What goes to proxies that look like a web server is TLS without any settings for it, and offers
+/// the protocols that browsers do.
+#[tokio::test]
+async fn looks_like_a_browser() {
+    let dir = tempfile::tempdir().expect("directory");
+    for protocol in ["trojan", "vless"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("local address");
+        let text = format!(
+            "[listeners.near]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"mixed\"\nproxy = {{ auth = false }}\n\
+             [outbounds.office]\nprotocol = \"{protocol}\"\naddress = \"{address}\"\npassword = \"through\"\n\
+             [rules.away]\noutbound = \"office\"\n"
+        );
+        let server = start(&text, dir.path(), None).await;
+        let mut client = connect(addr(&server, "near").await).await;
+        assert_eq!(exchange(&mut client, &[5, 1, 0], 2).await, [5, 0]);
+        let request = [&[5, 1, 0], &named("site.test", 80)[..]].concat();
+        client.write_all(&request).await.expect("send");
+        let accepted = tokio::time::timeout(LIMIT, listener.accept()).await;
+        let (mut stream, _) = accepted.expect("in time").expect("accept");
+        let mut start = [0; 5];
+        let reading = tokio::time::timeout(LIMIT, stream.read_exact(&mut start));
+        reading.await.expect("in time").expect("a record");
+        let [22, 3, _, high, low] = start else {
+            panic!("no handshake: {start:?}");
+        };
+        let mut hello = vec![0; usize::from(u16::from_be_bytes([high, low]))];
+        let reading = tokio::time::timeout(LIMIT, stream.read_exact(&mut hello));
+        reading.await.expect("in time").expect("a record");
+        let offered = b"\x02h2\x08http/1.1";
+        assert!(
+            hello.windows(offered.len()).any(|part| part == offered),
+            "{protocol}"
+        );
+    }
+}
+
 /// What goes out through an outbound that leads back to where it comes from is stopped after one
 /// round, whatever it is, and however many outbounds there are in between.
 #[tokio::test]
@@ -676,6 +713,7 @@ async fn stops_going_round_in_circles() {
     assert!(rest(&mut stream).await.is_empty());
     drop(stream);
     let lines = file.lines(3).await;
+    assert_eq!(lines.len(), 3, "one round and a step: {lines:?}");
     let told = |line: &Value| {
         line["error"]
             .as_str()
@@ -690,7 +728,10 @@ async fn stops_going_round_in_circles() {
     let client = Client::open(one).await;
     client.send(&named("site.test", 53), b"ping").await;
     assert_eq!(client.receive(MOMENT).await, None);
-    let lines = file.lines(4).await;
+    drop(client);
+    // There was no other round. The session with the second one stays for a while.
+    let lines = file.lines(5).await;
+    assert_eq!(lines.len(), 5, "{lines:?}");
     let datagrams = lines.iter().filter(|line| line["method"] == "UDP");
     assert_eq!(datagrams.filter(|line| told(line)).count(), 1, "{lines:?}");
 }

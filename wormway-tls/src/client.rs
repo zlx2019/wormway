@@ -173,17 +173,19 @@ impl ServerCertVerifier for WhoeverIssued {
 
 #[cfg(test)]
 mod tests {
-    use rcgen::{CertifiedKey, generate_simple_self_signed};
+    use rcgen::generate_simple_self_signed;
     use rustls::pki_types::PrivateKeyDer;
-    use rustls::{ClientConnection, ServerConfig, ServerConnection};
+    use rustls::sign::{CertifiedKey, SingleCertAndKey};
+    use rustls::version::{TLS12, TLS13};
+    use rustls::{CertificateError, ClientConnection, ServerConfig, ServerConnection};
 
     use super::*;
 
     /// The rustls settings of a server with a certificate for `name`, and that certificate.
     fn server(name: &str) -> (Arc<ServerConfig>, CertificateDer<'static>) {
-        let CertifiedKey { cert, signing_key } =
-            generate_simple_self_signed([name.to_owned()]).unwrap();
-        let key = PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
+        let made = generate_simple_self_signed([name.to_owned()]).unwrap();
+        let (cert, key) = (made.cert, made.signing_key.serialize_der());
+        let key = PrivateKeyDer::try_from(key).unwrap();
         let mut config = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -251,6 +253,37 @@ mod tests {
         let refused = handshake(pinned, other).expect_err("another certificate");
         let found = fingerprint(&other_authority).to_string();
         assert!(refused.to_string().ends_with(&found), "{refused}");
+    }
+
+    /// A certificate is for everybody to see, so a server that has not got its key is refused, even
+    /// if little else matters.
+    #[test]
+    fn refuses_servers_without_the_key() {
+        let (_, shown) = server("site.test");
+        let another = generate_simple_self_signed(["site.test".to_owned()]).unwrap();
+        let key = PrivateKeyDer::try_from(another.signing_key.serialize_der()).unwrap();
+        let key = provider().key_provider.load_private_key(key).unwrap();
+        let unchecked = ClientSettings {
+            unchecked: true,
+            ..ClientSettings::default()
+        };
+        let pinned = ClientSettings {
+            pins: vec![fingerprint(&shown)],
+            ..ClientSettings::default()
+        };
+        for version in [&TLS12, &TLS13] {
+            for settings in [&unchecked, &pinned] {
+                let own = CertifiedKey::new(vec![shown.clone()], key.clone());
+                let config = ServerConfig::builder_with_provider(provider())
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(SingleCertAndKey::from(own)));
+                let refused = handshake(client_config(settings).unwrap(), Arc::new(config));
+                let expected = rustls::Error::InvalidCertificate(CertificateError::BadSignature);
+                assert_eq!(refused.expect_err("no key"), expected);
+            }
+        }
     }
 
     /// Authorities that are no certificates are refused.
