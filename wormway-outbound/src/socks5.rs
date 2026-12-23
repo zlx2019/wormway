@@ -7,10 +7,10 @@ use std::net::{IpAddr, SocketAddr};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wormway_core::net::is_public;
+use wormway_protocols::address::{self, Written};
+use wormway_protocols::{Destination, Host};
 use wormway_runtime::Stream;
 
-use crate::address::{self, Written};
-use crate::destination::{Destination, Host};
 use crate::error::{ConnectError, Failure};
 use crate::server::{Credentials, hung_up};
 

@@ -6,10 +6,11 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use wormway_dns::Resolver;
+use wormway_protocols::{Destination, Host};
 use wormway_runtime::Stream;
 
+use crate::addresses::Addresses;
 use crate::datagrams::Exit;
-use crate::destination::{Addresses, Destination, Host};
 use crate::dial::{self, Sources};
 use crate::error::ConnectError;
 use crate::{Connected, http, socks5};

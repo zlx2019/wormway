@@ -14,9 +14,13 @@ pub(super) fn check_listener(
 ) {
     let at = |field: &str| format!("listeners.{name}.{field}");
     let proxy = &listener.proxy;
+    if listener.shadowsocks.is_some() && listener.protocol != Protocol::Shadowsocks {
+        let problem = "only for protocol \"shadowsocks\"";
+        issues.push(Issue::new(at("shadowsocks"), problem));
+    }
     if !listener.protocol.is_proxy() {
         if !proxy.is_default() {
-            let problem = "only for protocols \"socks5\", \"http_proxy\" and \"mixed\"";
+            let problem = "only for listeners that are proxies, such as with protocol \"mixed\"";
             issues.push(Issue::new(at("proxy"), problem));
         }
         return;
@@ -32,22 +36,10 @@ pub(super) fn check_listener(
         ],
         issues,
     );
-    let datagrams = [
-        ("udp", proxy.udp.is_some()),
-        ("udp_ports", proxy.udp_ports.is_some()),
-        ("udp_address", proxy.udp_address.is_some()),
-    ];
-    for (field, set) in datagrams {
-        let problem = if listener.protocol == Protocol::HttpProxy {
-            "only for protocols \"socks5\" and \"mixed\": HTTP has no datagrams"
-        } else if field != "udp" && !proxy.udp(listener.tls.is_some()) {
-            "needs udp, which is off"
-        } else {
-            continue;
-        };
-        if set {
-            issues.push(Issue::new(at(&format!("proxy.{field}")), problem));
-        }
+    check_datagrams(name, listener, issues);
+    let encrypts = listener.protocol == Protocol::Shadowsocks;
+    if encrypts {
+        check_shadowsocks(name, listener, issues);
     }
     if proxy.auth() {
         for (i, consumer) in proxy.consumers.iter().enumerate() {
@@ -55,6 +47,11 @@ pub(super) fn check_listener(
                 None => format!("unknown consumer \"{consumer}\""),
                 Some(known) if !known.has_password() => {
                     format!("consumer \"{consumer}\" has no password, which the proxy asks for")
+                }
+                Some(known) if encrypts && known.password.is_none() => {
+                    format!(
+                        "consumer \"{consumer}\" has only the hash of its password, which is not enough to encrypt with"
+                    )
                 }
                 Some(_) => continue,
             };
@@ -67,10 +64,63 @@ pub(super) fn check_listener(
         issues.push(Issue::new(at("proxy.consumers"), problem));
     }
     let reachable = listener.listen.iter().any(|addr| !addr.ip().is_loopback());
-    if reachable && listener.access.allow.is_empty() {
+    if reachable && listener.access.allow.is_empty() && !encrypts {
         let problem = "false would open the proxy to everyone: listen on loopback addresses only, or name the networks that may use it in access.allow";
         issues.push(Issue::new(at("proxy.auth"), problem));
     }
+}
+
+/// The settings for datagrams of listener `name` mean something with its protocol.
+fn check_datagrams(name: &Name, listener: &Listener, issues: &mut Vec<Issue>) {
+    let proxy = &listener.proxy;
+    for (field, set) in [
+        ("udp", proxy.udp.is_some()),
+        ("udp_ports", proxy.udp_ports.is_some()),
+        ("udp_address", proxy.udp_address.is_some()),
+    ] {
+        let problem = match listener.protocol {
+            Protocol::HttpProxy => "not with protocol \"http_proxy\": HTTP has no datagrams",
+            _ if field == "udp" => continue,
+            Protocol::Shadowsocks => {
+                "only for SOCKS5: with protocol \"shadowsocks\", datagrams come in at the addresses of the listener"
+            }
+            _ if !listener.proxies_datagrams() => "needs udp, which is off",
+            _ => continue,
+        };
+        if set {
+            let at = format!("listeners.{name}.proxy.{field}");
+            issues.push(Issue::new(at, problem));
+        }
+    }
+}
+
+/// Listener `name`, which speaks Shadowsocks, has a key if its method takes one, and no TLS.
+fn check_shadowsocks(name: &Name, listener: &Listener, issues: &mut Vec<Issue>) {
+    let at = |field: &str| format!("listeners.{name}.{field}");
+    if listener.tls.is_some() {
+        let problem = "not with protocol \"shadowsocks\", which encrypts by itself";
+        issues.push(Issue::new(at("tls"), problem));
+    }
+    let Some(settings) = &listener.shadowsocks else {
+        let problem = "missing, with the method and the key: { method = \"2022-blake3-aes-128-gcm\", key = \"...\" }";
+        issues.push(Issue::new(at("shadowsocks"), problem));
+        return;
+    };
+    let method = settings.method();
+    let problem = match (&settings.key, listener.proxy.auth()) {
+        (None, _) if method.is_2022() => format!(
+            "missing: method \"{method}\" needs {} random bytes in Base64, as openssl rand -base64 {0} prints",
+            method.key_len()
+        ),
+        (None, false) => {
+            "missing: without proxy.auth, it is what lets clients use the proxy".to_owned()
+        }
+        (Some(_), true) if !method.is_2022() => format!(
+            "not with method \"{method}\", where each consumer has a password: only the methods that start with 2022 have a key of the listener besides"
+        ),
+        _ => return,
+    };
+    issues.push(Issue::new(at("shadowsocks.key"), problem));
 }
 
 /// Each rule sends connections somewhere, by listeners and consumers that there are.
@@ -110,11 +160,13 @@ mod tests {
         issues.into_iter().map(|issue| issue.path).collect()
     }
 
-    /// A consumer with a password and one without.
+    /// A consumer with the hash of a password, one without any, and one with the password itself.
     const CONSUMERS: &str = r#"
         [consumers.alice]
         password_hash = "$2y$05$atrG/e30xORMbAv1bZIkc.h3rExQKJ.8OeGA.FH5MZmlRoe1gClGC"
         [consumers.keys-only]
+        [consumers.carol]
+        password = "correct horse"
     "#;
 
     /// Proxies let consumers with a password in, may use TLS, and stand open only where few can
@@ -152,8 +204,22 @@ mod tests {
             protocol = "socks5"
             access = {{ allow = ["192.168.0.0/16"] }}
             proxy = {{ auth = false }}
+            [listeners.ss]
+            listen = ["0.0.0.0:8388", "[::]:8388"]
+            protocol = "shadowsocks"
+            shadowsocks = {{ key = "AAAAAAAAAAAAAAAAAAAAAA==" }}
+            proxy = {{ consumers = ["carol"] }}
+            [listeners.ss-old]
+            listen = ["0.0.0.0:8389"]
+            protocol = "shadowsocks"
+            shadowsocks = {{ method = "aes-256-gcm" }}
+            [listeners.ss-shared]
+            listen = ["0.0.0.0:8390"]
+            protocol = "shadowsocks"
+            shadowsocks = {{ method = "chacha20-ietf-poly1305", key = "any text" }}
+            proxy = {{ auth = false, udp = false }}
             [rules.mail]
-            match = {{ ports = [25], listeners = ["all"], consumers = ["keys-only"] }}
+            match = {{ ports = [25], listeners = ["all", "ss"], consumers = ["keys-only"] }}
             outbound = "block"
             "#
         );
@@ -188,6 +254,29 @@ mod tests {
             listen = ["127.0.0.1:1085"]
             protocol = "socks5"
             proxy = {{ udp = false, udp_ports = "1-2", udp_address = "::1" }}
+            [listeners.f-key]
+            listen = ["127.0.0.1:1086"]
+            protocol = "shadowsocks"
+            tls = {{ certificates = [] }}
+            proxy = {{ udp_ports = "1-2", udp_address = "::1" }}
+            [listeners.g-old]
+            listen = ["127.0.0.1:1087"]
+            protocol = "shadowsocks"
+            shadowsocks = {{ method = "aes-128-gcm", key = "unused" }}
+            proxy = {{ consumers = ["alice", "carol"] }}
+            [listeners.h-shared]
+            listen = ["127.0.0.1:1088"]
+            protocol = "shadowsocks"
+            shadowsocks = {{ method = "aes-128-gcm" }}
+            proxy = {{ auth = false }}
+            [listeners.i-new]
+            listen = ["127.0.0.1:1089"]
+            protocol = "shadowsocks"
+            shadowsocks = {{}}
+            [listeners.j-mixed]
+            listen = ["127.0.0.1:1090"]
+            protocol = "mixed"
+            shadowsocks = {{ key = "unused" }}
             [routes.r]
             listeners = ["b-odd"]
             respond = {{ status = 204 }}
@@ -207,6 +296,16 @@ mod tests {
             "listeners.d-http.proxy.udp",
             "listeners.e-off.proxy.udp_ports",
             "listeners.e-off.proxy.udp_address",
+            "listeners.f-key.proxy.udp_ports",
+            "listeners.f-key.proxy.udp_address",
+            "listeners.f-key.tls",
+            "listeners.f-key.shadowsocks",
+            "listeners.f-key.tls.certificates",
+            "listeners.g-old.shadowsocks.key",
+            "listeners.g-old.proxy.consumers[0]",
+            "listeners.h-shared.shadowsocks.key",
+            "listeners.i-new.shadowsocks.key",
+            "listeners.j-mixed.shadowsocks",
             "routes.r.listeners[0]",
             "rules.r.outbound",
             "rules.r.match.listeners[1]",
@@ -214,5 +313,38 @@ mod tests {
             "rules.r.match.consumers[1]",
         ];
         assert_eq!(problems(&text), expected);
+    }
+
+    /// Shadowsocks takes its addresses for TCP and for UDP, unless it passes no datagrams on.
+    #[test]
+    fn finds_conflicts_of_both_transports() {
+        let with = |protocol: &str, proxy: &str| {
+            format!(
+                r#"
+                [listeners.other]
+                listen = ["127.0.0.1:8388"]
+                protocol = "{protocol}"
+                [listeners.ss]
+                listen = ["0.0.0.0:8388"]
+                protocol = "shadowsocks"
+                shadowsocks = {{ key = "AAAAAAAAAAAAAAAAAAAAAA==" }}
+                proxy = {{ {proxy} }}
+                "#
+            )
+        };
+        for (protocol, proxy, conflicts) in [
+            ("socks5", "", true),
+            ("udp", "", true),
+            ("socks5", "udp = false", true),
+            ("udp", "udp = false", false),
+        ] {
+            let found = problems(&with(protocol, proxy));
+            let expected: &[&str] = if conflicts {
+                &["listeners.ss.listen[0]"]
+            } else {
+                &[]
+            };
+            assert_eq!(found, expected, "{protocol} {proxy}");
+        }
     }
 }

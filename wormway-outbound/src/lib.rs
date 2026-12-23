@@ -6,9 +6,8 @@
 //! and the gateway reaches upstreams through them. What goes straight out has its name looked up
 //! here; other proxies look names up themselves, in whatever network they are.
 
-pub mod address;
+mod addresses;
 mod datagrams;
-mod destination;
 mod dial;
 mod engine;
 mod error;
@@ -24,8 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wormway_core::config::Name;
 use wormway_runtime::Stream;
 
+pub use wormway_protocols::{Destination, Host};
+
+pub use crate::addresses::Addresses;
 pub use crate::datagrams::{Exit, Received, Target};
-pub use crate::destination::{Addresses, Destination, Host};
 use crate::dial::Sources;
 pub use crate::engine::Outbounds;
 pub use crate::error::{ConnectError, Failure};

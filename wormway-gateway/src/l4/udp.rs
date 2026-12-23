@@ -106,6 +106,7 @@ impl Service for UdpService {
     fn start_flow(
         self: Arc<Self>,
         client: DatagramClient,
+        first: &mut [u8],
         shutdown: Shutdown,
     ) -> Option<StartedFlow> {
         let peer = client.peer();
@@ -118,6 +119,7 @@ impl Service for UdpService {
         match self.open(ends, &mut trip, &mut tried) {
             Ok(passage) => {
                 self.common.strangers.connect();
+                passage.take(&client, first);
                 let passage = Arc::new(passage);
                 let outcome = Outcome {
                     status: 200,
@@ -322,7 +324,7 @@ struct Passage {
 impl Flow for Passage {
     /// Sends the datagram on to the target, unless the flow takes nothing more or the client
     /// belongs somewhere else by now.
-    fn take(&self, datagram: &[u8]) -> bool {
+    fn take(&self, _: &DatagramClient, datagram: &mut [u8]) -> bool {
         if !self.belongs() {
             self.asked.close();
             self.wake.notify_one();

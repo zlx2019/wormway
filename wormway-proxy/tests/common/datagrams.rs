@@ -70,15 +70,14 @@ async fn ask_for_port(mut control: TcpStream) -> (TcpStream, Vec<u8>) {
     (control, reply)
 }
 
+#[allow(dead_code, reason = "not every client speaks SOCKS5")]
 impl Client {
     /// Gets a port at `proxy`, as alice.
-    #[allow(dead_code, reason = "some tests need no name")]
     pub async fn new(proxy: SocketAddr) -> Self {
         Self::with_port(ask(proxy).await).await
     }
 
     /// Gets a port at `proxy`, which lets everyone in.
-    #[allow(dead_code, reason = "most tests sign in")]
     pub async fn open(proxy: SocketAddr) -> Self {
         let mut control = connect(proxy).await;
         assert_eq!(exchange(&mut control, &[5, 1, 0], 2).await, [5, 0]);

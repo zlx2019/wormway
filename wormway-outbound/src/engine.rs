@@ -8,10 +8,10 @@ use arc_swap::ArcSwap;
 use tokio_rustls::TlsConnector;
 use wormway_core::config::{self, Config, Issue, Name, OutboundProtocol, Rule, TargetAddress};
 use wormway_dns::Resolver;
+use wormway_protocols::{Destination, Host};
 use wormway_runtime::{BoxFuture, Engine, Services, Staged};
 use wormway_tls::{Certificates, ClientSettings, client_config};
 
-use crate::destination::{Destination, Host};
 use crate::dial::Sources;
 use crate::server::{Credentials, Server, Speaks};
 use crate::socks5::MAX_CREDENTIAL;

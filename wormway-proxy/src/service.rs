@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio::io::AsyncBufReadExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout};
@@ -17,9 +17,10 @@ use wormway_accounts::{Account, Accounts, Counter};
 use wormway_core::config::{Listener, Name, PortRange, Protocol, Transport};
 use wormway_dns::Resolver;
 use wormway_outbound::{Addresses, ConnectError, Destination, Kind, Outbound};
+use wormway_protocols::shadowsocks::Replays;
 use wormway_runtime::{
-    AccessLog, BoxError, BoxFuture, Connection, Connections, Service, ServiceFactory, Shutdown,
-    Stream, keep_alive,
+    AccessLog, BoxError, BoxFuture, Connection, Connections, DatagramClient, Service,
+    ServiceFactory, Shutdown, StartedFlow, Stream, keep_alive,
 };
 use wormway_tls::Certificates;
 
@@ -31,7 +32,7 @@ use crate::refusal::Refusal;
 use crate::rules::{Asked, Rules};
 use crate::telemetry::ListenerMetrics;
 use crate::tunnel::Tunnel;
-use crate::{http, socks5};
+use crate::{http, shadowsocks, socks5};
 
 /// How long a client may take to complete the TLS handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,6 +55,10 @@ pub(crate) struct Shared {
     pub(crate) resolver: Resolver,
     /// The rules in effect; there are some before any client comes.
     pub(crate) rules: Arc<ArcSwapOption<Rules>>,
+    /// What the listeners that speak Shadowsocks know of their clients.
+    pub(crate) shadowsocks: Arc<ArcSwap<shadowsocks::Servers>>,
+    /// The requests that those have seen of late.
+    pub(crate) replays: Replays,
     /// Keeps clients on the internet.
     pub(crate) guard: Guard,
     /// The open connections, for the Admin API.
@@ -87,7 +92,7 @@ impl ServiceFactory for ProxyListeners {
             private_networks: settings.private_networks(),
             connect_timeout: settings.connect_timeout().get(),
             idle_timeout: settings.idle_timeout().get(),
-            udp: settings.udp(listener.tls.is_some()),
+            udp: listener.proxies_datagrams(),
             udp_ports: settings.udp_ports,
             udp_address: settings.udp_address,
             udp_turn: AtomicU16::new(0),
@@ -146,6 +151,23 @@ impl Service for ProxyService {
             }
         })
     }
+
+    /// Finds the session in the datagrams of clients that speak Shadowsocks.
+    fn session_of(&self, datagram: &mut [u8]) -> Option<u64> {
+        let servers = self.shared.shadowsocks.load();
+        servers.get(&self.listener)?.session_of(datagram)
+    }
+
+    /// Starts a session for a client that speaks Shadowsocks. While the listener drains, it goes on
+    /// until it is silent for a moment.
+    fn start_flow(
+        self: Arc<Self>,
+        client: DatagramClient,
+        first: &mut [u8],
+        shutdown: Shutdown,
+    ) -> Option<StartedFlow> {
+        shadowsocks::start_session(self, &client, first, shutdown)
+    }
 }
 
 /// What the connection of a client has become.
@@ -157,7 +179,7 @@ pub(crate) enum Opened {
     /// A connection to its destination.
     Tunnel(Tunnel),
     /// The one that it keeps open while it sends datagrams.
-    Association(Box<Association>),
+    Association(Association),
 }
 
 /// What a client speaks.
@@ -175,15 +197,14 @@ impl ProxyService {
     /// Serves a client until it is done, or until its connection is something else than one that
     /// asks for things, which is returned.
     async fn open(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> Option<Opened> {
-        let mut client = Client {
-            address: SocketAddr::new(conn.peer.ip().to_canonical(), conn.peer.port()),
-            proxy: conn.proxy.map(|proxy| proxy.ip().to_canonical()),
-            // An error means that the client is gone.
-            local: conn.stream.local_addr().ok()?.ip(),
-            tls: None,
-        };
+        // An error means that the client is gone.
+        let local = conn.stream.local_addr().ok()?;
+        let mut client = Client::new(conn.peer, conn.proxy, local);
         // The connection works without it.
         let _ = keep_alive(&conn.stream);
+        if self.protocol == Protocol::Shadowsocks {
+            return shadowsocks::serve(self, conn.stream, client).await;
+        }
         let (stream, spoken) = match self.start(conn.stream, &mut client).await {
             Ok(started) => started?,
             Err(refusal) => {
@@ -271,11 +292,22 @@ impl ProxyService {
         };
         passage.consumer = known.map(|account| account.name().clone());
         let account = signed_in?;
+        self.admit(&account)?;
+        Ok(account)
+    }
+
+    /// Checks that the consumer with `account` is one of those that may use this proxy.
+    pub(crate) fn admit(&self, account: &Account) -> Result<(), Refusal> {
         let allowed = self.consumers.as_ref();
         if allowed.is_some_and(|allowed| !allowed.contains(account.name())) {
             return Err(Refusal::forbidden("the consumer may not use this proxy"));
         }
-        Ok(account)
+        Ok(())
+    }
+
+    /// Returns what it knows of clients that speak Shadowsocks.
+    pub(crate) fn shadowsocks(&self) -> Option<Arc<shadowsocks::Server>> {
+        self.shared.shadowsocks.load().get(&self.listener).cloned()
     }
 
     /// Connects to `destination` in the way that the rules say, and notes in `passage` how far it

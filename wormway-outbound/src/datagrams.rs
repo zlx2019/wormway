@@ -9,9 +9,9 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::UdpSocket;
+use wormway_protocols::address::{self, Header, MAX_LEN, Written};
 use wormway_runtime::{Stream, bind_datagrams, connect_datagrams, send_datagram, send_datagram_to};
 
-use crate::address::{self, Header, MAX_LEN, Written};
 use crate::dial::Sources;
 use crate::error::ConnectError;
 
@@ -242,7 +242,7 @@ impl Association {
         let length = loop {
             let mut buffer = ReadBuf::new(scratch);
             match self.socket.poll_recv(cx, &mut buffer) {
-                Poll::Ready(Ok(())) if address::split(buffer.filled()).is_some() => {
+                Poll::Ready(Ok(())) if address::split_datagram(buffer.filled()).is_some() => {
                     break buffer.filled().len();
                 }
                 // An error is about something that was sent before, and what has no sender is
@@ -251,7 +251,7 @@ impl Association {
                 Poll::Pending => return Poll::Pending,
             }
         };
-        let received = address::split(&scratch[..length]);
+        let received = address::split_datagram(&scratch[..length]);
         Poll::Ready(received.map(|(from, payload)| Received { from, payload }))
     }
 

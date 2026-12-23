@@ -72,7 +72,8 @@ impl Consumer {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ConsumerLimits {
-    /// The most connections at once. Default: no limit.
+    /// The most connections at once. Datagrams over `shadowsocks` need none, and count for nothing
+    /// here. Default: no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connections: Option<NonZeroU32>,
     /// The most bytes per second each way, such as `"10MiB"`. Default: no limit.

@@ -98,6 +98,14 @@ impl Refusal {
         }
     }
 
+    /// The client gets nothing, and does not get to know why, which is `detail`.
+    pub(crate) fn unspoken(status: u16, detail: String) -> Self {
+        Self {
+            detail: Some(detail),
+            ..Self::new(status, Reply::Failed, "refused")
+        }
+    }
+
     /// There was no time left to connect to the destination.
     pub(crate) const fn timed_out() -> Self {
         Self::new(504, Reply::HostUnreachable, "connecting timed out")

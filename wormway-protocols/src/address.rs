@@ -44,14 +44,19 @@ impl Header {
     }
 }
 
-/// Splits a datagram into the destination in front, as it is written, and what is for that.
-/// Fragments are nobody's, as for most others.
-pub fn split(datagram: &[u8]) -> Option<(&[u8], &[u8])> {
+/// Splits a datagram of SOCKS5 into the destination in front, as it is written, and what is for
+/// that. Fragments are nobody's, as for most others.
+pub fn split_datagram(datagram: &[u8]) -> Option<(&[u8], &[u8])> {
     let ([_, _, fragment], rest) = datagram.split_first_chunk()?;
     if *fragment != 0 {
         return None;
     }
-    rest.split_at_checked(length(rest)?)
+    split(rest)
+}
+
+/// Splits `bytes` into the destination that they start with, as it is written, and the rest.
+pub fn split(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    bytes.split_at_checked(length(bytes)?)
 }
 
 /// Writes `destination`. Names have room, since none has more than 253 bytes.
@@ -156,15 +161,21 @@ mod tests {
         let header = Header::new(to.as_bytes()).unwrap();
         assert_eq!(header.as_bytes(), b"\0\0\0\x01\xc0\x00\x02\x01\x00\x35");
         let datagram = [header.as_bytes(), b"payload"].concat();
-        assert_eq!(split(&datagram), Some((to.as_bytes(), &b"payload"[..])));
-        assert_eq!(split(header.as_bytes()), Some((to.as_bytes(), &b""[..])));
+        assert_eq!(
+            split_datagram(&datagram),
+            Some((to.as_bytes(), &b"payload"[..]))
+        );
+        assert_eq!(
+            split_datagram(header.as_bytes()),
+            Some((to.as_bytes(), &b""[..]))
+        );
         assert!(Header::new(&[0; 259]).is_some() && Header::new(&[0; 260]).is_none());
         for broken in [&b""[..], b"\0\0\0", b"\0\0\0\x01\xc0", b"\0\0\0\x09aaaaaaa"] {
-            assert_eq!(split(broken), None, "{broken:?}");
+            assert_eq!(split_datagram(broken), None, "{broken:?}");
         }
         let mut fragment = datagram.clone();
         fragment[2] = 1;
-        assert_eq!(split(&fragment), None);
+        assert_eq!(split_datagram(&fragment), None);
     }
 
     /// Whatever a datagram holds, its parts are where they say, and a destination that was read
@@ -179,7 +190,7 @@ mod tests {
         ];
         let mut read = 0;
         for datagram in garbled(&datagrams, 20_000) {
-            let Some((written, payload)) = split(&datagram) else {
+            let Some((written, payload)) = split_datagram(&datagram) else {
                 continue;
             };
             assert_eq!(datagram[PREFIX.len()..], [written, payload].concat());

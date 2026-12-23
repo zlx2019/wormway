@@ -14,18 +14,20 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::upstream::is_host_name;
 use super::{Duration, IpNet, Name, TextRegex};
 
-/// Settings of a listener with protocol `socks5`, `http_proxy` or `mixed`: who may use the proxy,
-/// and how far it goes.
+/// Settings of a listener that is a proxy, with protocol `socks5`, `http_proxy`, `mixed` or
+/// `shadowsocks`: who may use it, and how far it goes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProxySettings {
     /// Ask clients for the name and the password of a consumer. Without it, whoever can connect
     /// may use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are
-    /// found and abused within hours. Default: `true`.
+    /// found and abused within hours. With protocol `shadowsocks`, the key of the listener is what
+    /// clients need instead. Default: `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<bool>,
-    /// The consumers that may use the proxy. Default: every one with a password.
+    /// The consumers that may use the proxy. Default: every one with a password, which protocol
+    /// `shadowsocks` needs as `password`, since a hash is not enough to encrypt with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub consumers: Vec<Name>,
     /// Let clients reach addresses that are not on the internet as well: those of this machine,
@@ -41,16 +43,17 @@ pub struct ProxySettings {
     /// How long both sides of a connection may be silent before it is closed. Default: `"10m"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout: Option<Duration>,
-    /// Pass datagrams on as well, for clients that speak SOCKS5: each one that asks for it gets a
-    /// UDP port of its own. Datagrams are not encrypted, so with `tls` the default is `false`,
-    /// otherwise `true`.
+    /// Pass datagrams on as well. Clients that speak SOCKS5 get a UDP port of their own when they
+    /// ask for it; what they send there is not encrypted, so with `tls` the default is `false`.
+    /// With protocol `shadowsocks`, datagrams come in at the addresses of the listener. Default:
+    /// `true` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp: Option<bool>,
-    /// The ports that clients send their datagrams to, such as `"40000-40999"`, one for each
-    /// client at a time. Firewalls have to let them in. Default: any free port.
+    /// The ports that clients send their datagrams to with SOCKS5, such as `"40000-40999"`, one
+    /// for each client at a time. Firewalls have to let them in. Default: any free port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_ports: Option<PortRange>,
-    /// The IP address that clients are told to send their datagrams to. Default: the one that they
+    /// The IP address that clients are told to send their datagrams to with SOCKS5. Default: the one that they
     /// have connected to; if that is a private one behind address translation, clients are told
     /// to use the address that they know, which most do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,12 +85,6 @@ impl ProxySettings {
     /// Returns how long both sides of a connection may be silent.
     pub fn idle_timeout(&self) -> Duration {
         self.idle_timeout.unwrap_or(Self::DEFAULT_IDLE_TIMEOUT)
-    }
-
-    /// Whether clients that speak SOCKS5 may send datagrams, on a listener with TLS if
-    /// `encrypted`.
-    pub fn udp(&self, encrypted: bool) -> bool {
-        self.udp.unwrap_or(!encrypted)
     }
 
     /// Whether every setting is left out.
@@ -174,6 +171,16 @@ pub enum Transport {
     Tcp,
     /// Datagrams.
     Udp,
+}
+
+impl fmt::Display for Transport {
+    /// Writes the name used in the configuration file.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        })
+    }
 }
 
 /// A condition on the name of a destination.
@@ -608,13 +615,11 @@ mod tests {
         assert!(plain.auth() && !plain.private_networks() && plain.is_default());
         assert_eq!(plain.connect_timeout(), Duration::from_secs(10));
         assert_eq!(plain.idle_timeout(), Duration::from_secs(600));
-        // Datagrams are not encrypted, which clients of a proxy with TLS may not expect.
-        assert!(plain.udp(false) && !plain.udp(true));
         let settings: ProxySettings = toml::from_str(
             "auth = false\nconsumers = [\"alice\"]\nprivate_networks = true\nconnect_timeout = \"5s\"\nidle_timeout = \"1h\"\nudp = true\nudp_ports = \"40000-40999\"\nudp_address = \"203.0.113.5\"\n",
         )
         .unwrap();
-        assert!(!settings.auth() && settings.private_networks() && settings.udp(true));
+        assert!(!settings.auth() && settings.private_networks());
         let ports = settings.udp_ports.map(PortRange::ports);
         assert_eq!(ports, Some(40000..=40999));
         assert_eq!(settings.connect_timeout(), Duration::from_secs(5));

@@ -18,8 +18,8 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Sleep};
 use wormway_core::config::{Name, Transport};
-use wormway_outbound::address::{self, NAME};
 use wormway_outbound::{Destination, Exit, Kind, Outbound, Received, Target};
+use wormway_protocols::address::{self, NAME};
 use wormway_runtime::{Direction, Listing, Meter, Pass};
 
 use crate::passage::{Client, Passage, Tally, Wish};

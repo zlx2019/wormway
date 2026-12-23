@@ -173,6 +173,8 @@ export const zh: Messages = {
     noNames: "还没有定义。",
     choose: "请选择…",
     secretKind: "机密的来源",
+    text: "文字",
+    generate: "生成",
     env: "环境变量",
     file: "文件",
     access: "按地址控制访问",
@@ -488,15 +490,28 @@ export const zh: Messages = {
       socks5: "SOCKS5 代理。客户端自己说明目的地，代理规则决定怎么去。",
       http_proxy:
         "HTTP 代理，支持 CONNECT 与普通请求。客户端自己说明目的地，代理规则决定怎么去。",
+      shadowsocks:
+        "Shadowsocks 服务端，在同样的地址上收 TCP 与 UDP。客户端自己说明目的地，代理规则决定怎么去。",
     },
     mixed: "代理：SOCKS5 与 HTTP",
     socks5: "代理：SOCKS5",
     httpProxy: "代理：HTTP",
+    shadowsocks: "代理：Shadowsocks",
+    shadowsocksHint: "客户端怎么加密，两边的设置要一致。",
+    method: "加密方法",
+    methodHint:
+      "2022 开头的在调用方很多时更快，并能识破重放；其余的留给还不支持它们的客户端。",
+    key: "监听器的密钥",
+    keyHint:
+      "Base64 形式的随机字节。客户端把它写在自己的密钥前面，中间用冒号隔开。",
+    keySharedHint: "知道它的人都能使用这个代理。",
     proxy: "代理",
     proxyHint: "谁可以使用这个代理，以及它能通到哪里。",
     proxyAuth: "客户端需要登录",
     proxyAuthHint:
       "用调用方的名称和密码登录。关闭后，凡能连上的人都能使用，因此只能监听回环地址，或限定允许的地址。",
+    proxyKeysHint:
+      "每个调用方有自己的密钥，由密码得出。关闭后，客户端只需要监听器的密钥。",
     proxyConsumers: "调用方",
     proxyConsumersHint:
       "哪些调用方可以使用这个代理；不选则为所有设置了密码的调用方。",
@@ -510,6 +525,7 @@ export const zh: Messages = {
     udp: "数据报（UDP）",
     udpHint:
       "SOCKS5 客户端请求时会得到一个自己专用的 UDP 端口。数据报没有加密，因此启用 TLS 时默认关闭。",
+    udpHereHint: "数据报从同样的地址进来，走 UDP。",
     udpPorts: "UDP 端口",
     udpPortsHint:
       "客户端把数据报发往这些端口，同一时间每个客户端占用一个，防火墙需要放行；留空则使用任意空闲端口。",
@@ -578,7 +594,8 @@ export const zh: Messages = {
     dns: "DNS 提供方",
     provider: "提供方",
     apiToken: "API token",
-    apiTokenHint: "从环境变量或文件读取；Wormway 只保存它在哪里。",
+    apiTokenHint:
+      "直接写文字时，能看到配置的人就能看到它；写环境变量或文件则配置里只有引用。",
     expires: "到期",
     none: "还未签发",
     expired: "已过期",
@@ -704,7 +721,8 @@ export const zh: Messages = {
     signInHint: "对方代理需要用户名和密码时打开。",
     username: "用户名",
     password: "密码",
-    passwordHint: "配置里只写引用：Wormway 的环境变量，或所在机器上的文件。",
+    passwordHint:
+      "直接写文字时，能看到配置的人就能看到它；写环境变量或文件则配置里只有引用。",
     udp: "转发数据报",
     udpHint:
       "数据报不加密，所以用 TLS 时默认关闭。关闭后，规则发到这里的数据报会被丢弃。",

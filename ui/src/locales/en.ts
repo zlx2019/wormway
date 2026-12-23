@@ -174,6 +174,8 @@ export const en = {
     noNames: "None defined yet.",
     choose: "Choose…",
     secretKind: "Where the secret is",
+    text: "Text",
+    generate: "Generate",
     env: "Environment variable",
     file: "File",
     access: "Access by address",
@@ -506,15 +508,28 @@ export const en = {
         "A SOCKS5 proxy. Clients name their destinations, and the proxy rules say how to get there.",
       http_proxy:
         "An HTTP proxy, for CONNECT and plain requests. Clients name their destinations, and the proxy rules say how to get there.",
+      shadowsocks:
+        "A Shadowsocks server, over TCP and UDP at the same addresses. Clients name their destinations, and the proxy rules say how to get there.",
     },
     mixed: "Proxy: SOCKS5 and HTTP",
     socks5: "Proxy: SOCKS5",
     httpProxy: "Proxy: HTTP",
+    shadowsocks: "Proxy: Shadowsocks",
+    shadowsocksHint: "How clients encrypt; they need the same settings.",
+    method: "Method",
+    methodHint:
+      "Those that start with 2022 are quicker with many consumers, and see through what is sent again. The others are for clients that do not have them.",
+    key: "Key of the listener",
+    keyHint:
+      "Random bytes in Base64. Clients put it in front of the key of their consumer, with a colon in between.",
+    keySharedHint: "Whoever knows it may use the proxy.",
     proxy: "Proxy",
     proxyHint: "Who may use the proxy, and how far it goes.",
     proxyAuth: "Clients sign in",
     proxyAuthHint:
       "With the name and the password of a consumer. Without it, everyone who can connect may use the proxy, so it takes loopback addresses or allowed addresses then.",
+    proxyKeysHint:
+      "Each consumer has a key of its own, which comes from the password. Without it, the key of the listener is all that clients need.",
     proxyConsumers: "Consumers",
     proxyConsumersHint:
       "Those that may use the proxy; every one with a password when none is chosen.",
@@ -530,6 +545,7 @@ export const en = {
     udp: "Datagrams (UDP)",
     udpHint:
       "Clients that speak SOCKS5 get a UDP port of their own when they ask for one. Datagrams are not encrypted, so this is off by default with TLS.",
+    udpHereHint: "Datagrams come in at the same addresses, over UDP.",
     udpPorts: "UDP ports",
     udpPortsHint:
       "Where clients send their datagrams, one port for each client at a time; firewalls have to let them in. Any free port when empty.",
@@ -616,7 +632,7 @@ export const en = {
     provider: "Provider",
     apiToken: "API token",
     apiTokenHint:
-      "Read from an environment variable or a file; Wormway keeps only where it is.",
+      "Whoever can read the configuration can read a text; with an environment variable or a file, it only says where the token is.",
     expires: "Expires",
     none: "Not issued yet",
     expired: "Expired",
@@ -756,7 +772,7 @@ export const en = {
     username: "Name",
     password: "Password",
     passwordHint:
-      "The configuration only refers to it: an environment variable of Wormway, or a file on its machine.",
+      "Whoever can read the configuration can read a text; with an environment variable or a file, it only says where the password is.",
     udp: "Pass datagrams on",
     udpHint:
       "They are not encrypted, so with TLS this is off by default. Without it, datagrams that a rule sends here are dropped.",

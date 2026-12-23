@@ -1,4 +1,4 @@
-import { PlusIcon, Trash2Icon } from "lucide-react"
+import { DicesIcon, PlusIcon, Trash2Icon } from "lucide-react"
 import {
   createContext,
   type ReactNode,
@@ -9,6 +9,7 @@ import {
 } from "react"
 import { useTranslation } from "react-i18next"
 
+import { Reveal } from "@/components/password"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -684,20 +685,41 @@ export function Choice({
   )
 }
 
-/** A secret that the configuration refers to: an environment variable, `{ env }`, or a file,
- * `{ file }`, such as `variable` or `file`. */
+/** Where a secret is: in the configuration itself, in an environment variable or in a file. */
+type SecretKind = "text" | "env" | "file"
+
+/** Returns where the secret `value` is, and the text, the variable or the path. */
+function readSecret(value: Json | undefined): [SecretKind, string] {
+  if (!isObject(value)) {
+    return ["text", typeof value === "string" ? value : ""]
+  }
+  const kind = "file" in value ? "file" : "env"
+  return [kind, String(value[kind] ?? "")]
+}
+
+/** A secret that the configuration holds, or refers to: an environment variable, `{ env }`, or a
+ * file, `{ file }`, such as `variable` or `file`. With `generate`, a new one can be made. */
 export function SecretSetting({
   path,
   label,
   hint,
   variable,
   file,
-}: SettingProps & { variable: string; file: string }) {
+  generate,
+}: SettingProps & {
+  variable: string
+  file: string
+  generate?: () => string
+}) {
   const { t } = useTranslation()
   const id = useId()
+  const [shown, setShown] = useState(false)
   const { value, set, messages, readOnly } = useSetting(path)
-  const kind = isObject(value) && "file" in value ? "file" : "env"
-  const text = isObject(value) ? String(value[kind] ?? "") : ""
+  const [kind, text] = readSecret(value)
+  /** Puts `next` where a secret of this `kind` is. */
+  function write(kind: string, next: string) {
+    set(kind === "text" ? next || undefined : { [kind]: next })
+  }
   return (
     <Row id={id} label={label} hint={hint} messages={messages}>
       <div className="flex gap-2">
@@ -706,20 +728,39 @@ export function SecretSetting({
           className="shrink-0"
           disabled={readOnly}
           aria-label={t("form.secretKind")}
-          onChange={(event) => set({ [event.target.value]: text })}
+          // The one is never the name of the other.
+          onChange={(event) => write(event.target.value, "")}
         >
+          <NativeSelectOption value="text">{t("form.text")}</NativeSelectOption>
           <NativeSelectOption value="env">{t("form.env")}</NativeSelectOption>
           <NativeSelectOption value="file">{t("form.file")}</NativeSelectOption>
         </NativeSelect>
         <Input
           id={id}
+          type={kind === "text" && !shown ? "password" : "text"}
+          // Not one to sign in with here.
+          autoComplete="off"
           value={text}
           className="font-mono"
-          placeholder={kind === "env" ? variable : file}
+          placeholder={{ text: undefined, env: variable, file }[kind]}
           disabled={readOnly}
           aria-invalid={messages.length > 0}
-          onChange={(event) => set({ [kind]: event.target.value })}
+          onChange={(event) => write(kind, event.target.value)}
         />
+        {kind === "text" && <Reveal shown={shown} onChange={setShown} />}
+        {kind === "text" && generate && !readOnly && (
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              setShown(true)
+              set(generate())
+            }}
+          >
+            <DicesIcon />
+            {t("form.generate")}
+          </Button>
+        )}
       </div>
     </Row>
   )

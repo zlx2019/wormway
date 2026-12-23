@@ -456,7 +456,7 @@
           ]
         },
         "connections": {
-          "description": "The most connections at once. Default: no limit.",
+          "description": "The most connections at once. Datagrams over `shadowsocks` need none, and count for nothing\nhere. Default: no limit.",
           "format": "uint32",
           "minimum": 1,
           "type": [
@@ -1139,7 +1139,7 @@
           "type": "array"
         },
         "max_connections": {
-          "description": "The most connections open at once; more are closed right away. With protocol `udp`, the\nmost flows, one for each address and port that sends; datagrams of more are dropped.\nDefault: no limit, and 16384 with `udp`, where anyone can start flows from addresses that\nare not theirs.",
+          "description": "The most connections open at once; more are closed right away. With protocol `udp`, the\nmost flows, one for each address and port that sends; datagrams of more are dropped. With\n`shadowsocks`, the sessions of clients that send datagrams count as well.\nDefault: no limit, and 16384 with `udp`, where anyone can start flows from addresses that\nare not theirs.",
           "format": "uint32",
           "minimum": 1,
           "type": [
@@ -1161,7 +1161,7 @@
               "$ref": "#/definitions/ProxySettings"
             }
           ],
-          "description": "Settings of the proxy, for protocols `socks5`, `http_proxy` and `mixed`."
+          "description": "Settings of the proxy, for protocols `socks5`, `http_proxy`, `mixed` and `shadowsocks`."
         },
         "proxy_protocol": {
           "description": "The trusted proxies start every connection with a header of the PROXY protocol, version 1\nor 2, that tells the address of the client. A connection from one of them without the\nheader is closed; those from other addresses go without. Needs `trusted_proxies`.\nDefault: `false`.",
@@ -1169,6 +1169,17 @@
             "boolean",
             "null"
           ]
+        },
+        "shadowsocks": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ShadowsocksSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How clients encrypt, for protocol `shadowsocks`."
         },
         "tls": {
           "anyOf": [
@@ -1498,6 +1509,11 @@
           "const": "mixed",
           "description": "Both of them at the same addresses: the first byte tells which one a client speaks.",
           "type": "string"
+        },
+        {
+          "const": "shadowsocks",
+          "description": "A Shadowsocks server: connections and datagrams, encrypted with keys that both sides\nknow. Clients name their destinations as with the other proxies. Needs `shadowsocks`.",
+          "type": "string"
         }
       ]
     },
@@ -1518,10 +1534,10 @@
     },
     "ProxySettings": {
       "additionalProperties": false,
-      "description": "Settings of a listener with protocol `socks5`, `http_proxy` or `mixed`: who may use the proxy,\nand how far it goes.",
+      "description": "Settings of a listener that is a proxy, with protocol `socks5`, `http_proxy`, `mixed` or\n`shadowsocks`: who may use it, and how far it goes.",
       "properties": {
         "auth": {
-          "description": "Ask clients for the name and the password of a consumer. Without it, whoever can connect\nmay use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are\nfound and abused within hours. Default: `true`.",
+          "description": "Ask clients for the name and the password of a consumer. Without it, whoever can connect\nmay use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are\nfound and abused within hours. With protocol `shadowsocks`, the key of the listener is what\nclients need instead. Default: `true`.",
           "type": [
             "boolean",
             "null"
@@ -1536,7 +1552,7 @@
           ]
         },
         "consumers": {
-          "description": "The consumers that may use the proxy. Default: every one with a password.",
+          "description": "The consumers that may use the proxy. Default: every one with a password, which protocol\n`shadowsocks` needs as `password`, since a hash is not enough to encrypt with.",
           "items": {
             "pattern": "^[a-z0-9_-]{1,64}$",
             "type": "string"
@@ -1559,14 +1575,14 @@
           ]
         },
         "udp": {
-          "description": "Pass datagrams on as well, for clients that speak SOCKS5: each one that asks for it gets a\nUDP port of its own. Datagrams are not encrypted, so with `tls` the default is `false`,\notherwise `true`.",
+          "description": "Pass datagrams on as well. Clients that speak SOCKS5 get a UDP port of their own when they\nask for it; what they send there is not encrypted, so with `tls` the default is `false`.\nWith protocol `shadowsocks`, datagrams come in at the addresses of the listener. Default:\n`true` otherwise.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "udp_address": {
-          "description": "The IP address that clients are told to send their datagrams to. Default: the one that they\nhave connected to; if that is a private one behind address translation, clients are told\nto use the address that they know, which most do.",
+          "description": "The IP address that clients are told to send their datagrams to with SOCKS5. Default: the one that they\nhave connected to; if that is a private one behind address translation, clients are told\nto use the address that they know, which most do.",
           "format": "ip",
           "type": [
             "string",
@@ -1592,7 +1608,7 @@
               "type": "null"
             }
           ],
-          "description": "The ports that clients send their datagrams to, such as `\"40000-40999\"`, one for each\nclient at a time. Firewalls have to let them in. Default: any free port."
+          "description": "The ports that clients send their datagrams to with SOCKS5, such as `\"40000-40999\"`, one\nfor each client at a time. Firewalls have to let them in. Default: any free port."
         }
       },
       "type": "object"
@@ -2321,6 +2337,65 @@
           "format": "uint",
           "minimum": 1,
           "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ShadowsocksMethod": {
+      "description": "How Shadowsocks encrypts.",
+      "oneOf": [
+        {
+          "const": "2022-blake3-aes-128-gcm",
+          "description": "Shadowsocks 2022 with AES-128-GCM.",
+          "type": "string"
+        },
+        {
+          "const": "2022-blake3-aes-256-gcm",
+          "description": "Shadowsocks 2022 with AES-256-GCM.",
+          "type": "string"
+        },
+        {
+          "const": "aes-128-gcm",
+          "description": "AES-128-GCM, with a key from a password.",
+          "type": "string"
+        },
+        {
+          "const": "aes-256-gcm",
+          "description": "AES-256-GCM, with a key from a password.",
+          "type": "string"
+        },
+        {
+          "const": "chacha20-ietf-poly1305",
+          "description": "ChaCha20-Poly1305, with a key from a password, for clients whose processor has no\ninstructions for AES.",
+          "type": "string"
+        }
+      ]
+    },
+    "ShadowsocksSettings": {
+      "additionalProperties": false,
+      "description": "Settings of a listener with protocol `shadowsocks`: how it encrypts, and with which key.",
+      "properties": {
+        "key": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The key of the listener. The methods of 2022 need one, random bytes in Base64: 16 of them\nfor `aes-128`, as `openssl rand -base64 16` prints them, 32 for `aes-256`. Clients put it\nin front of their own as the password, with a colon in between. The other methods have\none, any text, only when `proxy.auth` is `false`: whoever knows it may use the proxy then."
+        },
+        "method": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ShadowsocksMethod"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How connections and datagrams are encrypted, which clients have to know. Those that start\nwith `2022` are quicker with many consumers and see through what is sent again; the others\nare for clients that do not have them. Default: `\"2022-blake3-aes-128-gcm\"`."
         }
       },
       "type": "object"

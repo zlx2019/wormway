@@ -59,6 +59,7 @@ pub async fn closed() -> SocketAddr {
 }
 
 /// The configuration of consumer `name` with password `secret` and the settings `more`.
+#[allow(dead_code, reason = "not every test needs one with a hash")]
 pub fn consumer(name: &str, more: &str) -> String {
     let hash = bcrypt::hash("secret", 4).expect("hash");
     format!("[consumers.{name}]\npassword_hash = \"{hash}\"\n{more}\n")

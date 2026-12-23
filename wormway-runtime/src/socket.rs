@@ -11,11 +11,14 @@ use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-use wormway_core::config::{Name, ServerSettings};
+use wormway_core::config::{Name, ServerSettings, Transport};
 
-use crate::datagram::{DatagramSocket, receive_loop};
+use crate::datagram::{DatagramSocket, Flows, receive_loop};
 use crate::host::Host;
 use crate::service::Connection;
+
+/// How often a free port is looked for that both TCP and UDP have.
+const PORT_TRIES: usize = 16;
 
 /// How the listening sockets are opened, from the static settings.
 #[derive(Clone, Copy, Debug)]
@@ -52,36 +55,6 @@ impl SocketOptions {
     }
 }
 
-/// What a socket takes: TCP and UDP have ports of their own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Transport {
-    /// TCP connections.
-    Tcp,
-    /// UDP datagrams.
-    Udp,
-}
-
-impl std::fmt::Display for Transport {
-    /// Formats the transport for the log.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Tcp => "tcp",
-            Self::Udp => "udp",
-        })
-    }
-}
-
-impl Transport {
-    /// Returns what listeners with `protocol` take.
-    pub(crate) fn of(protocol: wormway_core::config::Protocol) -> Self {
-        if protocol.takes_datagrams() {
-            Self::Udp
-        } else {
-            Self::Tcp
-        }
-    }
-}
-
 /// Bound sockets of one address that do not take anything yet.
 pub(crate) struct Bound {
     /// Address from the configuration.
@@ -100,16 +73,48 @@ enum Opened {
     Udp(Vec<DatagramSocket>),
 }
 
-/// Binds `addr` as `options` say, for what `transport` says, and registers the sockets with the
-/// runtime of `handle`.
+/// Binds `addr` for each of `transports` as `options` say, and registers the sockets with the
+/// runtime of `handle`. Port 0 stands for a port that is free for all of them.
 pub(crate) fn bind(
     addr: SocketAddr,
-    transport: Transport,
+    transports: &[Transport],
     options: SocketOptions,
     handle: &Handle,
-) -> io::Result<Bound> {
+) -> io::Result<Vec<Bound>> {
     // Register with the data-plane runtime, not with the runtime applying the configuration.
     let _runtime = handle.enter();
+    let looks = addr.port() == 0 && transports.len() > 1;
+    let mut tries = if looks { PORT_TRIES } else { 1 };
+    loop {
+        tries -= 1;
+        match bind_all(addr, transports, options) {
+            Err(error) if tries > 0 && error.kind() == io::ErrorKind::AddrInUse => {}
+            bound => return bound,
+        }
+    }
+}
+
+/// Binds `addr` for each of `transports`, see [`bind`]: the others at the port that the first one
+/// got.
+fn bind_all(
+    addr: SocketAddr,
+    transports: &[Transport],
+    options: SocketOptions,
+) -> io::Result<Vec<Bound>> {
+    let mut bound: Vec<Bound> = Vec::with_capacity(transports.len());
+    for &transport in transports {
+        let at = bound.first().map_or(addr, |first| first.local);
+        bound.push(Bound {
+            configured: addr,
+            ..bind_one(at, transport, options)?
+        });
+    }
+    Ok(bound)
+}
+
+/// Binds `addr` for `transport` as `options` say, and registers the sockets with the current
+/// runtime.
+fn bind_one(addr: SocketAddr, transport: Transport, options: SocketOptions) -> io::Result<Bound> {
     let (local, opened) = match transport {
         Transport::Tcp => {
             let open = |addr| open(addr, options);
@@ -192,8 +197,10 @@ impl Bound {
                 Transport::Tcp
             }
             Opened::Udp(sockets) => {
+                let flows = Arc::new(Flows::default());
                 for socket in sockets {
-                    handle.spawn(receive_loop(socket, target.clone(), stop.clone()));
+                    let (flows, target) = (flows.clone(), target.clone());
+                    handle.spawn(receive_loop(socket, flows, target, stop.clone()));
                 }
                 Transport::Udp
             }

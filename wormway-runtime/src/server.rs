@@ -20,7 +20,7 @@ use crate::health::UpstreamReport;
 use crate::host::Host;
 use crate::service::{BoxError, ServiceFactory, Services};
 use crate::snapshot::Snapshot;
-use crate::socket::{self, Bound, Socket, SocketOptions, Transport};
+use crate::socket::{self, Bound, Socket, SocketOptions};
 use crate::stats::TrafficReport;
 use crate::telemetry;
 use crate::tls::{AcmeCertificateReport, CertificateReport};
@@ -60,11 +60,11 @@ struct Plan {
     /// Services of the new configuration: reused ones for unchanged listeners, new ones for the
     /// others.
     hosts: BTreeMap<Name, (Listener, Arc<Host>)>,
-    /// The socket of every address in the new configuration, with its listener.
+    /// The sockets of every address in the new configuration, with its listener.
     sockets: Vec<(Name, Planned)>,
 }
 
-/// Where the socket of one address comes from.
+/// Where the sockets of one address for TCP or for UDP come from.
 enum Planned {
     /// The running socket at this index of `State::sockets` keeps accepting.
     Kept(usize),
@@ -170,7 +170,10 @@ impl Server {
             .map(|name| (name.clone(), Vec::new()))
             .collect();
         for socket in &state.sockets {
-            if let Some(addrs) = listeners.get_mut(&socket.owner) {
+            // One that takes both TCP and UDP has two sockets.
+            if let Some(addrs) = listeners.get_mut(&socket.owner)
+                && !addrs.contains(&socket.local)
+            {
                 addrs.push(socket.local);
             }
         }
@@ -325,32 +328,34 @@ impl Server {
         let mut kept = vec![false; state.sockets.len()];
         let mut sockets = Vec::new();
         for (name, (listener, host)) in &hosts {
-            let transport = Transport::of(listener.protocol);
             for &addr in &listener.listen {
-                // A fixed port keeps its socket whichever listener takes it over. Port 0 binds
-                // any free port, so its socket is kept only for the same, unchanged service.
-                let reusable = |&(i, socket): &(usize, &Socket)| {
-                    !kept[i]
-                        && socket.configured == addr
-                        && socket.transport == transport
-                        && (addr.port() != 0 || Arc::ptr_eq(&socket.target.load(), host))
-                };
-                let planned = match state.sockets.iter().enumerate().find(reusable) {
-                    Some((i, _)) => {
-                        kept[i] = true;
-                        Planned::Kept(i)
+                let mut missing = Vec::new();
+                for &transport in listener.transports() {
+                    // A fixed port keeps its socket whichever listener takes it over. Port 0
+                    // binds any free port, so its socket is kept only for the same, unchanged
+                    // service.
+                    let reusable = |&(i, socket): &(usize, &Socket)| {
+                        !kept[i]
+                            && socket.configured == addr
+                            && socket.transport == transport
+                            && (addr.port() != 0 || Arc::ptr_eq(&socket.target.load(), host))
+                    };
+                    match state.sockets.iter().enumerate().find(reusable) {
+                        Some((i, _)) => {
+                            kept[i] = true;
+                            sockets.push((name.clone(), Planned::Kept(i)));
+                        }
+                        None => missing.push(transport),
                     }
-                    None => Planned::New(
-                        socket::bind(addr, transport, self.socket_options, &self.handle).map_err(
-                            |source| ApplyError::Bind {
-                                listener: name.clone(),
-                                addr,
-                                source,
-                            },
-                        )?,
-                    ),
-                };
-                sockets.push((name.clone(), planned));
+                }
+                let bound = socket::bind(addr, &missing, self.socket_options, &self.handle);
+                let bound = bound.map_err(|source| ApplyError::Bind {
+                    listener: name.clone(),
+                    addr,
+                    source,
+                })?;
+                let bound = bound.into_iter().map(Planned::New);
+                sockets.extend(bound.map(|planned| (name.clone(), planned)));
             }
         }
         Ok(Plan { hosts, sockets })

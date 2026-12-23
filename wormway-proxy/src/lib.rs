@@ -1,9 +1,9 @@
-//! The proxies of Wormway: clients name where they want to go, with SOCKS5 or HTTP, and the rules
-//! of the configuration say how they get there.
+//! The proxies of Wormway: clients name where they want to go, with SOCKS5, HTTP or Shadowsocks,
+//! and the rules of the configuration say how they get there.
 //!
-//! [`Proxy`] serves the listeners with protocol `socks5`, `http_proxy` and `mixed`. A client signs
-//! in as a consumer unless the listener has no `auth`, and asks for a connection to a destination,
-//! or sends a plain HTTP request for a server. The first of the rules that match decides which
+//! [`Proxy`] serves the listeners with protocol `socks5`, `http_proxy`, `mixed` and `shadowsocks`. A
+//! client signs in as a consumer unless the listener has no `auth`, and asks for a connection to a
+//! destination, sends datagrams, or a plain HTTP request for a server. The first of the rules that match decides which
 //! outbound that goes through: straight to the destination, to another proxy, or nowhere. What
 //! goes straight out does not get to destinations that are not on the internet unless the
 //! listener has `private_networks`, whatever names stand for them.
@@ -19,23 +19,26 @@ mod passage;
 mod refusal;
 mod rules;
 mod service;
+mod shadowsocks;
 mod socks5;
 mod telemetry;
 mod tunnel;
 
 use std::sync::Arc;
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use wormway_accounts::Accounts;
 use wormway_core::config::Protocol;
 use wormway_dns::Resolver;
 use wormway_outbound::Outbounds;
+use wormway_protocols::shadowsocks::Replays;
 use wormway_runtime::{AccessLog, Connections, Services};
 use wormway_tls::Certificates;
 
 use crate::guard::Guard;
 use crate::rules::Ruling;
 use crate::service::{ProxyListeners, Shared};
+use crate::shadowsocks::KeyRing;
 
 /// The proxies. [`Proxy::register`] adds them to the services of the runtime.
 pub struct Proxy {
@@ -62,6 +65,8 @@ impl Proxy {
                 certificates,
                 resolver,
                 rules: Arc::new(ArcSwapOption::empty()),
+                shadowsocks: Arc::new(ArcSwap::default()),
+                replays: Replays::default(),
                 guard: Guard::default(),
                 connections: Connections::default(),
                 access_log: None,
@@ -84,8 +89,18 @@ impl Proxy {
             target: self.shared.rules.clone(),
             outbounds: self.outbounds,
         });
+        services.add_engine(KeyRing {
+            target: self.shared.shadowsocks.clone(),
+            accounts: self.shared.accounts.clone(),
+            base: self.shared.certificates.base().to_owned(),
+        });
         let listeners = ProxyListeners(Arc::new(self.shared));
-        for protocol in [Protocol::Socks5, Protocol::HttpProxy, Protocol::Mixed] {
+        for protocol in [
+            Protocol::Socks5,
+            Protocol::HttpProxy,
+            Protocol::Mixed,
+            Protocol::Shadowsocks,
+        ] {
             services.register(protocol, listeners.clone());
         }
     }

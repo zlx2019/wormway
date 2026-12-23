@@ -113,7 +113,8 @@ protocol = "udp"
 max_connections = 16384                  # default with "udp", where it counts flows; the other
                                          # protocols have it too, without a limit by default
 
-# Proxies: "socks5", "http_proxy" (CONNECT and plain requests), or "mixed", which takes both.
+# Proxies: "socks5", "http_proxy" (CONNECT and plain requests), "mixed", which takes both, and
+# "shadowsocks", see below.
 # Clients sign in as one of the consumers below, by its name and its password; consumers names
 # those that may, by default all of them. auth = false lets everyone in who can connect, so it
 # takes loopback addresses or access.allow. private_networks = true lets clients reach addresses
@@ -126,6 +127,22 @@ max_connections = 16384                  # default with "udp", where it counts f
 listen = ["0.0.0.0:1080"]
 protocol = "mixed"
 proxy = { auth = true, consumers = ["alice"], private_networks = false, connect_timeout = "10s", idle_timeout = "10m", udp = true, udp_ports = "40000-40999" }
+
+# Protocol "shadowsocks" encrypts connections and datagrams, which come in at the same addresses
+# over TCP and UDP. The methods of Shadowsocks 2022 need a key of the listener, random bytes in
+# Base64, 16 of them for aes-128 (openssl rand -base64 16) and 32 for aes-256: clients have it in
+# front of their own, with a colon in between. Theirs comes from the password of the consumer,
+# which is taken as it is if it is such a key itself. A hash of the password is not enough here.
+# The older methods have no key of the listener, and slow down with many consumers. With
+# proxy.auth = false, key is all that clients need, whatever the method.
+[listeners.shadowsocks]
+listen = ["0.0.0.0:8388", "[::]:8388"]
+protocol = "shadowsocks"
+shadowsocks = { method = "2022-blake3-aes-128-gcm", key = "EPLPmjCJLT5pzPhDIbk7Xg==" }
+                                         # or "2022-blake3-aes-256-gcm"; "aes-128-gcm",
+                                         # "aes-256-gcm" and "chacha20-ietf-poly1305" without key;
+                                         # key can be { env = "..." } or { file = "..." } as well
+proxy = { udp = true }                   # as above, but for udp_ports and udp_address
 
 # Where the connections of the proxies go: outbound is "direct", "block" or one of [outbounds].
 # Of the rules that match, the one with the highest priority decides, then the first by name;

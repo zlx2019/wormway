@@ -13,7 +13,7 @@ use super::{
     AccessLogFormat, AcmeChallenge, ApiKeyHash, Balance, Config, ConfigSource, Duration, Files,
     HashKey, HeaderName, HeaderRules, HealthCheckKind, Issue, LimitKey, Name, PathPattern,
     Placeholder, Redirect, Rewrite, Route, Rule, Secret, Target, TargetAddress, Template,
-    TextRegex, Upstream, UpstreamProtocol, UpstreamTls, ValueCondition,
+    TextRegex, Transport, Upstream, UpstreamProtocol, UpstreamTls, ValueCondition,
 };
 use crate::routing::{is_hidden, normalize_path};
 
@@ -323,23 +323,24 @@ fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
 /// No two sockets of the process, listeners and the Admin API included, claim the same address.
 /// TCP and UDP have ports of their own.
 fn check_address_conflicts(config: &Config, issues: &mut Vec<Issue>) {
-    // Addresses checked so far, with the path of the setting that claims each one and whether
-    // it is for UDP.
-    let mut claimed = vec![("admin.listen".to_owned(), config.admin.listen, false)];
+    // Addresses checked so far, with the path of the setting that claims each one and what it
+    // is for.
+    let admin = config.admin.listen;
+    let mut claimed = vec![("admin.listen".to_owned(), admin, &[Transport::Tcp][..])];
     for (name, listener) in &config.listeners {
-        let udp = listener.protocol.takes_datagrams();
+        let transports = listener.transports();
         for (i, addr) in listener.listen.iter().enumerate() {
             let path = format!("listeners.{name}.listen[{i}]");
-            let other = claimed
-                .iter()
-                .find(|(_, taken, by_udp)| *by_udp == udp && overlaps(taken, addr));
+            let other = claimed.iter().find(|(_, taken, by)| {
+                by.iter().any(|transport| transports.contains(transport)) && overlaps(taken, addr)
+            });
             if let Some((other, taken, _)) = other {
                 issues.push(Issue::new(
                     &path,
                     format!("{addr} overlaps {other} ({taken})"),
                 ));
             }
-            claimed.push((path, *addr, udp));
+            claimed.push((path, *addr, transports));
         }
     }
 }

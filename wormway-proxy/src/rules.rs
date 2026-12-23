@@ -79,10 +79,10 @@ impl Rules {
         }
         // Stable, so that rules of the same priority stay in the order of their names.
         rules.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
-        let own_ports = |datagrams: bool| {
+        let own_ports = |transport| {
             let listeners = config.listeners.values();
             listeners
-                .filter(|listener| listener.protocol.takes_datagrams() == datagrams)
+                .filter(|listener| listener.transports().contains(&transport))
                 .flat_map(|listener| &listener.listen)
                 .map(|address| address.port())
                 .collect()
@@ -90,7 +90,7 @@ impl Rules {
         Ok(Self {
             rules: rules.into_iter().map(|(_, rule)| rule).collect(),
             direct: outbounds.direct(),
-            own_ports: [own_ports(false), own_ports(true)],
+            own_ports: [own_ports(Transport::Tcp), own_ports(Transport::Udp)],
         })
     }
 

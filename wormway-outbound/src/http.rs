@@ -6,9 +6,9 @@ use std::io;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use wormway_protocols::Destination;
 use wormway_runtime::Stream;
 
-use crate::destination::Destination;
 use crate::error::{ConnectError, Failure};
 use crate::server::{Credentials, hung_up};
 
@@ -150,7 +150,7 @@ mod tests {
     use wormway_testing::garbled;
 
     use super::*;
-    use crate::destination::Host;
+    use wormway_protocols::Host;
 
     /// Two sides of a connection, once over TCP and once with something in between.
     async fn pairs() -> [(Stream, Stream); 2] {

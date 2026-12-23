@@ -28,6 +28,7 @@ mod proxy;
 mod route;
 mod secret;
 mod settings;
+mod shadowsocks;
 mod size;
 mod template;
 mod time_format;
@@ -76,6 +77,7 @@ pub use settings::{
     AccessLogSettings, AcmeSettings, AdminSettings, ConfigSettings, ConfigSource, LogFormat,
     LogSettings, ServerSettings, StorageSettings, TimeZone,
 };
+pub use shadowsocks::{ShadowsocksMethod, ShadowsocksSettings};
 pub use size::{ByteSize, ParseByteSizeError};
 pub use template::{CertField, Part, Placeholder, Template, UnknownPlaceholder};
 pub use time_format::{InvalidTimeFormat, TimeFormat};

@@ -67,7 +67,7 @@ pub(super) fn check_listener(name: &Name, listener: &Listener, issues: &mut Vec<
             "not with protocol \"tls\", which passes TLS on as it is: protocol \"tcp\" ends it here",
         ));
     }
-    if listener.protocol.takes_datagrams() {
+    if listener.protocol == Protocol::Udp {
         for (field, set) in [
             ("tls", listener.tls.is_some()),
             ("trusted_proxies", !listener.trusted_proxies.is_empty()),
@@ -244,7 +244,9 @@ fn check_hosts(
             Protocol::Udp => false,
             Protocol::Http | Protocol::Tcp => listener.tls.is_some(),
             // Reported elsewhere: they take no routes.
-            Protocol::Socks5 | Protocol::HttpProxy | Protocol::Mixed => true,
+            Protocol::Socks5 | Protocol::HttpProxy | Protocol::Mixed | Protocol::Shadowsocks => {
+                true
+            }
         };
         if !learns {
             let problem = format!(

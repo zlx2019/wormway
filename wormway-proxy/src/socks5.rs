@@ -9,11 +9,11 @@ use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Instant, timeout, timeout_at};
 use wormway_accounts::Account;
-use wormway_outbound::address::{self, Written};
 use wormway_outbound::{Destination, Host};
+use wormway_protocols::address::{self, Written};
 use wormway_runtime::Stream;
 
-use crate::association::Association;
+use crate::association::{Association, PortHolder};
 use crate::passage::{Client, Passage, Tally, Wish};
 use crate::refusal::{Refusal, Reply};
 use crate::service::{Opened, ProxyService};
@@ -86,13 +86,13 @@ pub(crate) async fn serve(
                     wire.reply(Reply::Succeeded, told).await.ok()?;
                     // Each destination that the client sends to has a line of its own.
                     passage.withdraw();
-                    return Some(Opened::Association(Box::new(Association {
-                        control: wire.stream,
-                        socket,
-                        from: client.address.ip(),
+                    let holder = PortHolder::new(wire.stream, socket, client.address.ip());
+                    return Some(Opened::Association(Association {
+                        caller: Box::new(holder),
                         datagrams,
                         idle: service.idle_timeout,
-                    })));
+                        shutdown: None,
+                    }));
                 }
                 Err(refusal) => refusal,
             }

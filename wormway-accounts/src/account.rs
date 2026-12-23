@@ -219,20 +219,35 @@ impl Account {
     /// Opens a session on `listener`, which counts as a connection until it is dropped, if the
     /// consumer may come in and has fewer than it may.
     pub fn open(self: &Arc<Self>, listener: &Name) -> Result<Session, Refusal> {
+        self.open_as(listener, true)
+    }
+
+    /// Opens a session on `listener` like [`Account::open`] that does not count as a connection:
+    /// one for datagrams, whose end nobody tells, stays for a while after the client has
+    /// forgotten it.
+    pub fn open_uncounted(self: &Arc<Self>, listener: &Name) -> Result<Session, Refusal> {
+        self.open_as(listener, false)
+    }
+
+    /// Opens a session on `listener`, which counts as a connection if it `counts`.
+    fn open_as(self: &Arc<Self>, listener: &Name, counts: bool) -> Result<Session, Refusal> {
         // Taken before the check: whoever is turned away after it is told through this one.
         let end = self.end().clone();
         self.check(SystemTime::now())?;
-        let most = self.settings.load().connections.unwrap_or(usize::MAX);
-        let enter = |open: usize| (open < most).then(|| open + 1);
-        self.connections
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, enter)
-            .map_err(|_| Refusal::TooManyConnections)?;
+        if counts {
+            let most = self.settings.load().connections.unwrap_or(usize::MAX);
+            let enter = |open: usize| (open < most).then(|| open + 1);
+            self.connections
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, enter)
+                .map_err(|_| Refusal::TooManyConnections)?;
+        }
         let counter = self.counter(listener);
         counter.connect();
         Ok(Session {
             account: self.clone(),
             counter,
             end,
+            counts,
         })
     }
 
@@ -308,7 +323,7 @@ impl Settings {
     }
 }
 
-/// A connection of a consumer, counted until it is dropped. As the [`Meter`] of a relay it counts
+/// A connection of a consumer, mostly counted until it is dropped. As the [`Meter`] of a relay it counts
 /// the bytes, keeps to the bandwidth of the consumer, and stops when its quota is used up.
 #[derive(Debug)]
 pub struct Session {
@@ -318,6 +333,8 @@ pub struct Session {
     counter: Counter,
     /// Tells the session to end.
     end: CancellationToken,
+    /// Whether it counts as a connection.
+    counts: bool,
 }
 
 impl Session {
@@ -376,7 +393,9 @@ impl Meter for Session {
 impl Drop for Session {
     /// The connection is over.
     fn drop(&mut self) {
-        self.account.connections.fetch_sub(1, Ordering::Relaxed);
+        if self.counts {
+            self.account.connections.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 

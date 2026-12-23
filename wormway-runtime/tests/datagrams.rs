@@ -29,16 +29,33 @@ struct Echo {
 }
 
 impl Service for Echo {
-    /// Starts a flow that lasts until its client sends `end`.
-    fn start_flow(self: Arc<Self>, client: DatagramClient, _: Shutdown) -> Option<StartedFlow> {
+    /// Finds the session `7` in `#7: text`, and turns the `#` into `=`.
+    fn session_of(&self, datagram: &mut [u8]) -> Option<u64> {
+        let [mark @ b'#', number, b':', ..] = datagram else {
+            return None;
+        };
+        *mark = b'=';
+        Some(u64::from(*number - b'0'))
+    }
+
+    /// Starts a flow that lasts until its client sends `end`, unless the datagram is `no`.
+    fn start_flow(
+        self: Arc<Self>,
+        client: DatagramClient,
+        first: &mut [u8],
+        _: Shutdown,
+    ) -> Option<StartedFlow> {
+        if first == b"no" {
+            return None;
+        }
         let number = self.flows.fetch_add(1, Ordering::SeqCst) + 1;
         let ended = Arc::new(Notify::new());
         let flow = EchoFlow {
-            client,
             greeting: format!("{} {number}", self.service),
             answered: AtomicBool::new(false),
             ended: ended.clone(),
         };
+        flow.take(&client, first);
         Some(StartedFlow {
             flow: Arc::new(flow),
             until: Box::pin(async move { ended.notified().await }),
@@ -48,8 +65,6 @@ impl Service for Echo {
 
 /// A flow of [`Echo`].
 struct EchoFlow {
-    /// The client to answer.
-    client: DatagramClient,
     /// What comes before the datagram in an answer.
     greeting: String,
     /// Whether it has answered anything.
@@ -61,7 +76,7 @@ struct EchoFlow {
 impl Flow for EchoFlow {
     /// Answers the datagram, and ends the flow if it says so. Refuses `next`, unless it is the
     /// first one, and ends a while later.
-    fn take(&self, datagram: &[u8]) -> bool {
+    fn take(&self, client: &DatagramClient, datagram: &mut [u8]) -> bool {
         let first = !self.answered.swap(true, Ordering::SeqCst);
         if datagram == b"next" && !first {
             let ended = self.ended.clone();
@@ -73,7 +88,7 @@ impl Flow for EchoFlow {
         }
         let text = String::from_utf8_lossy(datagram);
         let answer = format!("{} {text}", self.greeting);
-        self.client.send(answer.as_bytes()).expect("answer");
+        client.send(answer.as_bytes()).expect("answer");
         if datagram == b"end" {
             self.ended.notify_one();
         }
@@ -110,6 +125,7 @@ async fn start(text: &str) -> Server {
     let mut services = Services::new();
     services.register(Protocol::Udp, EchoFactory::default());
     services.register(Protocol::Tcp, EchoFactory::default());
+    services.register(Protocol::Shadowsocks, EchoFactory::default());
     let server = Server::start(Handle::current(), services, parse(text)).await;
     server.unwrap_or_else(|error| panic!("cannot start: {error}"))
 }
@@ -166,6 +182,30 @@ async fn replaces_flows_that_take_nothing_more() {
     assert_eq!(ask(&one, "b").await, "1 2 b");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(ask(&one, "c").await, "1 2 c");
+}
+
+/// Datagrams of a session have one flow wherever they come from, and get their answers there.
+/// What the service made of a datagram when it looked for the session is what the flow gets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_sessions_together() {
+    let server = start("[listeners.dns]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"udp\"\n").await;
+    let dns = addr(&server, "dns").await;
+    let (one, two) = (client(dns).await, client(dns).await);
+    assert_eq!(ask(&one, "#1: a").await, "1 1 =1: a");
+    assert_eq!(ask(&two, "#1: b").await, "1 1 =1: b");
+    assert_eq!(ask(&one, "#2: c").await, "1 2 =2: c");
+    assert_eq!(ask(&one, "d").await, "1 3 d");
+    assert_eq!(ask(&one, "#1: e").await, "1 1 =1: e");
+}
+
+/// A datagram that the service has no flow for is lost, and nothing keeps the client from trying
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drops_what_services_do_not_take() {
+    let server = start("[listeners.dns]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"udp\"\n").await;
+    let one = client(addr(&server, "dns").await).await;
+    assert_eq!(ask_within(&one, "no", SILENCE).await, None);
+    assert_eq!(ask(&one, "yes").await, "1 1 yes");
 }
 
 /// When the settings of a listener change, its socket stays, and so do the flows until the
@@ -225,11 +265,61 @@ async fn limits_flows() {
     assert_eq!(ask_within(&none, "d", SILENCE).await, None);
 }
 
+/// A listener that takes both connections and datagrams has one service for them, at one address
+/// that is told once, also when any free port will do. It can give one of them up and take it
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takes_both_transports() {
+    let config = |listen: &str, udp: bool| {
+        parse(&format!(
+            r#"
+            [listeners.ss]
+            listen = ["{listen}"]
+            protocol = "shadowsocks"
+            shadowsocks = {{ method = "aes-128-gcm", key = "secret" }}
+            proxy = {{ auth = false, udp = {udp} }}
+            "#
+        ))
+    };
+    let server = start("").await;
+    server
+        .apply(config("127.0.0.1:0", true))
+        .await
+        .expect("apply");
+    assert_eq!(server.listeners().await["ss"].len(), 1);
+    let any = addr(&server, "ss").await;
+    TcpStream::connect(any).await.expect("connect");
+    assert_eq!(ask(&client(any).await, "a").await, "1 1 a");
+
+    // Now the port is a fixed one.
+    server.apply(parse("")).await.expect("apply nothing");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let fixed = any.to_string();
+    server.apply(config(&fixed, true)).await.expect("apply");
+    let one = client(any).await;
+    assert_eq!(ask(&one, "b").await, "2 2 b");
+    server
+        .apply(config(&fixed, false))
+        .await
+        .expect("apply without UDP");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(ask_within(&one, "c", SILENCE).await, None);
+    TcpStream::connect(any).await.expect("connect without UDP");
+    server.apply(config(&fixed, true)).await.expect("apply");
+    assert_eq!(ask(&client(any).await, "d").await, "4 3 d");
+}
+
 /// TCP and UDP listeners can have the same port, and one address is taken once by each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shares_ports_with_tcp() {
-    let taken = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-    let port = taken.local_addr().expect("address").port();
+    // One that is free for both.
+    let (taken, port) = loop {
+        let taken = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let port = taken.local_addr().expect("address").port();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            break (taken, port);
+        }
+    };
     let both = format!(
         "[listeners.tcp]\nlisten = [\"127.0.0.1:{port}\"]\nprotocol = \"tcp\"\n\
          [listeners.udp]\nlisten = [\"127.0.0.1:{port}\"]\nprotocol = \"udp\"\n"

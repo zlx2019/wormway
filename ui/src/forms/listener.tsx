@@ -9,6 +9,7 @@ import {
   NamesSetting,
   NumberSetting,
   RowsSetting,
+  SecretSetting,
   Section,
   SelectSetting,
   SwitchSetting,
@@ -16,6 +17,7 @@ import {
   useDraft,
 } from "@/components/draft"
 import { useNames } from "@/components/entity"
+import { randomKey } from "@/components/password"
 import { FieldGroup } from "@/components/ui/field"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import type { Json, JsonObject } from "@/lib/api"
@@ -23,13 +25,21 @@ import { isObject, setIn, without } from "@/lib/draft"
 
 /** The protocols of listeners, and the settings that each one does not have. */
 const PROTOCOLS = {
-  http: ["proxy"],
-  tcp: ["http", "proxy"],
-  tls: ["http", "proxy", "tls"],
-  udp: ["http", "proxy", "tls", "trusted_proxies", "proxy_protocol"],
-  mixed: ["http"],
-  socks5: ["http"],
-  http_proxy: ["http"],
+  http: ["proxy", "shadowsocks"],
+  tcp: ["http", "proxy", "shadowsocks"],
+  tls: ["http", "proxy", "shadowsocks", "tls"],
+  udp: [
+    "http",
+    "proxy",
+    "shadowsocks",
+    "tls",
+    "trusted_proxies",
+    "proxy_protocol",
+  ],
+  mixed: ["http", "shadowsocks"],
+  socks5: ["http", "shadowsocks"],
+  http_proxy: ["http", "shadowsocks"],
+  shadowsocks: ["http", "tls"],
 } as const
 
 /** A protocol of a listener. */
@@ -38,9 +48,24 @@ type Protocol = keyof typeof PROTOCOLS
 /** Whether listeners with `protocol` are proxies, whose clients name their destinations. */
 export function isProxy(protocol: Json | undefined): boolean {
   return (
-    protocol === "mixed" || protocol === "socks5" || protocol === "http_proxy"
+    protocol === "mixed" ||
+    protocol === "socks5" ||
+    protocol === "http_proxy" ||
+    protocol === "shadowsocks"
   )
 }
+
+/** The methods of Shadowsocks, with the bytes that the key of the listener has; the older ones
+ * make it from a password. */
+const METHODS: Record<string, number | undefined> = {
+  "2022-blake3-aes-128-gcm": 16,
+  "2022-blake3-aes-256-gcm": 32,
+  "aes-128-gcm": undefined,
+  "aes-256-gcm": undefined,
+  "chacha20-ietf-poly1305": undefined,
+}
+/** The method of listeners that do not say. */
+const DEFAULT_METHOD = "2022-blake3-aes-128-gcm"
 
 /** The protocol of a listener. Another one takes the settings away that it does not have. */
 function ProtocolSetting({ protocol }: { protocol: Protocol }) {
@@ -50,10 +75,17 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
   function choose(next: Protocol) {
     update((current) => {
       const rest = without(current, PROTOCOLS[next])
-      const changed: JsonObject = { ...rest, protocol: next }
-      return next !== "tcp" && isObject(changed.tls)
-        ? setIn(changed, "tls.alpn", undefined)
-        : changed
+      let changed: JsonObject = { ...rest, protocol: next }
+      if (next !== "tcp" && isObject(changed.tls)) {
+        changed = setIn(changed, "tls.alpn", undefined)
+      }
+      if (next === "shadowsocks") {
+        for (const setting of ["udp_ports", "udp_address"]) {
+          changed = setIn(changed, `proxy.${setting}`, undefined)
+        }
+        changed.shadowsocks ??= { key: randomKey(16) }
+      }
+      return changed
     })
   }
   return (
@@ -69,9 +101,55 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
         { value: "mixed", label: t("listeners.mixed") },
         { value: "socks5", label: t("listeners.socks5") },
         { value: "http_proxy", label: t("listeners.httpProxy") },
+        { value: "shadowsocks", label: t("listeners.shadowsocks") },
       ]}
       onChange={(next) => choose(next as Protocol)}
     />
+  )
+}
+
+/** How clients that speak Shadowsocks encrypt, and the key of the listener if there is one. */
+function ShadowsocksSettings() {
+  const { t } = useTranslation()
+  const { draft, update } = useDraft()
+  const settings = isObject(draft.shadowsocks) ? draft.shadowsocks : {}
+  const method = String(settings.method ?? DEFAULT_METHOD)
+  const length = METHODS[method]
+  const shared = isObject(draft.proxy) && draft.proxy.auth === false
+  /** Switches to the method `next`, and to a key that it can use. */
+  function choose(next: string) {
+    update((current) => {
+      const changed = setIn(
+        current,
+        "shadowsocks.method",
+        next === DEFAULT_METHOD ? undefined : next
+      )
+      const bytes = METHODS[next]
+      if (bytes === length || isObject(settings.key)) return changed
+      const key = bytes === undefined ? undefined : randomKey(bytes)
+      return setIn(changed, "shadowsocks.key", key)
+    })
+  }
+  return (
+    <Group title="Shadowsocks" hint={t("listeners.shadowsocksHint")}>
+      <Choice
+        label={t("listeners.method")}
+        hint={t("listeners.methodHint")}
+        value={method}
+        options={Object.keys(METHODS).map((value) => ({ value, label: value }))}
+        onChange={choose}
+      />
+      {(length !== undefined || shared || settings.key !== undefined) && (
+        <SecretSetting
+          path="shadowsocks.key"
+          label={t("listeners.key")}
+          hint={t(shared ? "listeners.keySharedHint" : "listeners.keyHint")}
+          variable="SHADOWSOCKS_KEY"
+          file="secrets/shadowsocks.key"
+          generate={() => randomKey(length ?? 16)}
+        />
+      )}
+    </Group>
   )
 }
 
@@ -81,12 +159,15 @@ function ProxySettings({ protocol }: { protocol: Protocol }) {
   const { t } = useTranslation()
   const { draft } = useDraft()
   const consumers = useNames("consumers")
+  const encrypts = protocol === "shadowsocks"
   return (
     <Group title={t("listeners.proxy")} hint={t("listeners.proxyHint")}>
       <SwitchSetting
         path="proxy.auth"
         label={t("listeners.proxyAuth")}
-        hint={t("listeners.proxyAuthHint")}
+        hint={t(
+          encrypts ? "listeners.proxyKeysHint" : "listeners.proxyAuthHint"
+        )}
         fallback={true}
       />
       <NamesSetting
@@ -113,13 +194,15 @@ function ProxySettings({ protocol }: { protocol: Protocol }) {
         placeholder="10m"
       />
       {protocol !== "http_proxy" && (
+        <SwitchSetting
+          path="proxy.udp"
+          label={t("listeners.udp")}
+          hint={t(encrypts ? "listeners.udpHereHint" : "listeners.udpHint")}
+          fallback={draft.tls === undefined}
+        />
+      )}
+      {(protocol === "mixed" || protocol === "socks5") && (
         <>
-          <SwitchSetting
-            path="proxy.udp"
-            label={t("listeners.udp")}
-            hint={t("listeners.udpHint")}
-            fallback={draft.tls === undefined}
-          />
           <TextSetting
             path="proxy.udp_ports"
             label={t("listeners.udpPorts")}
@@ -234,6 +317,7 @@ export function ListenerForm() {
           )}
         </Section>
       )}
+      {has("shadowsocks") && <ShadowsocksSettings />}
       {has("proxy") && <ProxySettings protocol={protocol} />}
       {has("trusted_proxies") && (
         <Group title={t("listeners.proxies")} hint={t("listeners.proxiesHint")}>

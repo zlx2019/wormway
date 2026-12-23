@@ -7,7 +7,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{AccessRules, Duration, ErrorPages, HeaderName, IpNet, Name, ProxySettings};
+use super::{
+    AccessRules, Duration, ErrorPages, HeaderName, IpNet, Name, ProxySettings, ShadowsocksSettings,
+    Transport,
+};
 
 /// A set of addresses served with one protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +40,8 @@ pub struct Listener {
     #[serde(default, skip_serializing_if = "AccessRules::is_empty")]
     pub access: AccessRules,
     /// The most connections open at once; more are closed right away. With protocol `udp`, the
-    /// most flows, one for each address and port that sends; datagrams of more are dropped.
+    /// most flows, one for each address and port that sends; datagrams of more are dropped. With
+    /// `shadowsocks`, the sessions of clients that send datagrams count as well.
     /// Default: no limit, and 16384 with `udp`, where anyone can start flows from addresses that
     /// are not theirs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,9 +52,12 @@ pub struct Listener {
     /// HTTP settings, for protocol `http`.
     #[serde(default, skip_serializing_if = "HttpSettings::is_default")]
     pub http: HttpSettings,
-    /// Settings of the proxy, for protocols `socks5`, `http_proxy` and `mixed`.
+    /// Settings of the proxy, for protocols `socks5`, `http_proxy`, `mixed` and `shadowsocks`.
     #[serde(default, skip_serializing_if = "ProxySettings::is_default")]
     pub proxy: ProxySettings,
+    /// How clients encrypt, for protocol `shadowsocks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowsocks: Option<ShadowsocksSettings>,
 }
 
 impl Listener {
@@ -66,6 +73,26 @@ impl Listener {
     pub fn max_connections(&self) -> Option<NonZeroU32> {
         let implied = (self.protocol == Protocol::Udp).then_some(Self::DEFAULT_MAX_FLOWS);
         self.max_connections.or(implied)
+    }
+
+    /// Whether the listener is a proxy that passes datagrams on as well.
+    pub fn proxies_datagrams(&self) -> bool {
+        let implied = match self.protocol {
+            // They are not encrypted.
+            Protocol::Socks5 | Protocol::Mixed => self.tls.is_none(),
+            Protocol::Shadowsocks => true,
+            _ => return false,
+        };
+        self.proxy.udp.unwrap_or(implied)
+    }
+
+    /// Returns what comes in at the addresses of the listener.
+    pub fn transports(&self) -> &'static [Transport] {
+        match self.protocol {
+            Protocol::Udp => &[Transport::Udp],
+            Protocol::Shadowsocks if self.proxies_datagrams() => &[Transport::Tcp, Transport::Udp],
+            _ => &[Transport::Tcp],
+        }
     }
 }
 
@@ -93,6 +120,9 @@ pub enum Protocol {
     HttpProxy,
     /// Both of them at the same addresses: the first byte tells which one a client speaks.
     Mixed,
+    /// A Shadowsocks server: connections and datagrams, encrypted with keys that both sides
+    /// know. Clients name their destinations as with the other proxies. Needs `shadowsocks`.
+    Shadowsocks,
 }
 
 impl Protocol {
@@ -100,7 +130,7 @@ impl Protocol {
     /// into what they carry.
     pub fn passes_on(self) -> bool {
         match self {
-            Self::Http | Self::Socks5 | Self::HttpProxy | Self::Mixed => false,
+            Self::Http | Self::Socks5 | Self::HttpProxy | Self::Mixed | Self::Shadowsocks => false,
             Self::Tcp | Self::Tls | Self::Udp => true,
         }
     }
@@ -109,13 +139,8 @@ impl Protocol {
     pub fn is_proxy(self) -> bool {
         match self {
             Self::Http | Self::Tcp | Self::Tls | Self::Udp => false,
-            Self::Socks5 | Self::HttpProxy | Self::Mixed => true,
+            Self::Socks5 | Self::HttpProxy | Self::Mixed | Self::Shadowsocks => true,
         }
-    }
-
-    /// Whether the listener takes datagrams over UDP rather than TCP connections.
-    pub fn takes_datagrams(self) -> bool {
-        self == Self::Udp
     }
 }
 
@@ -130,6 +155,7 @@ impl fmt::Display for Protocol {
             Self::Socks5 => "socks5",
             Self::HttpProxy => "http_proxy",
             Self::Mixed => "mixed",
+            Self::Shadowsocks => "shadowsocks",
         })
     }
 }

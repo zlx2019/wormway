@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::io;
 
 use bytes::Bytes;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use wormway_runtime::{Direction, End, Meter, Stream, relay};
 
 use crate::passage::Passage;
@@ -47,7 +47,7 @@ impl Tunnel {
         let first = std::mem::take(&mut self.first);
         if !first.is_empty() {
             tally.count(Direction::Up, first.len());
-            match tokio::time::timeout(idle, self.upstream.write_all(&first)).await {
+            match tokio::time::timeout(idle, send(&mut self.upstream, &first)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => return Some(format!("upstream: {error}").into()),
                 Err(_) => return Some(SILENT.into()),
@@ -71,5 +71,32 @@ impl Tunnel {
             End::Client(error) => Some(format!("client: {error}").into()),
             End::Upstream(error) => Some(format!("upstream: {error}").into()),
         }
+    }
+}
+
+/// Sends `bytes` through `stream`, which must not hold on to any of them: nothing says that more
+/// come after them.
+async fn send(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+    stream.write_all(bytes).await?;
+    stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, BufWriter, duplex};
+
+    use super::*;
+
+    /// The first bytes get through also where a stream would rather wait for more.
+    #[tokio::test]
+    async fn sends_the_first_bytes_at_once() {
+        let (near, mut far) = duplex(64);
+        let mut stream = BufWriter::new(near);
+        send(&mut stream, b"hello").await.unwrap();
+        let mut got = [0; 5];
+        let read = far.read_exact(&mut got);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), read);
+        read.await.expect("in time").unwrap();
+        assert_eq!(&got, b"hello");
     }
 }

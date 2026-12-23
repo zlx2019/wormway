@@ -1,7 +1,8 @@
 //! UDP listeners. What one client sends to one address of this machine belongs together, as a
-//! flow, for as long as the service of the listener says. Every socket has a loop that receives
-//! for all of its flows and hands each datagram over right away; only the first one of a client
-//! goes to the service, which starts the flow.
+//! flow, for as long as the service of the listener says, unless the service finds a session in
+//! the datagrams: then that is what a flow goes by, and its client may move to another address.
+//! Every socket has a loop that receives for all of its flows and hands each datagram over right
+//! away; only the first one of a flow goes to the service, which starts the flow.
 
 use std::collections::HashMap;
 use std::io::{self, IoSlice, IoSliceMut};
@@ -32,15 +33,17 @@ const BUFFER: usize = 4 * 1024 * 1024;
 
 /// Takes the datagrams of one client.
 pub trait Flow: Send + Sync {
-    /// Takes the next datagram, or returns `false` if the flow takes nothing more: the datagram
-    /// then starts another flow. The loop that calls it receives for every client of the socket,
-    /// so it must not wait for anything.
-    fn take(&self, datagram: &[u8]) -> bool;
+    /// Takes the next datagram, which it may change, or returns `false` if the flow takes nothing
+    /// more: the datagram, as it was, then starts another flow. `client` is where it comes from,
+    /// which is another address than before now and then if the flow goes by a session; nothing
+    /// says that the datagram is from the client before the flow has checked that. The loop that
+    /// calls it receives for every client of the socket, so it must not wait for anything.
+    fn take(&self, client: &DatagramClient, datagram: &mut [u8]) -> bool;
 }
 
 /// A flow that a service has started.
 pub struct StartedFlow {
-    /// Takes the datagrams of the client, the first one included.
+    /// Takes the datagrams of the client after the first one.
     pub flow: Arc<dyn Flow>,
     /// Runs for as long as the flow lasts, such as to send the client what comes back. Whatever
     /// the client sends after it has ended starts another flow, so a flow has to refuse what
@@ -58,6 +61,17 @@ pub struct DatagramClient {
     /// The address of this machine that it sends to.
     local: SocketAddr,
 }
+
+impl PartialEq for DatagramClient {
+    /// Whether both are at the same address, and reach the same one over the same socket.
+    fn eq(&self, other: &Self) -> bool {
+        self.peer == other.peer
+            && self.local == other.local
+            && Arc::ptr_eq(&self.socket, &other.socket)
+    }
+}
+
+impl Eq for DatagramClient {}
 
 impl DatagramClient {
     /// Returns the address of the client.
@@ -308,23 +322,33 @@ fn socket_address(address: &SockaddrStorage) -> Option<SocketAddr> {
     Some(std::net::SocketAddrV6::from(*address).into())
 }
 
-/// The flows of a socket, by their client and the address that it sends to.
+/// What tells flows apart.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FlowKey {
+    /// The client, and the address that it sends to.
+    Addresses(SocketAddr, IpAddr),
+    /// The session that the datagrams name.
+    Session(u64),
+}
+
+/// The flows of an address, whose sockets share them: a client that moves to another address may
+/// get to another socket.
 #[derive(Default)]
-struct Flows(Mutex<HashMap<(SocketAddr, IpAddr), Arc<dyn Flow>>>);
+pub(crate) struct Flows(Mutex<HashMap<FlowKey, Arc<dyn Flow>>>);
 
 impl Flows {
     /// Locks the flows.
-    fn lock(&self) -> MutexGuard<'_, HashMap<(SocketAddr, IpAddr), Arc<dyn Flow>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<FlowKey, Arc<dyn Flow>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// Takes a flow out of the flows of its socket when it is dropped.
+/// Takes a flow out of the flows of its address when it is dropped.
 struct Entered {
-    /// The flows of the socket.
+    /// The flows of the address.
     flows: Arc<Flows>,
-    /// The client and the address that it sends to.
-    key: (SocketAddr, IpAddr),
+    /// What the flow goes by.
+    key: FlowKey,
     /// The flow.
     flow: Arc<dyn Flow>,
 }
@@ -341,16 +365,23 @@ impl Drop for Entered {
     }
 }
 
-/// Receives the datagrams of `socket` until `stop` is cancelled: those of a client with a flow go
-/// there, as long as it takes them, and others to the service of the host in `target` at that
-/// time, to start one.
+/// Receives the datagrams of `socket` until `stop` is cancelled: those that belong to one of
+/// `flows` go there, as long as it takes them, and others to the service of the host in `target`
+/// at that time, to start one.
 pub(crate) async fn receive_loop(
     socket: DatagramSocket,
+    flows: Arc<Flows>,
     target: Arc<ArcSwap<Host>>,
     stop: CancellationToken,
 ) {
     let socket = Arc::new(socket);
-    let flows = Arc::new(Flows::default());
+    // Who has sent the datagram at hand. One for all of them, rather than counting another user
+    // of the socket for each.
+    let mut client = DatagramClient {
+        peer: socket.local,
+        local: socket.local,
+        socket: socket.clone(),
+    };
     let mut buffer = vec![0; MAX_LEN];
     let mut control = nix::cmsg_space!(in6_pktinfo);
     loop {
@@ -366,18 +397,18 @@ pub(crate) async fn receive_loop(
                 continue;
             }
         };
-        let (key, datagram) = ((peer, local), &buffer[..len]);
+        client.peer = peer;
+        client.local.set_ip(local);
+        let (host, datagram) = (target.load(), &mut buffer[..len]);
+        let session = host.session_of(datagram);
+        let key = session.map_or(FlowKey::Addresses(peer, local), FlowKey::Session);
         let known = flows.lock().get(&key).cloned();
-        if known.is_some_and(|flow| flow.take(datagram)) {
+        if known.is_some_and(|flow| flow.take(&client, datagram)) {
             continue;
         }
-        let client = DatagramClient {
-            socket: socket.clone(),
-            peer,
-            local: SocketAddr::new(local, socket.local.port()),
-        };
-        // Only this loop adds flows, so none can come in between.
-        let started = target.load().start_flow(client, |flow| {
+        // Nothing else adds a flow with this key meanwhile: the system sends what comes from one
+        // address to one socket, and a session hardly starts at two addresses at the same time.
+        host.start_flow(&client, datagram, |flow| {
             flows.lock().insert(key, flow.clone());
             Entered {
                 flows: flows.clone(),
@@ -385,9 +416,6 @@ pub(crate) async fn receive_loop(
                 flow,
             }
         });
-        if let Some(flow) = started {
-            flow.take(datagram);
-        }
     }
 }
 

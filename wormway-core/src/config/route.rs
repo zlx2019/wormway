@@ -201,7 +201,7 @@ impl Route {
         self.listeners
             .iter()
             .filter_map(|name| config.listeners.get(name))
-            .any(|listener| listener.protocol.takes_datagrams())
+            .any(|listener| listener.protocol == Protocol::Udp)
     }
 
     /// Whether the route forwards requests to an upstream.

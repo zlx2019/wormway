@@ -37,6 +37,13 @@ function randomPassword(): string {
   return password
 }
 
+/** Makes a random key of `length` bytes, in Base64. */
+export function randomKey(length: number): string {
+  return btoa(
+    String.fromCharCode(...crypto.getRandomValues(new Uint8Array(length)))
+  )
+}
+
 /** Copies `text`, and says so for as long as the button is there. */
 export function CopyButton({ text }: { text: string }) {
   const { t } = useTranslation()
@@ -62,7 +69,7 @@ export function CopyButton({ text }: { text: string }) {
 }
 
 /** A button that shows and hides a password. */
-function Reveal({
+export function Reveal({
   shown,
   onChange,
 }: {

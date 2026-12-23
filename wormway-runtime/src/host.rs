@@ -131,27 +131,33 @@ impl Host {
         }
     }
 
-    /// Starts a flow for `client` in a tracked task on the current runtime, if the client may
-    /// connect and the service takes it. `enter` gets the flow before the task starts, and what
-    /// it returns is kept until the flow ends.
+    /// Returns the session that `datagram` belongs to, if the service goes by sessions.
+    pub(crate) fn session_of(&self, datagram: &mut [u8]) -> Option<u64> {
+        self.service.session_of(datagram)
+    }
+
+    /// Starts a flow for `client`, which has sent `first`, in a tracked task on the current
+    /// runtime, if the client may connect and the service takes it. `enter` gets the flow before
+    /// the task starts, and what it returns is kept until the flow ends.
     pub(crate) fn start_flow<E: Send + 'static>(
         &self,
-        client: DatagramClient,
+        client: &DatagramClient,
+        first: &mut [u8],
         enter: impl FnOnce(Arc<dyn Flow>) -> E,
-    ) -> Option<Arc<dyn Flow>> {
+    ) {
         self.door.metrics.accepted.increment(1);
         let peer = client.peer();
         if !self.door.admits(peer) || !self.has_room(peer) {
-            return None;
+            return;
         }
-        let shutdown = self.shutdown.subscribe();
-        let started = self.service.clone().start_flow(client, shutdown)?;
-        let entered = enter(started.flow.clone());
-        self.track(async move {
-            started.until.await;
-            drop(entered);
-        });
-        Some(started.flow)
+        let (service, shutdown) = (self.service.clone(), self.shutdown.subscribe());
+        if let Some(started) = service.start_flow(client.clone(), first, shutdown) {
+            let entered = enter(started.flow);
+            self.track(async move {
+                started.until.await;
+                drop(entered);
+            });
+        }
     }
 
     /// Runs `serve`, which serves a connection, until it ends or the shutdown timeout does.

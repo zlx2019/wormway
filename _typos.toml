@@ -1,8 +1,8 @@
 # typos configuration: https://github.com/crate-ci/typos/blob/master/docs/reference.md
 
 [files]
-# Generated files are not checked.
-extend-exclude = ["CHANGELOG.md", ".git/"]
+# Generated files are not checked, nor recorded bytes.
+extend-exclude = ["CHANGELOG.md", ".git/", "testdata/"]
 # Hidden files are checked too, because .github/ holds the CI workflows and the templates.
 ignore-hidden = false
 # Respect .gitignore and .ignore files.

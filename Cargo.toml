@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-control", "wormway-dns", "wormway-gateway", "wormway-outbound", "wormway-proxy", "wormway-tls", "wormway-acme", "wormway-testing", "apps/*", "benches/load"]
+members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-control", "wormway-dns", "wormway-gateway", "wormway-outbound", "wormway-protocols", "wormway-proxy", "wormway-tls", "wormway-acme", "wormway-testing", "apps/*", "benches/load"]
 
 [workspace.package]
 version = "0.0.0"
@@ -20,6 +20,7 @@ wormway-core = { path = "wormway-core" }
 wormway-dns = { path = "wormway-dns" }
 wormway-gateway = { path = "wormway-gateway" }
 wormway-outbound = { path = "wormway-outbound" }
+wormway-protocols = { path = "wormway-protocols" }
 wormway-proxy = { path = "wormway-proxy" }
 wormway-runtime = { path = "wormway-runtime" }
 wormway-testing = { path = "wormway-testing" }
@@ -28,11 +29,15 @@ wormway-tls = { path = "wormway-tls" }
 anyhow = "1.0.104"
 arc-swap = "1.9.3"
 async-trait = "0.1.92"
+# The ciphers of the encrypted proxy protocols: rustls brings it in already.
+aws-lc-rs = "1.20.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 # The credentials of Basic authentication. The version that others bring in already.
 base64 = "0.22.1"
 # The password hashes of consumers, as htpasswd -B writes them.
 bcrypt = "0.19.3"
+# The keys of Shadowsocks 2022. It hashes a few bytes at a time, for which plain Rust is as fast.
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 bytes = "1.12.1"
 # Times of the logs: strftime patterns and the local time zone. Pingora brings it in already.
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
@@ -58,6 +63,8 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 instant-acme = { version = "0.8.5", features = ["time"] }
 # JWTs of the authentication of routes, checked with aws-lc-rs like the rest of the cryptography.
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
+# The keys that Shadowsocks makes from passwords. The version that others bring in already.
+md-5 = "0.11.0"
 metrics = "0.24.6"
 # The binary's optional allocator, compared with the system's in benches/.
 mimalloc = { version = "0.1.52", default-features = false }

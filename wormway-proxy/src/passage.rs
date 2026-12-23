@@ -33,6 +33,19 @@ pub(crate) struct Client {
     pub(crate) tls: Option<&'static str>,
 }
 
+impl Client {
+    /// The client at `address`, which `proxy` has told if it is not the one that connected, and
+    /// which has connected to `local`.
+    pub(crate) fn new(address: SocketAddr, proxy: Option<SocketAddr>, local: SocketAddr) -> Self {
+        Self {
+            address: SocketAddr::new(address.ip().to_canonical(), address.port()),
+            proxy: proxy.map(|proxy| proxy.ip().to_canonical()),
+            local: local.ip(),
+            tls: None,
+        }
+    }
+}
+
 /// What a client asked for.
 #[derive(Clone, Debug)]
 pub(crate) enum Wish {
@@ -186,13 +199,8 @@ impl Passage {
     /// Starts to count what goes through, as a connection of the consumer with `account` if
     /// clients have to say who they are.
     pub(crate) fn count(&mut self, account: Option<&Arc<Account>>) -> Result<Arc<Tally>, Refusal> {
-        let session = match account {
-            Some(account) => Some(Arc::new(account.open(&self.service.listener)?)),
-            None => {
-                self.service.strangers.connect();
-                None
-            }
-        };
+        let listener = &self.service.listener;
+        let session = account.map(|account| account.open(listener)).transpose()?;
         Ok(self.count_with(Tally::new(self.service.clone(), session)))
     }
 
@@ -288,12 +296,16 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
-    /// Counts for `service`, and for the consumer with `session`.
-    fn new(service: Arc<ProxyService>, session: Option<Arc<Session>>) -> Self {
-        let end = session.as_ref().map(|session| session.end());
+    /// Counts for `service`, and for the consumer with `session`, or for those that do not say who
+    /// they are.
+    pub(crate) fn new(service: Arc<ProxyService>, session: Option<Session>) -> Self {
+        let end = session.as_ref().map(Session::end);
+        if session.is_none() {
+            service.strangers.connect();
+        }
         Self {
             service,
-            session,
+            session: session.map(Arc::new),
             counted: Arc::default(),
             end: end.unwrap_or_default(),
         }

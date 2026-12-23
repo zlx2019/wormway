@@ -41,7 +41,7 @@ pub struct Connection {
     pub proxy: Option<SocketAddr>,
 }
 
-/// Serves the connections of one listener, or the flows of datagrams of a UDP listener.
+/// Serves the connections of one listener, the flows of datagrams of a UDP listener, or both.
 ///
 /// Every listener has its own service. When the settings of a listener change, new connections
 /// and flows go to a new service, and the old one keeps its own until they end or the shutdown
@@ -53,15 +53,25 @@ pub trait Service: Send + Sync + 'static {
         Box::pin(async {})
     }
 
-    /// Starts a flow for `client`, which has sent its first datagram to a UDP listener, or
-    /// returns `None` to drop the datagram. The loop that calls it receives for every client of
-    /// the socket, so it must not wait for anything. Services of other listeners get none.
+    /// Returns the session that `datagram` belongs to, for services whose clients name one. What
+    /// belongs to a session goes to its flow, wherever it comes from. Otherwise, whatever one
+    /// client sends to one address does. It is called for every datagram, by the loop that
+    /// receives them, and may change the datagram, which goes on as it leaves it.
+    fn session_of(&self, datagram: &mut [u8]) -> Option<u64> {
+        let _ = datagram;
+        None
+    }
+
+    /// Starts a flow for `client`, which has sent `first` to a UDP listener, and has the flow
+    /// take that, or returns `None` to drop it. The loop that calls it receives for every client
+    /// of the socket, so it must not wait for anything. Services of other listeners get none.
     fn start_flow(
         self: Arc<Self>,
         client: DatagramClient,
+        first: &mut [u8],
         shutdown: Shutdown,
     ) -> Option<StartedFlow> {
-        drop((client, shutdown));
+        let _ = (client, first, shutdown);
         None
     }
 
