@@ -11,8 +11,8 @@
 //! much traffic there was in the last minute. Services that pass connections on as they are do so
 //! with [`relay()`], and add them to the [`Connections`] that are open; all of them write what
 //! they did to the [`AccessLog`]. On UDP listeners, what belongs together is a [`Flow`] of
-//! datagrams. A connection that turns out to be for another listener goes there through a
-//! [`Handover`].
+//! datagrams, and on those for QUIC, a client that wants to connect is a [`Newcomer`]. A connection
+//! that turns out to be for another listener goes there through a [`Handover`].
 
 mod access_log;
 mod connections;
@@ -23,6 +23,7 @@ mod handover;
 mod health;
 mod host;
 mod proxy_protocol;
+mod quic;
 mod relay;
 mod server;
 mod service;
@@ -46,6 +47,7 @@ pub use engine::{Engine, Staged};
 pub use handover::{Decrypted, Handover, OverTcp, TlsFacts};
 pub use health::{HealthReport, TargetReport, TargetState, UpstreamReport};
 pub use proxy_protocol::{datagram_header, proxy_header};
+pub use quic::{Newcomer, QuicSettings};
 pub use relay::{Counted, Direction, End, Meter, Pass, relay};
 pub use server::{ApplyError, Prepared, Server};
 pub use service::{BoxError, BoxFuture, Connection, Service, ServiceFactory, Services, Shutdown};

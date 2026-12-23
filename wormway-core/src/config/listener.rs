@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AccessRules, Duration, ErrorPages, HeaderName, IpNet, Name, ProxySettings, ShadowsocksSettings,
-    Transport,
+    AccessRules, Duration, ErrorPages, HeaderName, Hysteria2Settings, IpNet, Name, ProxySettings,
+    ShadowsocksSettings, Transport,
 };
 
 /// A set of addresses served with one protocol.
@@ -41,7 +41,8 @@ pub struct Listener {
     pub access: AccessRules,
     /// The most connections open at once; more are closed right away. With protocol `udp`, the
     /// most flows, one for each address and port that sends; datagrams of more are dropped. With
-    /// `shadowsocks`, the sessions of clients that send datagrams count as well.
+    /// `shadowsocks`, the sessions of clients that send datagrams count as well. With `hysteria2`,
+    /// a client has one connection for everything.
     /// Default: no limit, and 16384 with `udp`, where anyone can start flows from addresses that
     /// are not theirs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,17 +54,20 @@ pub struct Listener {
     #[serde(default, skip_serializing_if = "HttpSettings::is_default")]
     pub http: HttpSettings,
     /// Settings of the proxy, for protocols `socks5`, `http_proxy`, `mixed`, `shadowsocks`,
-    /// `trojan` and `vless`.
+    /// `trojan`, `vless` and `hysteria2`.
     #[serde(default, skip_serializing_if = "ProxySettings::is_default")]
     pub proxy: ProxySettings,
     /// How clients encrypt, for protocol `shadowsocks`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadowsocks: Option<ShadowsocksSettings>,
+    /// How fast to send, and whether to look like QUIC, for protocol `hysteria2`.
+    #[serde(default, skip_serializing_if = "Hysteria2Settings::is_default")]
+    pub hysteria2: Hysteria2Settings,
     /// The listener with protocol `http` that serves whoever is no client of the proxy, for protocols
-    /// `trojan` and `vless`: to everyone who does not know a password, the addresses are those of a
-    /// web server.
-    /// It serves these connections as its own, with its access rules and limits, whether it has
-    /// TLS or not. Default: they are closed.
+    /// `trojan`, `vless` and `hysteria2`: to everyone who does not know a password, the addresses are
+    /// those of a web server. It serves these connections as its own, with its access rules and
+    /// limits, whether it has TLS or not. Default: they are closed, and what comes in over HTTP/3
+    /// with `hysteria2` gets 404.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Name>,
 }
@@ -88,7 +92,9 @@ impl Listener {
         let implied = match self.protocol {
             // They are not encrypted.
             Protocol::Socks5 | Protocol::Mixed => self.tls.is_none(),
-            Protocol::Shadowsocks | Protocol::Trojan | Protocol::Vless => true,
+            Protocol::Shadowsocks | Protocol::Trojan | Protocol::Vless | Protocol::Hysteria2 => {
+                true
+            }
             _ => return false,
         };
         self.proxy.udp.unwrap_or(implied)
@@ -97,7 +103,7 @@ impl Listener {
     /// Returns what comes in at the addresses of the listener.
     pub fn transports(&self) -> &'static [Transport] {
         match self.protocol {
-            Protocol::Udp => &[Transport::Udp],
+            Protocol::Udp | Protocol::Hysteria2 => &[Transport::Udp],
             Protocol::Shadowsocks if self.proxies_datagrams() => &[Transport::Tcp, Transport::Udp],
             _ => &[Transport::Tcp],
         }
@@ -139,6 +145,12 @@ pub enum Protocol {
     /// known as flows, such as `xtls-rprx-vision`, are not there, nor is sharing one connection
     /// for several (mux), other than for datagrams.
     Vless,
+    /// A Hysteria 2 server: over QUIC, which carries all connections and datagrams of a client in
+    /// one, and gets through at the speed that the client asks for where others slow down because
+    /// too much is lost on the way. Clients show the name and the password of a consumer as
+    /// `name:password`, or the password alone. Needs `tls`, and firewalls have to let UDP in.
+    /// Whoever shows neither gets to the listener in `fallback`, over HTTP/3.
+    Hysteria2,
 }
 
 impl Protocol {
@@ -152,7 +164,8 @@ impl Protocol {
             | Self::Mixed
             | Self::Shadowsocks
             | Self::Trojan
-            | Self::Vless => false,
+            | Self::Vless
+            | Self::Hysteria2 => false,
             Self::Tcp | Self::Tls | Self::Udp => true,
         }
     }
@@ -166,14 +179,20 @@ impl Protocol {
             | Self::Mixed
             | Self::Shadowsocks
             | Self::Trojan
-            | Self::Vless => true,
+            | Self::Vless
+            | Self::Hysteria2 => true,
         }
     }
 
     /// Whether clients show who they are inside of TLS, so that everyone else can be taken for a
     /// visitor of a web server.
     pub fn is_disguised(self) -> bool {
-        matches!(self, Self::Trojan | Self::Vless)
+        matches!(self, Self::Trojan | Self::Vless | Self::Hysteria2)
+    }
+
+    /// Whether clients come in over QUIC.
+    pub fn is_quic(self) -> bool {
+        self == Self::Hysteria2
     }
 }
 
@@ -191,6 +210,7 @@ impl fmt::Display for Protocol {
             Self::Shadowsocks => "shadowsocks",
             Self::Trojan => "trojan",
             Self::Vless => "vless",
+            Self::Hysteria2 => "hysteria2",
         })
     }
 }

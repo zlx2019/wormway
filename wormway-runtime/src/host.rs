@@ -14,6 +14,7 @@ use wormway_core::net::{AccessList, IpSet};
 use crate::datagram::{DatagramClient, Flow};
 use crate::handover::Decrypted;
 use crate::proxy_protocol;
+use crate::quic::{Crowd, Newcomer, QuicSettings};
 use crate::service::{Connection, Service, Shutdown};
 use crate::telemetry::ConnectionMetrics;
 
@@ -138,6 +139,33 @@ impl Host {
         if self.door.admits(conn.peer) && self.has_room(conn.peer) {
             let (service, shutdown) = (self.service.clone(), self.shutdown.subscribe());
             self.track(service.serve_decrypted(conn, shutdown));
+        }
+    }
+
+    /// Returns what the sockets of a listener for QUIC need to know of the service.
+    pub(crate) fn quic(&self) -> Option<QuicSettings> {
+        self.service.quic()
+    }
+
+    /// Serves `client`, which wants to connect over QUIC, like [`Host::spawn`], unless it is one of
+    /// a `crowd` and has to come back first. Whoever may not connect does not hear why.
+    pub(crate) fn spawn_quic(&self, client: Newcomer, crowd: &Crowd) {
+        let peer = client.peer();
+        if !self.door.admits(peer) {
+            self.door.metrics.accepted.increment(1);
+            client.ignore();
+            return;
+        }
+        // Those that come back count then.
+        let Some(client) = client.join(crowd) else {
+            return;
+        };
+        self.door.metrics.accepted.increment(1);
+        if self.has_room(peer) {
+            let (service, shutdown) = (self.service.clone(), self.shutdown.subscribe());
+            self.track(service.serve_quic(client, shutdown));
+        } else {
+            client.refuse();
         }
     }
 

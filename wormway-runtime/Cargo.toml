@@ -14,14 +14,18 @@ publish.workspace = true
 arc-swap.workspace = true
 metrics.workspace = true
 nix.workspace = true
+quinn.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 wormway-core.workspace = true
+wormway-quic.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 wormway-testing.workspace = true

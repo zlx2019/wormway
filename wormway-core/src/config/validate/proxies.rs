@@ -18,6 +18,7 @@ pub(super) fn check_listener(
         let problem = "only for protocol \"shadowsocks\"";
         issues.push(Issue::new(at("shadowsocks"), problem));
     }
+    check_hysteria2(name, listener, issues);
     check_fallback(config, name, listener, issues);
     if !listener.protocol.is_proxy() {
         if !proxy.is_default() {
@@ -43,6 +44,8 @@ pub(super) fn check_listener(
         check_shadowsocks(name, listener, issues);
     }
     let disguised = listener.protocol.is_disguised();
+    // Clients of these say no name, or say something that comes from the password.
+    let needs_password = encrypts || disguised && listener.protocol != Protocol::Hysteria2;
     if disguised && listener.tls.is_none() {
         let problem = format!(
             "missing: protocol \"{}\" does not encrypt by itself",
@@ -60,7 +63,7 @@ pub(super) fn check_listener(
                 Some(known) if !known.has_password() => {
                     format!("consumer \"{consumer}\" has no password, which the proxy asks for")
                 }
-                Some(known) if (encrypts || disguised) && known.password.is_none() => {
+                Some(known) if needs_password && known.password.is_none() => {
                     format!(
                         "consumer \"{consumer}\" has only the hash of its password, and protocol \"{}\" needs the password itself",
                         listener.protocol
@@ -98,7 +101,11 @@ fn check_fallback(config: &Config, name: &Name, listener: &Listener, issues: &mu
     };
     let problem = match config.listeners.get(fallback) {
         _ if !listener.protocol.is_disguised() => {
-            "only for protocols \"trojan\" and \"vless\"".to_owned()
+            "only for protocols \"trojan\", \"vless\" and \"hysteria2\"".to_owned()
+        }
+        _ if listener.hysteria2.salamander.is_some() => {
+            "nobody gets there: hysteria2.salamander hides the listener from everyone else"
+                .to_owned()
         }
         None => format!("unknown listener \"{fallback}\""),
         Some(known) if known.protocol != Protocol::Http => {
@@ -123,7 +130,7 @@ fn check_datagrams(name: &Name, listener: &Listener, issues: &mut Vec<Issue>) {
         let problem = match listener.protocol {
             Protocol::HttpProxy => "not with protocol \"http_proxy\": HTTP has no datagrams",
             _ if field == "udp" => continue,
-            Protocol::Shadowsocks | Protocol::Trojan | Protocol::Vless => {
+            Protocol::Shadowsocks | Protocol::Trojan | Protocol::Vless | Protocol::Hysteria2 => {
                 "only for SOCKS5: with this protocol, datagrams come in at the addresses of the listener"
             }
             _ if !listener.proxies_datagrams() => "needs udp, which is off",
@@ -132,6 +139,38 @@ fn check_datagrams(name: &Name, listener: &Listener, issues: &mut Vec<Issue>) {
         if set {
             let at = format!("listeners.{name}.proxy.{field}");
             issues.push(Issue::new(at, problem));
+        }
+    }
+}
+
+/// Only listeners that speak Hysteria 2 have settings for that, which leave something of a speed,
+/// and there is no proxy in front of them that could tell who a client is.
+fn check_hysteria2(name: &Name, listener: &Listener, issues: &mut Vec<Issue>) {
+    let at = |field: &str| format!("listeners.{name}.{field}");
+    let settings = &listener.hysteria2;
+    if listener.protocol != Protocol::Hysteria2 {
+        if !settings.is_default() {
+            let problem = "only for protocol \"hysteria2\"";
+            issues.push(Issue::new(at("hysteria2"), problem));
+        }
+        return;
+    }
+    for (field, set) in [
+        ("trusted_proxies", !listener.trusted_proxies.is_empty()),
+        ("proxy_protocol", listener.proxy_protocol.is_some()),
+    ] {
+        if set {
+            let problem = "not with protocol \"hysteria2\", where proxies cannot tell the address of a client";
+            issues.push(Issue::new(at(field), problem));
+        }
+    }
+    for (field, speed) in [
+        ("max_send", settings.max_send),
+        ("max_receive", settings.max_receive),
+    ] {
+        if speed.is_some_and(|speed| speed.bytes() == 0) {
+            let at = at(&format!("hysteria2.{field}"));
+            issues.push(Issue::new(at, "must be more than 0"));
         }
     }
 }
@@ -275,6 +314,18 @@ mod tests {
             tls = {{ certificates = ["site"] }}
             fallback = "web"
             proxy = {{ consumers = ["carol", "dave"] }}
+            [listeners.hysteria]
+            listen = ["0.0.0.0:443", "[::]:443"]
+            protocol = "hysteria2"
+            tls = {{ certificates = ["site"] }}
+            fallback = "web"
+            hysteria2 = {{ max_send = "25MiB", max_receive = "1B", ignore_client_bandwidth = true }}
+            proxy = {{ consumers = ["alice", "carol"], udp = false }}
+            [listeners.hysteria-hidden]
+            listen = ["0.0.0.0:444"]
+            protocol = "hysteria2"
+            tls = {{ certificates = ["site"] }}
+            hysteria2 = {{ salamander = {{ env = "SALAMANDER" }} }}
             [listeners.web]
             listen = ["127.0.0.1:80"]
             protocol = "http"
@@ -356,6 +407,24 @@ mod tests {
             listen = ["127.0.0.1:1093"]
             protocol = "mixed"
             fallback = "c-web"
+            [listeners.n-bare]
+            listen = ["127.0.0.1:1095"]
+            protocol = "hysteria2"
+            trusted_proxies = ["10.0.0.0/8"]
+            proxy_protocol = false
+            hysteria2 = {{ max_send = "0B", max_receive = "0B" }}
+            proxy = {{ auth = false, udp_ports = "1-2" }}
+            [listeners.o-hidden]
+            listen = ["127.0.0.1:1096"]
+            protocol = "hysteria2"
+            tls = {{ certificates = ["site"] }}
+            fallback = "c-web"
+            hysteria2 = {{ salamander = "noise" }}
+            proxy = {{ consumers = ["alice", "dave", "keys-only"] }}
+            [listeners.p-mixed]
+            listen = ["127.0.0.1:1097"]
+            protocol = "mixed"
+            hysteria2 = {{ ignore_client_bandwidth = false }}
             [routes.r]
             listeners = ["b-odd"]
             respond = {{ status = 204 }}
@@ -397,6 +466,18 @@ mod tests {
             "listeners.l-vless.proxy.consumers[0]",
             "listeners.l-vless.proxy.consumers[2]",
             "listeners.m-mixed.fallback",
+            "listeners.n-bare.trusted_proxies",
+            "listeners.n-bare.proxy_protocol",
+            "listeners.n-bare.hysteria2.max_send",
+            "listeners.n-bare.hysteria2.max_receive",
+            "listeners.n-bare.proxy.udp_ports",
+            "listeners.n-bare.tls",
+            "listeners.n-bare.proxy.auth",
+            "listeners.o-hidden.fallback",
+            "listeners.o-hidden.proxy.consumers[1]",
+            "listeners.o-hidden.proxy.consumers[2]",
+            "listeners.o-hidden.tls.certificates[0]",
+            "listeners.p-mixed.hysteria2",
             "routes.r.listeners[0]",
             "rules.r.outbound",
             "rules.r.match.listeners[1]",
@@ -406,7 +487,8 @@ mod tests {
         assert_eq!(problems(&text), expected);
     }
 
-    /// Shadowsocks takes its addresses for TCP and for UDP, unless it passes no datagrams on.
+    /// Shadowsocks takes its addresses for TCP and for UDP, unless it passes no datagrams on;
+    /// Hysteria 2 takes them for UDP only.
     #[test]
     fn finds_conflicts_of_both_transports() {
         let with = |protocol: &str, proxy: &str| {
@@ -428,8 +510,12 @@ mod tests {
             ("udp", "", true),
             ("socks5", "udp = false", true),
             ("udp", "udp = false", false),
+            ("hysteria2", "", true),
+            ("hysteria2", "udp = false", false),
         ] {
-            let found = problems(&with(protocol, proxy));
+            let mut found = problems(&with(protocol, proxy));
+            // Hysteria 2 needs more than that.
+            found.retain(|path| path != "listeners.other.tls");
             let expected: &[&str] = if conflicts {
                 &["listeners.ss.listen[0]"]
             } else {

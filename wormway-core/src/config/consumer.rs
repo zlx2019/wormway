@@ -29,12 +29,13 @@ pub struct Consumer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
     /// The bcrypt hash of the password, as `htpasswd -nbB <name> <password>` prints it after
-    /// the colon, such as `"$2y$05$..."`. Enough for routes, `socks5` and `http_proxy`.
+    /// the colon, such as `"$2y$05$..."`. Enough for routes, `socks5` and `http_proxy`, and for
+    /// `hysteria2` if clients show `name:password` there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_hash: Option<PasswordHash>,
-    /// The password itself, in place of `password_hash`: `shadowsocks`, `trojan`, `vless` and
-    /// `hysteria2` need it, or what comes from it. No two consumers may have the same, as some
-    /// of them know a client by nothing else.
+    /// The password itself, in place of `password_hash`: `shadowsocks`, `trojan` and `vless` need
+    /// it, or what comes from it, and so does `hysteria2` for clients that show it without their
+    /// name. No two consumers may have the same, as nothing else tells these clients apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<Secret>,
     /// The UUID by which `vless` knows the consumer. Default: the one that stands for the
@@ -73,8 +74,8 @@ impl Consumer {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ConsumerLimits {
-    /// The most connections at once. Datagrams over `shadowsocks` need none, and count for nothing
-    /// here. Default: no limit.
+    /// The most connections at once. Datagrams over `shadowsocks` and `hysteria2` need none, and
+    /// count for nothing here. Default: no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connections: Option<NonZeroU32>,
     /// The most bytes per second each way, such as `"10MiB"`. Default: no limit.

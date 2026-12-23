@@ -27,8 +27,9 @@ pub struct ServerSettings {
     pub backlog: NonZeroU32,
     /// On Linux, open one socket per worker thread on every listening address, and let the
     /// system spread new connections over them. Another process of the same user that does the
-    /// same on an address shares its connections instead of failing to start. Ignored with a
-    /// warning on other systems. Default: `false`.
+    /// same on an address shares its connections instead of failing to start. Listeners with
+    /// `hysteria2` have one socket all the same: their clients may move to another address, and
+    /// would end up at another socket. Ignored with a warning on other systems. Default: `false`.
     pub reuseport: bool,
     /// Idle connections to upstreams kept for reuse, per worker thread, by each listener: the
     /// least recently used beyond that are closed. Default: 128.

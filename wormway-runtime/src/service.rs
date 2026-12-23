@@ -17,6 +17,7 @@ use crate::datagram::{DatagramClient, StartedFlow};
 use crate::engine::Engine;
 use crate::handover::{Decrypted, Handover};
 use crate::health::HealthReport;
+use crate::quic::{Newcomer, QuicSettings};
 use crate::stats::StatsReport;
 use crate::tls::{AcmeReport, TlsReport};
 
@@ -42,7 +43,8 @@ pub struct Connection {
     pub proxy: Option<SocketAddr>,
 }
 
-/// Serves the connections of one listener, the flows of datagrams of a UDP listener, or both.
+/// Serves the connections of one listener, the flows of datagrams of a UDP listener, or both, or
+/// clients over QUIC.
 ///
 /// Every listener has its own service. When the settings of a listener change, new connections
 /// and flows go to a new service, and the old one keeps its own until they end or the shutdown
@@ -81,6 +83,19 @@ pub trait Service: Send + Sync + 'static {
     ) -> Option<StartedFlow> {
         let _ = (client, first, shutdown);
         None
+    }
+
+    /// Returns what the sockets of a listener for QUIC need to know, whenever they have to take
+    /// clients for this service from then on. Those of other listeners ask for nothing.
+    fn quic(&self) -> Option<QuicSettings> {
+        None
+    }
+
+    /// Serves a client that wants to connect over QUIC, until it is gone. Services of other
+    /// listeners get none.
+    fn serve_quic(self: Arc<Self>, client: Newcomer, shutdown: Shutdown) -> BoxFuture<'static> {
+        drop((client, shutdown));
+        Box::pin(async {})
     }
 
     /// Called once when the service starts draining, after `shutdown` turned `true`. Close idle

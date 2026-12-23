@@ -9,9 +9,12 @@ use std::task::{Context, Poll, ready};
 
 use arc_swap::ArcSwapOption;
 use quinn::udp::{RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller};
+use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime, UdpPoller};
 
 use crate::Salamander;
+
+/// The version of QUIC that everyone speaks. The drafts before it are long gone.
+const VERSION: u32 = 1;
 
 thread_local! {
     /// What the sockets of this thread hide datagrams in.
@@ -23,6 +26,8 @@ thread_local! {
 pub struct Socket {
     /// The one that the datagrams go over.
     inner: Arc<dyn AsyncUdpSocket>,
+    /// The address that it is bound to.
+    local: SocketAddr,
     /// What hides them, if anything does.
     salamander: ArcSwapOption<Salamander>,
 }
@@ -30,15 +35,25 @@ pub struct Socket {
 impl Socket {
     /// Has quinn use `socket`, on the current runtime of tokio.
     pub fn new(socket: std::net::UdpSocket) -> io::Result<Self> {
-        TokioRuntime.wrap_udp_socket(socket).map(Self::over)
+        let local = socket.local_addr()?;
+        Ok(Self {
+            inner: TokioRuntime.wrap_udp_socket(socket)?,
+            local,
+            salamander: ArcSwapOption::empty(),
+        })
     }
 
-    /// Has datagrams go over `inner`.
-    pub fn over(inner: Arc<dyn AsyncUdpSocket>) -> Self {
-        Self {
-            inner,
-            salamander: ArcSwapOption::empty(),
-        }
+    /// Starts an endpoint on the current runtime of tokio that uses this socket. No other one may
+    /// do so. It connects to servers, and takes no clients until it is told how.
+    pub fn endpoint(self: Arc<Self>) -> io::Result<Endpoint> {
+        let mut config = EndpointConfig::default();
+        config.supported_versions(vec![VERSION]);
+        Endpoint::new_with_abstract_socket(config, None, self, Arc::new(TokioRuntime))
+    }
+
+    /// Returns the address that the socket is bound to.
+    pub fn local(&self) -> SocketAddr {
+        self.local
     }
 
     /// Has `salamander` hide the datagrams from now on, or nothing. The other sides have to do the
@@ -95,7 +110,7 @@ impl AsyncUdpSocket for Socket {
 
     /// Returns the address that the socket is bound to.
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
+        Ok(self.local)
     }
 
     /// Returns how many datagrams the system sends at once.
@@ -115,14 +130,16 @@ impl AsyncUdpSocket for Socket {
 }
 
 /// Has `salamander` open the datagrams that lie behind each other in `buffer`, as `meta` says, and
-/// closes the gaps between them.
+/// closes the gaps between them. Those of others, which make no sense then, are taken out: they
+/// must not get an answer, or it would show that there is something.
 fn open(salamander: &Salamander, buffer: &mut [u8], meta: &mut RecvMeta) {
     let (mut start, mut opened) = (0, 0);
     while start < meta.len {
         let end = meta.len.min(start + meta.stride.max(1));
-        // Only the last one can be shorter than the others, and so be too short.
-        if let Some(datagram) = salamander.open(&mut buffer[start..end]) {
-            let length = datagram.len();
+        let datagram = salamander.open(&mut buffer[start..end]);
+        let datagram = datagram.filter(|datagram| makes_sense(datagram));
+        let length = datagram.map(|datagram| datagram.len());
+        if let Some(length) = length {
             buffer.copy_within(end - length..end, opened);
             opened += length;
         }
@@ -132,12 +149,23 @@ fn open(salamander: &Salamander, buffer: &mut [u8], meta: &mut RecvMeta) {
     meta.stride = meta.stride.saturating_sub(Salamander::OVERHEAD).max(1);
 }
 
+/// Whether an endpoint can do something with `datagram`: it would tell others which versions it
+/// speaks. Short headers have none, and those that are not for one of its connections get no answer.
+fn makes_sense(datagram: &[u8]) -> bool {
+    match datagram {
+        [first, a, b, c, d, ..] if first & 0x80 != 0 => {
+            u32::from_be_bytes([*a, *b, *c, *d]) == VERSION
+        }
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Datagrams that the system returns as one come out as such, without what hid them. One that
-    /// is too short is left out.
+    /// is too short is left out, and so is what cannot be one of QUIC.
     #[test]
     fn opens_datagrams_that_come_together() {
         let salamander = Salamander::new(b"password");
@@ -149,10 +177,14 @@ mod tests {
             }
             sealed
         };
+        // A long header, of a version that nobody speaks.
+        let noise = [vec![0xc0, 0, 0, 0, 2], vec![9; 95]].concat();
         for (mut received, expected) in [
             (seal(&[&[1; 100], &[2; 100], &[3; 40]]), 240),
             (seal(&[&[1; 100]]), 100),
             ([seal(&[&[1; 100]]), vec![0; 5]].concat(), 100),
+            (seal(&[&[1; 100], &noise, &[2; 100]]), 200),
+            (seal(&[&noise]), 0),
             (vec![0; 3], 0),
             (Vec::new(), 0),
         ] {
@@ -170,6 +202,21 @@ mod tests {
                 assert!(datagram.iter().all(|byte| *byte == number), "{number}");
             }
             assert_eq!(datagrams.len(), expected.div_ceil(100));
+        }
+    }
+
+    /// The version is all that a long header is looked at for.
+    #[test]
+    fn knows_what_makes_sense() {
+        for (datagram, expected) in [
+            (&[0xc0, 0, 0, 0, 1, 7][..], true),
+            (&[0x80, 0, 0, 0, 1], true),
+            (&[0xc0, 0, 0, 0, 0, 7], false),
+            (&[0xc0, 1, 0, 0, 0, 7], false),
+            (&[0x40, 0, 0, 0, 2, 7], true),
+            (&[0xc0, 0, 0], true),
+        ] {
+            assert_eq!(makes_sense(datagram), expected, "{datagram:?}");
         }
     }
 }

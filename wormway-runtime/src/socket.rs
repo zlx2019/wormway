@@ -1,5 +1,6 @@
 //! Listening sockets and the loops that take what comes in.
 
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,10 +12,11 @@ use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-use wormway_core::config::{Name, ServerSettings, Transport};
+use wormway_core::config::{Listener, Name, ServerSettings, Transport};
 
 use crate::datagram::{DatagramSocket, Flows, receive_loop};
 use crate::host::Host;
+use crate::quic::Entrance;
 use crate::service::Connection;
 
 /// How often a free port is looked for that both TCP and UDP have.
@@ -55,6 +57,43 @@ impl SocketOptions {
     }
 }
 
+/// What the sockets of an address take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Connections over TCP.
+    Tcp,
+    /// Datagrams over UDP.
+    Datagrams,
+    /// Connections over QUIC, which goes over UDP.
+    Quic,
+}
+
+impl Kind {
+    /// Returns the kinds of sockets that each address of `listener` needs.
+    pub(crate) fn of(listener: &Listener) -> impl Iterator<Item = Self> {
+        let is_quic = listener.protocol.is_quic();
+        listener
+            .transports()
+            .iter()
+            .map(move |transport| match transport {
+                Transport::Tcp => Self::Tcp,
+                Transport::Udp if is_quic => Self::Quic,
+                Transport::Udp => Self::Datagrams,
+            })
+    }
+}
+
+impl fmt::Display for Kind {
+    /// Writes what the logs call it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "tcp",
+            Self::Datagrams => "udp",
+            Self::Quic => "quic",
+        })
+    }
+}
+
 /// Bound sockets of one address that do not take anything yet.
 pub(crate) struct Bound {
     /// Address from the configuration.
@@ -70,53 +109,61 @@ enum Opened {
     /// For TCP connections.
     Tcp(Vec<TcpListener>),
     /// For UDP datagrams.
-    Udp(Vec<DatagramSocket>),
+    Datagrams(Vec<DatagramSocket>),
+    /// For QUIC. There is only one: with several, a client that moves to another address would get
+    /// to one that does not know its connection.
+    Quic(Box<wormway_quic::Socket>),
 }
 
-/// Binds `addr` for each of `transports` as `options` say, and registers the sockets with the
-/// runtime of `handle`. Port 0 stands for a port that is free for all of them.
+/// Binds `addr` for each of `kinds` as `options` say, and registers the sockets with the runtime of
+/// `handle`. Port 0 stands for a port that is free for all of them.
 pub(crate) fn bind(
     addr: SocketAddr,
-    transports: &[Transport],
+    kinds: &[Kind],
     options: SocketOptions,
     handle: &Handle,
 ) -> io::Result<Vec<Bound>> {
     // Register with the data-plane runtime, not with the runtime applying the configuration.
     let _runtime = handle.enter();
-    let looks = addr.port() == 0 && transports.len() > 1;
+    let looks = addr.port() == 0 && kinds.len() > 1;
     let mut tries = if looks { PORT_TRIES } else { 1 };
     loop {
         tries -= 1;
-        match bind_all(addr, transports, options) {
+        match bind_all(addr, kinds, options) {
             Err(error) if tries > 0 && error.kind() == io::ErrorKind::AddrInUse => {}
             bound => return bound,
         }
     }
 }
 
-/// Binds `addr` for each of `transports`, see [`bind`]: the others at the port that the first one
-/// got.
-fn bind_all(
-    addr: SocketAddr,
-    transports: &[Transport],
-    options: SocketOptions,
-) -> io::Result<Vec<Bound>> {
-    let mut bound: Vec<Bound> = Vec::with_capacity(transports.len());
-    for &transport in transports {
+/// Binds `addr` for each of `kinds`, see [`bind`]: the others at the port that the first one got.
+fn bind_all(addr: SocketAddr, kinds: &[Kind], options: SocketOptions) -> io::Result<Vec<Bound>> {
+    let mut bound: Vec<Bound> = Vec::with_capacity(kinds.len());
+    for &kind in kinds {
         let at = bound.first().map_or(addr, |first| first.local);
+        let one = bind_one(at, kind, options);
         bound.push(Bound {
             configured: addr,
-            ..bind_one(at, transport, options)?
+            ..one.map_err(|error| explain(error, kind))?
         });
     }
     Ok(bound)
 }
 
-/// Binds `addr` for `transport` as `options` say, and registers the sockets with the current
-/// runtime.
-fn bind_one(addr: SocketAddr, transport: Transport, options: SocketOptions) -> io::Result<Bound> {
-    let (local, opened) = match transport {
-        Transport::Tcp => {
+/// Says more about an `error` of binding an address for a `kind` of socket: which other program has
+/// it is easy to find out, but not that this one still does.
+fn explain(error: io::Error, kind: Kind) -> io::Error {
+    if kind == Kind::Tcp || error.kind() != io::ErrorKind::AddrInUse {
+        return error;
+    }
+    let problem = "address already in use, by another program, or by the clients of a UDP listener that was changed or removed: they keep it until they are done, or until the shutdown timeout ends";
+    io::Error::new(error.kind(), problem)
+}
+
+/// Binds `addr` for `kind` as `options` say, and registers the sockets with the current runtime.
+fn bind_one(addr: SocketAddr, kind: Kind, options: SocketOptions) -> io::Result<Bound> {
+    let (local, opened) = match kind {
+        Kind::Tcp => {
             let open = |addr| open(addr, options);
             let sockets = copies(
                 addr,
@@ -128,12 +175,20 @@ fn bind_one(addr: SocketAddr, transport: Transport, options: SocketOptions) -> i
             let sockets = sockets.into_iter().map(TcpListener::from_std);
             (local, Opened::Tcp(sockets.collect::<io::Result<_>>()?))
         }
-        Transport::Udp => {
+        Kind::Datagrams => {
             let open = |addr| DatagramSocket::open(addr, options.copies > 1);
             let sockets = copies(addr, options.copies, open, std::net::UdpSocket::local_addr)?;
             let local = sockets[0].local_addr()?;
             let sockets = sockets.into_iter().map(DatagramSocket::from_std);
-            (local, Opened::Udp(sockets.collect::<io::Result<_>>()?))
+            (
+                local,
+                Opened::Datagrams(sockets.collect::<io::Result<_>>()?),
+            )
+        }
+        Kind::Quic => {
+            let socket = DatagramSocket::open(addr, false)?;
+            let socket = Box::new(wormway_quic::Socket::new(socket)?);
+            (socket.local(), Opened::Quic(socket))
         }
     };
     Ok(Bound {
@@ -187,31 +242,46 @@ impl Bound {
     /// Starts a loop per socket on `handle`. What comes in goes to `host` until the target
     /// changes.
     pub(crate) fn start(self, owner: Name, host: Arc<Host>, handle: &Handle) -> Socket {
-        let target = Arc::new(ArcSwap::new(host));
+        let target = Arc::new(ArcSwap::new(host.clone()));
         let stop = CancellationToken::new();
-        let transport = match self.opened {
+        let mut entrance = None;
+        let kind = match self.opened {
             Opened::Tcp(listeners) => {
                 for listener in listeners {
                     handle.spawn(accept_loop(listener, target.clone(), stop.clone()));
                 }
-                Transport::Tcp
+                Kind::Tcp
             }
-            Opened::Udp(sockets) => {
+            Opened::Datagrams(sockets) => {
                 let flows = Arc::new(Flows::default());
                 for socket in sockets {
                     let (flows, target) = (flows.clone(), target.clone());
                     handle.spawn(receive_loop(socket, flows, target, stop.clone()));
                 }
-                Transport::Udp
+                Kind::Datagrams
+            }
+            Opened::Quic(socket) => {
+                let _runtime = handle.enter();
+                match Entrance::open(*socket) {
+                    Ok(opened) => {
+                        opened.serve(&host);
+                        handle.spawn(opened.accept(target.clone(), stop.clone()));
+                        entrance = Some(opened);
+                    }
+                    // All that it needs is there already.
+                    Err(error) => tracing::error!(listener = %owner, %error, "cannot listen"),
+                }
+                Kind::Quic
             }
         };
-        info!(listener = %owner, addr = %self.local, %transport, "listening");
+        info!(listener = %owner, addr = %self.local, %kind, "listening");
         Socket {
             owner,
             configured: self.configured,
-            transport,
+            kind,
             local: self.local,
             target,
+            entrance,
             stop,
         }
     }
@@ -225,21 +295,46 @@ pub(crate) struct Socket {
     /// Address from the configuration; port 0 asks for any free port.
     pub(crate) configured: SocketAddr,
     /// What the sockets take.
-    pub(crate) transport: Transport,
+    pub(crate) kind: Kind,
     /// Address actually bound.
     pub(crate) local: SocketAddr,
     /// Host that new connections go to.
-    pub(crate) target: Arc<ArcSwap<Host>>,
+    target: Arc<ArcSwap<Host>>,
+    /// The way in for those over QUIC.
+    entrance: Option<Entrance>,
     /// Stops the loops, which close the sockets.
     stop: CancellationToken,
 }
 
 impl Socket {
+    /// Whether new connections go to `host`.
+    pub(crate) fn leads_to(&self, host: &Arc<Host>) -> bool {
+        Arc::ptr_eq(&self.target.load(), host)
+    }
+
+    /// Has new connections go to `host` from now on, the one of listener `owner`.
+    pub(crate) fn lead_to(&mut self, owner: Name, host: Arc<Host>) {
+        self.owner = owner;
+        if self.leads_to(&host) {
+            return;
+        }
+        if let Some(entrance) = &self.entrance {
+            entrance.serve(&host);
+        }
+        self.target.store(host);
+    }
+
     /// Stops accepting and closes the sockets. Open connections are not affected; the flows of a
-    /// UDP socket get nothing more from their clients, and it closes with the last of them.
-    pub(crate) fn close(&self) {
-        info!(listener = %self.owner, addr = %self.local, transport = %self.transport, "stopped listening");
+    /// UDP socket get nothing more from their clients, and it closes with the last of them. One for
+    /// QUIC closes with the last of its connections, which this returns something to wait for with,
+    /// if there are any after `timeout`, no longer than it takes to tell their clients.
+    pub(crate) fn close(
+        self,
+        timeout: Duration,
+    ) -> Option<impl Future<Output = ()> + Send + use<>> {
+        info!(listener = %self.owner, addr = %self.local, kind = %self.kind, "stopped listening");
         self.stop.cancel();
+        self.entrance.map(|entrance| entrance.wait_idle(timeout))
     }
 }
 

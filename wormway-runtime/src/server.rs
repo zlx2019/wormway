@@ -20,7 +20,7 @@ use crate::health::UpstreamReport;
 use crate::host::Host;
 use crate::service::{BoxError, ServiceFactory, Services};
 use crate::snapshot::Snapshot;
-use crate::socket::{self, Bound, Socket, SocketOptions};
+use crate::socket::{self, Bound, Kind, Socket, SocketOptions};
 use crate::stats::TrafficReport;
 use crate::telemetry;
 use crate::tls::{AcmeCertificateReport, CertificateReport};
@@ -64,7 +64,7 @@ struct Plan {
     sockets: Vec<(Name, Planned)>,
 }
 
-/// Where the sockets of one address for TCP or for UDP come from.
+/// Where the sockets of one kind at one address come from.
 enum Planned {
     /// The running socket at this index of `State::sockets` keeps accepting.
     Kept(usize),
@@ -255,7 +255,7 @@ impl Server {
             state.closed = true;
             self.services.handover().publish(std::iter::empty());
             for socket in state.sockets.drain(..) {
-                socket.close();
+                self.close(socket);
             }
             for (_, host) in std::mem::take(&mut state.hosts).into_values() {
                 self.retire(host);
@@ -331,22 +331,22 @@ impl Server {
         for (name, (listener, host)) in &hosts {
             for &addr in &listener.listen {
                 let mut missing = Vec::new();
-                for &transport in listener.transports() {
+                for kind in Kind::of(listener) {
                     // A fixed port keeps its socket whichever listener takes it over. Port 0
                     // binds any free port, so its socket is kept only for the same, unchanged
                     // service.
                     let reusable = |&(i, socket): &(usize, &Socket)| {
                         !kept[i]
                             && socket.configured == addr
-                            && socket.transport == transport
-                            && (addr.port() != 0 || Arc::ptr_eq(&socket.target.load(), host))
+                            && socket.kind == kind
+                            && (addr.port() != 0 || socket.leads_to(host))
                     };
                     match state.sockets.iter().enumerate().find(reusable) {
                         Some((i, _)) => {
                             kept[i] = true;
                             sockets.push((name.clone(), Planned::Kept(i)));
                         }
-                        None => missing.push(transport),
+                        None => missing.push(kind),
                     }
                 }
                 let bound = socket::bind(addr, &missing, self.socket_options, &self.handle);
@@ -401,8 +401,7 @@ impl Server {
             match planned {
                 Planned::Kept(i) => {
                     if let Some(mut socket) = current[i].take() {
-                        socket.owner = owner;
-                        socket.target.store(host);
+                        socket.lead_to(owner, host);
                         sockets.push(socket);
                     }
                 }
@@ -411,7 +410,7 @@ impl Server {
         }
         // Sockets that no listener kept.
         for socket in current.into_iter().flatten() {
-            socket.close();
+            self.close(socket);
         }
         // Services that no listener uses any more.
         let old = std::mem::replace(&mut state.hosts, plan.hosts);
@@ -425,6 +424,14 @@ impl Server {
             }
         }
         state.sockets = sockets;
+    }
+
+    /// Closes `socket`, and waits in the background until the connections over it have ended, if it
+    /// is what they go over.
+    fn close(&self, socket: Socket) {
+        if let Some(idle) = socket.close(self.shutdown_timeout) {
+            self.draining.spawn_on(idle, &self.handle);
+        }
     }
 
     /// Tells `host` to drain right away, so that it knows once the caller returns, and waits for
@@ -443,8 +450,8 @@ impl Drop for Server {
     /// Stops accepting if [`Server::shutdown`] was not called. Open connections keep running
     /// until they end or their runtime shuts down.
     fn drop(&mut self) {
-        for socket in &self.state.get_mut().sockets {
-            socket.close();
+        for socket in self.state.get_mut().sockets.drain(..) {
+            drop(socket.close(Duration::ZERO));
         }
     }
 }

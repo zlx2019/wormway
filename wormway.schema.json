@@ -411,10 +411,10 @@
               "type": "null"
             }
           ],
-          "description": "The password itself, in place of `password_hash`: `shadowsocks`, `trojan`, `vless` and\n`hysteria2` need it, or what comes from it. No two consumers may have the same, as some\nof them know a client by nothing else."
+          "description": "The password itself, in place of `password_hash`: `shadowsocks`, `trojan` and `vless` need\nit, or what comes from it, and so does `hysteria2` for clients that show it without their\nname. No two consumers may have the same, as nothing else tells these clients apart."
         },
         "password_hash": {
-          "description": "The bcrypt hash of the password, as `htpasswd -nbB <name> <password>` prints it after\nthe colon, such as `\"$2y$05$...\"`. Enough for routes, `socks5` and `http_proxy`.",
+          "description": "The bcrypt hash of the password, as `htpasswd -nbB <name> <password>` prints it after\nthe colon, such as `\"$2y$05$...\"`. Enough for routes, `socks5` and `http_proxy`, and for\n`hysteria2` if clients show `name:password` there.",
           "pattern": "^\\$2[abxy]\\$(0[4-9]|[12][0-9]|3[01])\\$[./A-Za-z0-9]{53}$",
           "type": [
             "string",
@@ -456,7 +456,7 @@
           ]
         },
         "connections": {
-          "description": "The most connections at once. Datagrams over `shadowsocks` need none, and count for nothing\nhere. Default: no limit.",
+          "description": "The most connections at once. Datagrams over `shadowsocks` and `hysteria2` need none, and\ncount for nothing here. Default: no limit.",
           "format": "uint32",
           "minimum": 1,
           "type": [
@@ -940,6 +940,47 @@
       },
       "type": "object"
     },
+    "Hysteria2Settings": {
+      "additionalProperties": false,
+      "description": "Settings of a listener with protocol `hysteria2`: how fast it sends, and whether anyone can see\nwhat it is.",
+      "properties": {
+        "ignore_client_bandwidth": {
+          "description": "Find out how fast each client can receive, and have clients do the same, whatever speed they\nsay: that does not press others aside on lines that many share. Clients that say none are\nserved like this anyway. Default: `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_receive": {
+          "description": "The most bytes per second from each client, which they are told and keep to. Default: no\nlimit.",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_send": {
+          "description": "The most bytes per second to each client, such as `\"25MiB\"`. Clients say how fast they can\nreceive, and get everything at that speed however much of it gets lost on the way, so a\nlimit keeps those that say too much from taking all that the machine can send. Default: no\nlimit.",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "salamander": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The password of Salamander, which makes everything look like random bytes: for networks that\nblock QUIC or slow it down. Clients need it besides their own password, and whoever does not\nknow it gets no answer at all. Default: none, so that the listener looks like a web server\nthat speaks HTTP/3."
+        }
+      },
+      "type": "object"
+    },
     "IpVersion": {
       "description": "A version of the Internet Protocol.",
       "oneOf": [
@@ -1124,7 +1165,7 @@
           "description": "Which addresses may connect; the connections of the others are closed. It goes by the\naddress that connects, or the one that the PROXY protocol tells. Behind proxies that tell\nthe client in a header, use `access` of the routes instead."
         },
         "fallback": {
-          "description": "The listener with protocol `http` that serves whoever is no client of the proxy, for protocols\n`trojan` and `vless`: to everyone who does not know a password, the addresses are those of a\nweb server.\nIt serves these connections as its own, with its access rules and limits, whether it has\nTLS or not. Default: they are closed.",
+          "description": "The listener with protocol `http` that serves whoever is no client of the proxy, for protocols\n`trojan`, `vless` and `hysteria2`: to everyone who does not know a password, the addresses are\nthose of a web server. It serves these connections as its own, with its access rules and\nlimits, whether it has TLS or not. Default: they are closed, and what comes in over HTTP/3\nwith `hysteria2` gets 404.",
           "pattern": "^[a-z0-9_-]{1,64}$",
           "type": [
             "string",
@@ -1139,6 +1180,14 @@
           ],
           "description": "HTTP settings, for protocol `http`."
         },
+        "hysteria2": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Hysteria2Settings"
+            }
+          ],
+          "description": "How fast to send, and whether to look like QUIC, for protocol `hysteria2`."
+        },
         "listen": {
           "description": "Addresses to listen on, such as `[\"0.0.0.0:443\"]`. IPv6 addresses take IPv6 connections\nonly, as in Nginx: `[\"0.0.0.0:443\", \"[::]:443\"]` serves both.",
           "items": {
@@ -1147,7 +1196,7 @@
           "type": "array"
         },
         "max_connections": {
-          "description": "The most connections open at once; more are closed right away. With protocol `udp`, the\nmost flows, one for each address and port that sends; datagrams of more are dropped. With\n`shadowsocks`, the sessions of clients that send datagrams count as well.\nDefault: no limit, and 16384 with `udp`, where anyone can start flows from addresses that\nare not theirs.",
+          "description": "The most connections open at once; more are closed right away. With protocol `udp`, the\nmost flows, one for each address and port that sends; datagrams of more are dropped. With\n`shadowsocks`, the sessions of clients that send datagrams count as well. With `hysteria2`,\na client has one connection for everything.\nDefault: no limit, and 16384 with `udp`, where anyone can start flows from addresses that\nare not theirs.",
           "format": "uint32",
           "minimum": 1,
           "type": [
@@ -1169,7 +1218,7 @@
               "$ref": "#/definitions/ProxySettings"
             }
           ],
-          "description": "Settings of the proxy, for protocols `socks5`, `http_proxy`, `mixed`, `shadowsocks`,\n`trojan` and `vless`."
+          "description": "Settings of the proxy, for protocols `socks5`, `http_proxy`, `mixed`, `shadowsocks`,\n`trojan`, `vless` and `hysteria2`."
         },
         "proxy_protocol": {
           "description": "The trusted proxies start every connection with a header of the PROXY protocol, version 1\nor 2, that tells the address of the client. A connection from one of them without the\nheader is closed; those from other addresses go without. Needs `trusted_proxies`.\nDefault: `false`.",
@@ -1558,6 +1607,11 @@
           "const": "vless",
           "description": "A VLESS server: as `trojan`, but clients show the UUID of a consumer. The shapes of traffic\nknown as flows, such as `xtls-rprx-vision`, are not there, nor is sharing one connection\nfor several (mux), other than for datagrams.",
           "type": "string"
+        },
+        {
+          "const": "hysteria2",
+          "description": "A Hysteria 2 server: over QUIC, which carries all connections and datagrams of a client in\none, and gets through at the speed that the client asks for where others slow down because\ntoo much is lost on the way. Clients show the name and the password of a consumer as\n`name:password`, or the password alone. Needs `tls`, and firewalls have to let UDP in.\nWhoever shows neither gets to the listener in `fallback`, over HTTP/3.",
+          "type": "string"
         }
       ]
     },
@@ -1578,10 +1632,10 @@
     },
     "ProxySettings": {
       "additionalProperties": false,
-      "description": "Settings of a listener that is a proxy, with protocol `socks5`, `http_proxy`, `mixed`,\n`shadowsocks`, `trojan` or `vless`: who may use it, and how far it goes.",
+      "description": "Settings of a listener that is a proxy, with protocol `socks5`, `http_proxy`, `mixed`,\n`shadowsocks`, `trojan`, `vless` or `hysteria2`: who may use it, and how far it goes.",
       "properties": {
         "auth": {
-          "description": "Ask clients for the name and the password of a consumer. Without it, whoever can connect\nmay use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are\nfound and abused within hours. With protocol `shadowsocks`, the key of the listener is what\nclients need instead; `trojan` and `vless` cannot do without. Default: `true`.",
+          "description": "Ask clients for the name and the password of a consumer. Without it, whoever can connect\nmay use the proxy, so it takes loopback addresses or `access.allow` then: open proxies are\nfound and abused within hours. With protocol `shadowsocks`, the key of the listener is what\nclients need instead; `trojan`, `vless` and `hysteria2` cannot do without. Default: `true`.",
           "type": [
             "boolean",
             "null"
@@ -1596,7 +1650,7 @@
           ]
         },
         "consumers": {
-          "description": "The consumers that may use the proxy. Default: every one with a password, which protocols\n`shadowsocks`, `trojan` and `vless` need as `password`, since its hash does not tell them\nenough. For `vless`, a `uuid` does as well.",
+          "description": "The consumers that may use the proxy. Default: every one with a password, which protocols\n`shadowsocks`, `trojan` and `vless` need as `password`, since its hash does not tell them\nenough. For `vless`, a `uuid` does as well, and for `hysteria2` the hash is enough where\nclients show `name:password`.",
           "items": {
             "pattern": "^[a-z0-9_-]{1,64}$",
             "type": "string"
@@ -1619,7 +1673,7 @@
           ]
         },
         "udp": {
-          "description": "Pass datagrams on as well. Clients that speak SOCKS5 get a UDP port of their own when they\nask for it; what they send there is not encrypted, so with `tls` the default is `false`.\nWith protocol `shadowsocks`, datagrams come in at the addresses of the listener, and with\n`trojan` and `vless` over the connections of the clients. Default: `true` otherwise.",
+          "description": "Pass datagrams on as well. Clients that speak SOCKS5 get a UDP port of their own when they\nask for it; what they send there is not encrypted, so with `tls` the default is `false`.\nWith protocol `shadowsocks`, datagrams come in at the addresses of the listener, and with\n`trojan`, `vless` and `hysteria2` over the connections of the clients. Default: `true`\notherwise.",
           "type": [
             "boolean",
             "null"
@@ -2359,7 +2413,7 @@
         },
         "reuseport": {
           "default": false,
-          "description": "On Linux, open one socket per worker thread on every listening address, and let the\nsystem spread new connections over them. Another process of the same user that does the\nsame on an address shares its connections instead of failing to start. Ignored with a\nwarning on other systems. Default: `false`.",
+          "description": "On Linux, open one socket per worker thread on every listening address, and let the\nsystem spread new connections over them. Another process of the same user that does the\nsame on an address shares its connections instead of failing to start. Listeners with\n`hysteria2` have one socket all the same: their clients may move to another address, and\nwould end up at another socket. Ignored with a warning on other systems. Default: `false`.",
           "type": "boolean"
         },
         "shutdown_timeout": {
