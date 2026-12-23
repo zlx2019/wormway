@@ -122,7 +122,8 @@ async fn failing_h2_upstream() -> SocketAddr {
                     return;
                 };
                 while let Some(Ok((request, respond))) = connection.accept().await {
-                    answer_h2(request.uri().path(), respond);
+                    let head = request.method() == axum::http::Method::HEAD;
+                    answer_h2(request.uri().path(), head, respond);
                 }
             });
         }
@@ -130,8 +131,9 @@ async fn failing_h2_upstream() -> SocketAddr {
     addr
 }
 
-/// Answers a request for `path` as [`failing_h2_upstream`] says.
-fn answer_h2(path: &str, mut respond: h2::server::SendResponse<Bytes>) {
+/// Answers a request for `path` as [`failing_h2_upstream`] says, without content if it is a HEAD
+/// request.
+fn answer_h2(path: &str, head: bool, mut respond: h2::server::SendResponse<Bytes>) {
     let code = path
         .strip_prefix("/status/")
         .and_then(|rest| rest.split('/').next())
@@ -142,17 +144,20 @@ fn answer_h2(path: &str, mut respond: h2::server::SendResponse<Bytes>) {
         .header("content-language", "en")
         .body(())
         .expect("response");
-    let empty = path.ends_with("/empty");
+    let empty = head || path.ends_with("/empty");
     let Ok(mut send) = respond.send_response(response, empty) else {
         return;
     };
+    if empty {
+        return;
+    }
     let body = Bytes::from("from the upstream ".repeat(100));
     if path.ends_with("/trailers") {
         let _ = send.send_data(body, false);
         let mut trailers = axum::http::HeaderMap::new();
         trailers.insert("x-end", axum::http::HeaderValue::from_static("1"));
         let _ = send.send_trailers(trailers);
-    } else if !empty {
+    } else {
         let _ = send.send_data(body, true);
     }
 }
