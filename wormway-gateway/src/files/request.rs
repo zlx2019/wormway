@@ -422,6 +422,8 @@ fn number(digits: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use wormway_testing::garbled;
+
     use super::*;
 
     /// The validators of a file of 1000 bytes changed at 1000.5 seconds after the epoch.
@@ -574,6 +576,33 @@ mod tests {
         assert_eq!(span_of("bytes=0-1", Some(&weak), 1000), Span::Whole);
         assert_eq!(span_of("bytes=-1", None, 0), Span::Unsatisfiable);
         assert_eq!(span(None, Some(&file), 1000), Span::Whole);
+    }
+
+    /// Whatever the headers hold, a part is one of the file.
+    #[test]
+    fn puts_up_with_any_header() {
+        let values = [
+            "bytes=0-499",
+            "Bytes = -500, 0-0",
+            "bytes=18446744073709551615-",
+            "W/\"a\", \"3e8-3e8\"",
+            "gzip;q=0.5, *;q=0.000, br",
+            "Thu, 01 Jan 1970 00:16:40 GMT",
+        ];
+        for value in garbled(&values, 20_000) {
+            for len in [0, 1, 1000, u64::MAX] {
+                let range = RangeHeaders {
+                    range: value.clone().into(),
+                    if_range: None,
+                };
+                if let Span::Part(first, last) = span(Some(&range), None, len) {
+                    assert!(first <= last && last < len, "{value:?} {len}");
+                }
+            }
+            still_matches(&value, Some(&validators()));
+            matches_any(&value, Some(b"\"3e8-3e8\""), Comparison::Strong);
+            accepts(&value, "gzip");
+        }
     }
 
     /// Codings count when named with a weight above zero, or through `*`.

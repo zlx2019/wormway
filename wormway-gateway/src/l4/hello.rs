@@ -234,7 +234,9 @@ mod tests {
 
     use rustls::ClientConnection;
     use rustls::pki_types::ServerName;
+    use rustls::server::Acceptor;
     use tokio::io::AsyncWriteExt;
+    use wormway_testing::garbled;
     use wormway_tls::{ClientSettings, client_config};
 
     use super::*;
@@ -310,6 +312,56 @@ mod tests {
             let named = Parsed::Complete(Some("a.test".to_owned()));
             assert_eq!(parser.go_on(&bytes), Ok(named), "{size}");
         }
+    }
+
+    /// What rustls makes of `bytes`: the host name that they ask for, if any, or nothing if they
+    /// are no ClientHello that it takes.
+    fn rustls_says(mut bytes: &[u8]) -> Option<Option<String>> {
+        let mut acceptor = Acceptor::default();
+        while !bytes.is_empty() {
+            acceptor.read_tls(&mut bytes).ok()?;
+            if let Some(accepted) = acceptor.accept().ok()? {
+                return Some(accepted.client_hello().server_name().map(str::to_owned));
+            }
+        }
+        None
+    }
+
+    /// Whatever comes, the answer is the same in one piece or in many, and a ClientHello that
+    /// rustls takes asks for the same host here: whoever decrypts it must not see another one.
+    #[test]
+    fn reads_what_rustls_reads() {
+        let hellos = [
+            client("Site.test"),
+            client("192.0.2.1"),
+            records(&hello(&asks_for(b"a.test")), 50),
+            records(&hello(&asks_for(b"b_c.a-b.test.")), 20),
+            records(&hello(&[]), 100),
+        ];
+        let mut taken = 0;
+        for (index, bytes) in garbled(&hellos, 20_000).enumerate() {
+            let parsed = parse(&bytes);
+            let mut parser = Parser::default();
+            let mut ends = (1..bytes.len())
+                .step_by(1 + index % 50)
+                .chain([bytes.len()]);
+            let first = ends.find_map(|end| match parser.go_on(&bytes[..end]) {
+                Ok(Parsed::Partial) => None,
+                known => Some(known),
+            });
+            assert_eq!(first.unwrap_or(Ok(Parsed::Partial)), parsed, "{bytes:?}");
+            if let Some(host) = rustls_says(&bytes) {
+                let Ok(Parsed::Complete(own)) = parsed else {
+                    panic!("rustls takes {bytes:?} for {host:?}");
+                };
+                let plain = |host: Option<String>| {
+                    host.map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+                };
+                assert_eq!(plain(own), plain(host), "{bytes:?}");
+                taken += 1;
+            }
+        }
+        assert!(taken > 300, "{taken}");
     }
 
     /// Clients may name no host, in several ways.

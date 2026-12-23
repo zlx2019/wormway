@@ -4903,6 +4903,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "wormway-testing",
 ]
 
 [[package]]
@@ -4956,6 +4957,7 @@ dependencies = [
  "wormway-outbound",
  "wormway-proxy",
  "wormway-runtime",
+ "wormway-testing",
  "wormway-tls",
 ]
 
@@ -4975,6 +4977,7 @@ dependencies = [
  "wormway-core",
  "wormway-dns",
  "wormway-runtime",
+ "wormway-testing",
  "wormway-tls",
 ]
 
@@ -5007,6 +5010,7 @@ dependencies = [
  "wormway-dns",
  "wormway-outbound",
  "wormway-runtime",
+ "wormway-testing",
  "wormway-tls",
 ]
 
@@ -5024,7 +5028,12 @@ dependencies = [
  "tokio-util",
  "tracing",
  "wormway-core",
+ "wormway-testing",
 ]
+
+[[package]]
+name = "wormway-testing"
+version = "0.0.0"
 
 [[package]]
 name = "wormway-tls"

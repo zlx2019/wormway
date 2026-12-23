@@ -362,6 +362,8 @@ pub fn json_schema() -> String {
 mod tests {
     use std::path::PathBuf;
 
+    use wormway_testing::garbled;
+
     use super::*;
 
     /// Parses `text` and returns the parse error it must produce.
@@ -394,6 +396,31 @@ mod tests {
         assert_eq!(config.admin.listen, "127.0.0.1:9872".parse().unwrap());
         assert_eq!(config.config.source, ConfigSource::Db);
         assert!(config.listeners.is_empty() && config.certificates.is_empty());
+    }
+
+    /// Whatever a file says, it is read and checked without trouble, and what was read comes out
+    /// the same when it is written and read again.
+    #[test]
+    fn puts_up_with_any_file() {
+        let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../wormway.example.toml");
+        let example = std::fs::read_to_string(example).unwrap();
+        let tables: Vec<String> = example
+            .split("\n[")
+            .skip(1)
+            .map(|table| format!("version = 1\n[{table}"))
+            .collect();
+        let mut read = 0;
+        for text in garbled(&tables, 10_000) {
+            let Ok(config) = Config::from_toml(&String::from_utf8_lossy(&text)) else {
+                continue;
+            };
+            let _ = config.validate();
+            let dynamic = config.into_dynamic();
+            let written = dynamic.to_toml().unwrap();
+            assert_eq!(DynamicConfig::from_toml(&written).unwrap(), dynamic);
+            read += 1;
+        }
+        assert!(read > 1000, "{read}");
     }
 
     /// Every setting can be written out, and the entity tables are keyed by name.

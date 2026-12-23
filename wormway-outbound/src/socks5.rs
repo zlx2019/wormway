@@ -226,6 +226,7 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::DuplexStream;
+    use wormway_testing::garbled;
 
     use super::*;
 
@@ -276,6 +277,49 @@ mod tests {
     /// The destination `host` at port 443.
     fn to(host: &str) -> Destination {
         Destination::new(Host::parse(host).unwrap(), 443).unwrap()
+    }
+
+    /// Whatever a proxy says, asking it comes to an end once it hangs up, and nothing is taken
+    /// that comes after its answer.
+    #[tokio::test]
+    async fn puts_up_with_any_proxy() {
+        let answers = [
+            &b"\x05\x00\x05\x00\x00\x01\x00\x00\x00\x00\x04\x38hello"[..],
+            b"\x05\x02\x01\x00\x05\x00\x00\x03\x05proxy\x04\x38hello",
+            b"\x05\x00\x05\x00\x00\x04\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x02\x04\x38hello",
+            b"\x05\x02\x01\x01",
+            b"\x05\x00\x05\x05\x00\x01\0\0\0\0\0\0",
+        ];
+        let known = credentials();
+        let mut connected = 0;
+        for (index, answer) in garbled(&answers, 5000).enumerate() {
+            let known = (index % 2 == 0).then_some(&known);
+            let pipelining = index % 3 == 0;
+            let pair = async || {
+                let (near, mut far) = tokio::io::duplex(4096);
+                far.write_all(&answer).await.unwrap();
+                far.shutdown().await.unwrap();
+                (Stream::boxed(near), far)
+            };
+            let asking = async {
+                let (mut stream, _far) = pair().await;
+                let asked = connect(&mut stream, known, pipelining, &to("a.test")).await;
+                if asked.is_ok() {
+                    let mut rest = Vec::new();
+                    stream.read_to_end(&mut rest).await.unwrap();
+                    assert!(answer.ends_with(&rest), "{answer:?}");
+                    connected += 1;
+                }
+                let (stream, _far) = pair().await;
+                let proxy = IpAddr::from([192, 0, 2, 1]);
+                if let Ok((_, relay)) = associate(stream, known, pipelining, proxy).await {
+                    assert!(relay.port() > 0, "{answer:?}");
+                }
+            };
+            let asked = tokio::time::timeout(LIMIT, asking).await;
+            asked.unwrap_or_else(|_| panic!("waits for more than {answer:?}"));
+        }
+        assert!(connected > 500, "{connected}");
     }
 
     /// Clients show who they are if the proxy wants to know, name the destination as they know

@@ -257,6 +257,8 @@ fn parse_v2(bytes: &[u8]) -> Result<Parsed, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    use wormway_testing::garbled;
+
     use super::*;
 
     /// A complete header of `len` bytes that tells `client`.
@@ -359,6 +361,36 @@ mod tests {
         assert!(parse(&v2(0x21, 0x11, &[0; MAX_LEN])).is_err());
         let longest = v2(0x21, 0x11, &[0; MAX_LEN - FIXED_LEN_V2]);
         assert_eq!(parse(&longest), complete(MAX_LEN, Some("0.0.0.0:0")));
+    }
+
+    /// Whatever comes is told apart as soon as it can be: no start of a header is complete or
+    /// wrong before its end, and what is wrong stays so.
+    #[test]
+    fn puts_up_with_anything() {
+        let v4 = [192, 0, 2, 1, 198, 51, 100, 1, 0xDC, 0x04, 0x01, 0xBB];
+        let headers = [
+            b"PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n".to_vec(),
+            b"PROXY TCP6 2001:db8::1 2001:db8::2 4000 443\r\nGET /".to_vec(),
+            b"PROXY UNKNOWN\r\n".to_vec(),
+            v2(0x21, 0x11, &[v4.as_slice(), b"more"].concat()),
+            v2(0x21, 0x21, &[7; 36]),
+            v2(0x20, 0, b""),
+        ];
+        for bytes in garbled(&headers, 20_000) {
+            let parsed = parse(&bytes);
+            let first = (1..=bytes.len())
+                .map(|end| (end, parse(&bytes[..end])))
+                .find(|(_, parsed)| *parsed != Ok(Parsed::Partial));
+            match (first, &parsed) {
+                (Some((end, first)), _) => {
+                    assert_eq!(first, parsed, "{bytes:?}");
+                    if let Ok(Parsed::Complete { len, .. }) = first {
+                        assert_eq!(len, end, "{bytes:?}");
+                    }
+                }
+                (None, parsed) => assert_eq!(*parsed, Ok(Parsed::Partial), "{bytes:?}"),
+            }
+        }
     }
 
     /// Headers written come out as they are read, over IPv4 and IPv6, and with one of each.

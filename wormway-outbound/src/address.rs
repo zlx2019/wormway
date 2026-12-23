@@ -127,6 +127,8 @@ impl Written {
 
 #[cfg(test)]
 mod tests {
+    use wormway_testing::garbled;
+
     use super::*;
 
     /// Addresses are read the way they were written, and names in any case.
@@ -163,6 +165,32 @@ mod tests {
         let mut fragment = datagram.clone();
         fragment[2] = 1;
         assert_eq!(split(&fragment), None);
+    }
+
+    /// Whatever a datagram holds, its parts are where they say, and a destination that was read
+    /// is the same when it is written and read again.
+    #[test]
+    fn puts_up_with_anything() {
+        let datagrams = [
+            &b"\0\0\0\x01\xc0\x00\x02\x01\x00\x35payload"[..],
+            b"\0\0\0\x03\x09site.test\x01\xbbpayload",
+            b"\0\0\0\x03\x0b[2001:db8::1]\x01\xbb",
+            b"\0\0\0\x04\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x01\x00\x35payload",
+        ];
+        let mut read = 0;
+        for datagram in garbled(&datagrams, 20_000) {
+            let Some((written, payload)) = split(&datagram) else {
+                continue;
+            };
+            assert_eq!(datagram[PREFIX.len()..], [written, payload].concat());
+            assert_eq!(length(written), Some(written.len()));
+            if let Some(destination) = self::read(written) {
+                let again = write(&destination);
+                assert_eq!(self::read(&again), Some(destination), "{written:?}");
+                read += 1;
+            }
+        }
+        assert!(read > 1000, "{read}");
     }
 
     /// What is no destination, or none that can be reached, is not taken for one.

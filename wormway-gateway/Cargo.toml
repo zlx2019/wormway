@@ -44,6 +44,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 wormway-dns.workspace = true
 wormway-proxy.workspace = true
+wormway-testing.workspace = true
 
 [lints]
 workspace = true

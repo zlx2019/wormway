@@ -170,6 +170,8 @@ pub fn encode_path(path: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use wormway_testing::garbled;
+
     use super::*;
 
     /// Segments that start with "." are hidden, except ".well-known".
@@ -237,6 +239,47 @@ mod tests {
             ("/a/b/../../c/./d/", "/c/d/"),
         ] {
             assert_eq!(*normal(path), *expected.as_bytes(), "{path:?}");
+        }
+    }
+
+    /// Whatever a request asks for, its path comes out normal, a rewrite puts it below the prefix
+    /// that it adds, and nothing there leads elsewhere.
+    #[test]
+    fn normal_paths_lead_nowhere_else() {
+        /// Whether no segment of `path` is `.` or `..`, and none but the last one is empty.
+        fn leads_there(path: &[u8]) -> bool {
+            let segments: Vec<&[u8]> = path[1..].split(|&b| b == b'/').collect();
+            let (last, others) = segments.split_last().unwrap();
+            others.iter().all(|segment| !segment.is_empty())
+                && [others, &[*last]]
+                    .concat()
+                    .iter()
+                    .all(|segment| !matches!(*segment, b"." | b".."))
+        }
+
+        let rewrite = Rewrite {
+            strip_prefix: Some("/app".to_owned()),
+            add_prefix: Some("/public".to_owned()),
+            ..Rewrite::default()
+        };
+        let paths = [
+            "/app/b/../c/./d//e/",
+            "/app../%2e%2E/a%2Fb/%zz%",
+            "/files/..%2f..%5c..",
+            "/a%252e/%25/été?",
+        ];
+        for path in garbled(&paths, 20_000) {
+            let normal = normalize_path(&path);
+            if !path.starts_with(b"/") {
+                assert_eq!(*normal, path);
+                continue;
+            }
+            assert!(normal.starts_with(b"/") && leads_there(&normal), "{path:?}");
+            let encoded = encode_path(&normal);
+            assert_eq!(normalize_path(encoded.as_bytes()), normal, "{path:?}");
+            let rewritten = rewrite_path(&normal, &rewrite);
+            let below = rewritten.starts_with(b"/public") && leads_there(&rewritten);
+            assert!(below, "{path:?}");
         }
     }
 

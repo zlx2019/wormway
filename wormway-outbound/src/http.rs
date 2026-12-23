@@ -147,6 +147,7 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use tokio::net::{TcpListener, TcpStream};
+    use wormway_testing::garbled;
 
     use super::*;
     use crate::destination::Host;
@@ -228,6 +229,45 @@ mod tests {
             assert_eq!(request, expected);
             assert_eq!(rest.unwrap(), "hello");
         }
+    }
+
+    /// Whatever a proxy answers, asking it comes to an end once it hangs up, and nothing is taken
+    /// that comes after the header.
+    #[tokio::test]
+    async fn puts_up_with_any_proxy() {
+        let answers = [
+            "HTTP/1.1 200 Connection established\r\n\r\nhello",
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.0 200\nVia: a, b\r\nX: y\n\nhello",
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno",
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let destination = Destination::new(Host::parse("a.test").unwrap(), 443).unwrap();
+        let mut connected = 0;
+        for (index, answer) in garbled(&answers, 3000).enumerate() {
+            let asking = async {
+                let (mut near, mut far): (Stream, Stream) = if index % 8 == 0 {
+                    let near = TcpStream::connect(address);
+                    let (near, accepted) = tokio::join!(near, listener.accept());
+                    (near.unwrap().into(), accepted.unwrap().0.into())
+                } else {
+                    let (near, far) = tokio::io::duplex(4096);
+                    (Stream::boxed(near), Stream::boxed(far))
+                };
+                far.write_all(&answer).await.unwrap();
+                far.shutdown().await.unwrap();
+                if connect(&mut near, None, &destination).await.is_ok() {
+                    let mut rest = Vec::new();
+                    near.read_to_end(&mut rest).await.unwrap();
+                    assert!(answer.ends_with(&rest), "{answer:?}");
+                    connected += 1;
+                }
+            };
+            let limit = std::time::Duration::from_secs(10);
+            let asked = tokio::time::timeout(limit, asking).await;
+            asked.unwrap_or_else(|_| panic!("waits for more than {answer:?}"));
+        }
+        assert!(connected > 500, "{connected}");
     }
 
     /// Answers that are no connection say why, as far as the proxy does.

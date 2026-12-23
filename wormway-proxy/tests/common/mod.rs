@@ -132,6 +132,7 @@ pub async fn exchange(
 }
 
 /// Returns everything that comes until the other side is done.
+#[allow(dead_code, reason = "not every test waits for the end")]
 pub async fn rest(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     let mut rest = Vec::new();
     let read = tokio::time::timeout(LIMIT, stream.read_to_end(&mut rest));

@@ -42,6 +42,7 @@ pub fn named(host: &str, port: u16) -> Vec<u8> {
 }
 
 /// A client that has a port for its datagrams.
+#[allow(dead_code, reason = "not every test uses the connection")]
 pub struct Client {
     /// The connection that it keeps open.
     pub control: TcpStream,
@@ -52,20 +53,40 @@ pub struct Client {
 }
 
 /// Asks `proxy` for a port as alice, and returns the connection with the reply.
+#[allow(dead_code, reason = "not every test needs one")]
 pub async fn ask(proxy: SocketAddr) -> (TcpStream, Vec<u8>) {
     let mut control = connect(proxy).await;
     assert_eq!(exchange(&mut control, &[5, 1, 2], 2).await, [5, 2]);
     let sign_in = b"\x01\x05alice\x06secret";
     assert_eq!(exchange(&mut control, sign_in, 2).await, [1, 0]);
+    ask_for_port(control).await
+}
+
+/// Asks the proxy at the other side of `control` for a port, and returns the connection with the
+/// reply.
+async fn ask_for_port(mut control: TcpStream) -> (TcpStream, Vec<u8>) {
     let request = [&[5, 3, 0][..], &written(([0, 0, 0, 0], 0).into())].concat();
     let reply = exchange(&mut control, &request, 10).await;
     (control, reply)
 }
 
 impl Client {
-    /// Gets a port at `proxy`.
+    /// Gets a port at `proxy`, as alice.
+    #[allow(dead_code, reason = "some tests need no name")]
     pub async fn new(proxy: SocketAddr) -> Self {
-        let (control, reply) = ask(proxy).await;
+        Self::with_port(ask(proxy).await).await
+    }
+
+    /// Gets a port at `proxy`, which lets everyone in.
+    #[allow(dead_code, reason = "most tests sign in")]
+    pub async fn open(proxy: SocketAddr) -> Self {
+        let mut control = connect(proxy).await;
+        assert_eq!(exchange(&mut control, &[5, 1, 0], 2).await, [5, 0]);
+        Self::with_port(ask_for_port(control).await).await
+    }
+
+    /// The client that has got the port in this reply.
+    async fn with_port((control, reply): (TcpStream, Vec<u8>)) -> Self {
         assert_eq!(reply[..4], [5, 0, 0, 1]);
         let ip = <[u8; 4]>::try_from(&reply[4..8]).expect("an address");
         let port = u16::from_be_bytes([reply[8], reply[9]]);

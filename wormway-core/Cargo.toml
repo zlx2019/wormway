@@ -26,6 +26,7 @@ toml.workspace = true
 criterion.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+wormway-testing.workspace = true
 
 [[bench]]
 name = "routing"
