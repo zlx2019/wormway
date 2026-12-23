@@ -53,6 +53,7 @@ import {
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
+import { ConsumerState, ConsumerUsage, QuotaUse } from "@/components/usage"
 import { ConsumerForm } from "@/forms/consumer"
 import {
   ApiError,
@@ -61,25 +62,19 @@ import {
   type NewApiKey,
   type Tagged,
 } from "@/lib/api"
-import { isObject, issuePath, without } from "@/lib/draft"
+import { issuePath, without } from "@/lib/draft"
+import { useConsumers } from "@/lib/queries"
 
 /** The settings of a consumer that have controls of their own, which take effect at once. */
 const CREDENTIALS = ["password_hash", "api_keys"]
 
-/** Returns whether `consumer` may come in, as a key of the texts. */
-function stateOf(consumer: JsonObject): "on" | "off" | "expired" {
-  if (consumer.enabled === false) {
-    return "off"
-  }
-  const expires = consumer.expires_at
-  const expired =
-    typeof expires === "string" && new Date(expires).getTime() <= Date.now()
-  return expired ? "expired" : "on"
-}
-
-/** The consumers with their credentials, and the settings that check JWTs. */
+/** The consumers with what they use and their credentials, and the settings that check JWTs. */
 export function ConsumersPage() {
   const { t } = useTranslation()
+  const report = useConsumers()
+  const statuses = new Map(
+    report.data?.consumers.map((status) => [status.name, status]) ?? []
+  )
   return (
     <>
       <EntityList
@@ -90,12 +85,21 @@ export function ConsumersPage() {
         columns={[
           {
             title: t("consumers.state"),
-            render: (consumer) => t(`consumers.${stateOf(consumer)}`),
+            render: (_, name) => {
+              const status = statuses.get(name)
+              return status ? <ConsumerState consumer={status} /> : "—"
+            },
           },
           {
-            title: t("consumers.quota"),
-            render: (consumer) =>
-              isObject(consumer.quota) ? String(consumer.quota.traffic) : "—",
+            title: t("consumers.traffic"),
+            render: (_, name) => {
+              const status = statuses.get(name)
+              return status ? <QuotaUse consumer={status} /> : "—"
+            },
+          },
+          {
+            title: t("usage.open"),
+            render: (_, name) => statuses.get(name)?.connections ?? "—",
           },
           {
             title: t("consumers.password"),
@@ -312,6 +316,7 @@ function Consumer({ name }: { name: string }) {
           message={conflict ? t("consumers.conflict") : undefined}
         />
       )}
+      <ConsumerUsage name={name} />
       <Card className="mb-6">
         <CardHeader>
           <CardTitle>{t("consumers.password")}</CardTitle>

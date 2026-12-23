@@ -13,14 +13,27 @@ import {
 } from "react"
 import { useTranslation } from "react-i18next"
 
+/** A color of the charts: the first or the second one. */
+type Color = "chart-1" | "chart-2"
+
 /** One line of a chart. */
 export interface Line {
   /** What it shows, for the legend and the readout. */
   label: string
   /** One value per second, the oldest first; null where there is none. */
   values: (number | null)[]
-  /** Its color: the first or the second color of the charts. */
-  color: "chart-1" | "chart-2"
+  /** Its color. */
+  color: Color
+}
+
+/** One part of every bar of a chart. */
+export interface Part {
+  /** What it shows, for the legend and the readout. */
+  label: string
+  /** One value per bar, the first bar first. */
+  values: number[]
+  /** Its color. */
+  color: Color
 }
 
 /** Classes of each color, written out so that Tailwind finds them. */
@@ -77,6 +90,113 @@ function shape(
 }
 
 /**
+ * Lets the pointer and the arrow keys choose one of `count` places of a chart. `find` returns the
+ * place for where the pointer is, from 0 to 1 across the chart. Returns the place, if there is
+ * one, and what to give the element that is pointed at.
+ */
+function usePointer(count: number, find: (share: number) => number) {
+  const [at, setAt] = useState<number | null>(null)
+  /** Keeps to the places that there are. */
+  const within = (place: number) => Math.min(count - 1, Math.max(0, place))
+  return {
+    at: at === null || count === 0 ? null : within(at),
+    pointed: {
+      // The arrow keys move the readout.
+      tabIndex: 0,
+      onPointerMove: (event: PointerEvent<HTMLDivElement>) => {
+        const box = event.currentTarget.getBoundingClientRect()
+        setAt(within(find((event.clientX - box.left) / box.width)))
+      },
+      onPointerLeave: () => setAt(null),
+      onFocus: () => setAt(count - 1),
+      onBlur: () => setAt(null),
+      onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
+        const moves: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1 }
+        if (event.key in moves) {
+          event.preventDefault()
+          setAt((now) => within((now ?? count - 1) + moves[event.key]))
+        } else if (event.key === "Escape") {
+          setAt(null)
+        }
+      },
+    },
+  }
+}
+
+/** The names of what a chart shows, each with its color. */
+function Legend({ entries }: { entries: { label: string; color: Color }[] }) {
+  return (
+    <figcaption className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground text-xs">
+      {entries.map(({ label, color }) => (
+        <span key={label} className="inline-flex items-center gap-1.5">
+          <span className={cn("h-0.5 w-3 rounded-full", FILLS[color])} />
+          {label}
+        </span>
+      ))}
+    </figcaption>
+  )
+}
+
+/** The numbers next to a chart: `top`, the half of it, and zero. */
+function Axis({
+  top,
+  format,
+}: {
+  top: number
+  format: (value: number) => string
+}) {
+  return (
+    <div className="flex h-40 flex-col justify-between text-right text-muted-foreground text-xs tabular-nums">
+      <span>{format(top)}</span>
+      <span>{format(top / 2)}</span>
+      <span>{format(0)}</span>
+    </div>
+  )
+}
+
+/** The values at one place of a chart, `share` of the way across it from 0 to 1. */
+function Readout({
+  share,
+  title,
+  rows,
+}: {
+  share: number
+  title: string
+  rows: { label: string; value: string; color?: Color }[]
+}) {
+  return (
+    <div
+      className="pointer-events-none absolute top-0 z-10 rounded-md border bg-popover px-2 py-1 text-popover-foreground text-xs shadow-sm"
+      style={{
+        left: `${share * 100}%`,
+        transform: `translateX(${share > 0.5 ? "calc(-100% - 8px)" : "8px"})`,
+      }}
+    >
+      <div className="mb-1 whitespace-nowrap text-muted-foreground">
+        {title}
+      </div>
+      {rows.map(({ label, value, color }) => (
+        <div key={label} className="flex items-center gap-1.5">
+          <span
+            className={cn("h-0.5 w-3 rounded-full", color && FILLS[color])}
+          />
+          <span className="whitespace-nowrap font-medium tabular-nums">
+            {value}
+          </span>
+          <span className="whitespace-nowrap text-muted-foreground">
+            {label}
+          </span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** Classes of the area of a chart that is pointed at. */
+const AREA =
+  "relative h-40 flex-1 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+
+/**
  * Lines over the seconds that ended at `until`, on one axis from zero, with a legend for two
  * lines or more. Pointing at the chart, or moving through it with the arrow keys, shows the
  * values of every line at that second; `format` writes them.
@@ -93,76 +213,21 @@ export function LineChart({
   format: (value: number) => string
 }) {
   const { t, i18n } = useTranslation()
-  const [at, setAt] = useState<number | null>(null)
   const count = Math.max(0, ...lines.map((line) => line.values.length))
+  const { at, pointed } = usePointer(count, (share) =>
+    Math.round(share * (count - 1))
+  )
   const values = lines.flatMap((line) =>
     line.values.filter((value): value is number => value !== null)
   )
   const top = roundUp(Math.max(0, ...values))
   const end = Date.parse(until)
-
-  /** Follows the pointer to the nearest second. */
-  function point(event: PointerEvent<HTMLDivElement>) {
-    const box = event.currentTarget.getBoundingClientRect()
-    const index = Math.round(
-      ((event.clientX - box.left) / box.width) * (count - 1)
-    )
-    setAt(Math.min(count - 1, Math.max(0, index)))
-  }
-  /** Moves through the seconds with the arrow keys. */
-  function step(event: KeyboardEvent<HTMLDivElement>) {
-    const moves: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1 }
-    if (event.key in moves) {
-      event.preventDefault()
-      setAt((current) =>
-        Math.min(
-          count - 1,
-          Math.max(0, (current ?? count - 1) + moves[event.key])
-        )
-      )
-    } else if (event.key === "Escape") {
-      setAt(null)
-    }
-  }
-
-  const time =
-    at === null
-      ? ""
-      : new Date(end - (count - 1 - at) * 1000).toLocaleTimeString(
-          i18n.language === "zh" ? "zh-CN" : "en"
-        )
   return (
     <figure className="flex flex-col gap-2">
-      {lines.length > 1 && (
-        <figcaption className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground text-xs">
-          {lines.map((line) => (
-            <span key={line.label} className="inline-flex items-center gap-1.5">
-              <span
-                className={cn("h-0.5 w-3 rounded-full", FILLS[line.color])}
-              />
-              {line.label}
-            </span>
-          ))}
-        </figcaption>
-      )}
+      {lines.length > 1 && <Legend entries={lines} />}
       <div className="flex gap-2">
-        <div className="flex h-40 flex-col justify-between text-right text-muted-foreground text-xs tabular-nums">
-          <span>{format(top)}</span>
-          <span>{format(top / 2)}</span>
-          <span>{format(0)}</span>
-        </div>
-        <div
-          role="img"
-          aria-label={label}
-          // biome-ignore lint/a11y/noNoninteractiveTabindex: the arrow keys move the readout
-          tabIndex={0}
-          className="relative h-40 flex-1 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-          onPointerMove={point}
-          onPointerLeave={() => setAt(null)}
-          onFocus={() => setAt(count - 1)}
-          onBlur={() => setAt(null)}
-          onKeyDown={step}
-        >
+        <Axis top={top} format={format} />
+        <div role="img" aria-label={label} className={AREA} {...pointed}>
           <svg
             viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
             preserveAspectRatio="none"
@@ -213,8 +278,8 @@ export function LineChart({
           )}
           {at !== null &&
             lines.map((line) => {
-              const value = line.values[at]
-              return value === null || value === undefined ? null : (
+              const value = line.values[at] ?? null
+              return value === null ? null : (
                 <Dot
                   key={line.label}
                   x={across(at, count)}
@@ -224,34 +289,20 @@ export function LineChart({
               )
             })}
           {at !== null && (
-            <div
-              className="pointer-events-none absolute top-0 z-10 rounded-md border bg-popover px-2 py-1 text-popover-foreground text-xs shadow-sm"
-              style={{
-                left: `${across(at, count) * 100}%`,
-                transform: `translateX(${across(at, count) > 0.5 ? "calc(-100% - 8px)" : "8px"})`,
-              }}
-            >
-              <div className="mb-1 text-muted-foreground">{time}</div>
-              {lines.map((line) => {
-                const value = line.values[at]
-                return (
-                  <div key={line.label} className="flex items-center gap-1.5">
-                    <span
-                      className={cn(
-                        "h-0.5 w-3 rounded-full",
-                        FILLS[line.color]
-                      )}
-                    />
-                    <span className="font-medium tabular-nums">
-                      {value === null || value === undefined
-                        ? "—"
-                        : format(value)}
-                    </span>
-                    <span className="text-muted-foreground">{line.label}</span>
-                  </div>
-                )
+            <Readout
+              share={across(at, count)}
+              title={new Date(end - (count - 1 - at) * 1000).toLocaleTimeString(
+                i18n.language === "zh" ? "zh-CN" : "en"
+              )}
+              rows={lines.map(({ label, color, values }) => {
+                const value = values[at] ?? null
+                return {
+                  label,
+                  color,
+                  value: value === null ? "—" : format(value),
+                }
               })}
-            </div>
+            />
           )}
         </div>
       </div>
@@ -263,9 +314,140 @@ export function LineChart({
   )
 }
 
+/** One bar of a chart. */
+export interface Bar {
+  /** What it is about, for the readout. */
+  name: string
+  /** What stands below it, if anything does. */
+  tick?: string
+}
+
+/**
+ * Bars with `parts` on top of each other, from the bottom up, on one axis from zero to what
+ * `roundTop` makes of the highest one. Pointing at a bar, or moving through them with the arrow
+ * keys, shows its values and their sum; `format` writes them.
+ */
+export function BarChart({
+  label,
+  bars,
+  parts,
+  roundTop,
+  format,
+}: {
+  label: string
+  bars: Bar[]
+  parts: Part[]
+  roundTop: (value: number) => number
+  format: (value: number) => string
+}) {
+  const { t } = useTranslation()
+  const { at, pointed } = usePointer(bars.length, (share) =>
+    Math.floor(share * bars.length)
+  )
+  const sums = bars.map((_, index) =>
+    parts.reduce((sum, part) => sum + part.values[index], 0)
+  )
+  const top = roundTop(Math.max(0, ...sums))
+  return (
+    <figure className="flex flex-col gap-2">
+      {parts.length > 1 && <Legend entries={parts} />}
+      <div className="flex gap-2">
+        <Axis top={top} format={format} />
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div role="img" aria-label={label} className={AREA} {...pointed}>
+            {[0, 50, 100].map((level) => (
+              <span
+                key={level}
+                className="absolute inset-x-0 border-t"
+                style={{ top: `${level}%` }}
+              />
+            ))}
+            <div className="absolute inset-0 flex" aria-hidden="true">
+              {bars.map((bar, index) => (
+                <div
+                  key={bar.name}
+                  className={cn(
+                    "flex min-w-0 flex-1 flex-col-reverse items-center gap-0.5",
+                    index === at && "bg-muted"
+                  )}
+                >
+                  {parts
+                    .filter((part) => part.values[index] > 0)
+                    .map((part) => (
+                      <span
+                        key={part.label}
+                        className={cn(
+                          "min-h-px w-3/5 max-w-6 last:rounded-t-[4px]",
+                          FILLS[part.color]
+                        )}
+                        style={{
+                          height: `${(part.values[index] / top) * 100}%`,
+                        }}
+                      />
+                    ))}
+                </div>
+              ))}
+            </div>
+            {at !== null && (
+              <Readout
+                share={(at + 0.5) / bars.length}
+                title={bars[at].name}
+                rows={[
+                  ...parts.map(({ label, color, values }) => ({
+                    label,
+                    color,
+                    value: format(values[at]),
+                  })),
+                  { label: t("charts.sum"), value: format(sums[at]) },
+                ]}
+              />
+            )}
+          </div>
+          <div className="flex text-muted-foreground text-xs">
+            {bars.map((bar) => (
+              <span key={bar.name} className="relative h-4 min-w-0 flex-1">
+                {bar.tick && (
+                  <span className="absolute left-1/2 -translate-x-1/2 whitespace-nowrap">
+                    {bar.tick}
+                  </span>
+                )}
+              </span>
+            ))}
+          </div>
+        </div>
+      </div>
+    </figure>
+  )
+}
+
+/** How much of something limited is used, as a bar that is full once `value` is `most`. */
+export function Meter({
+  label,
+  value,
+  most,
+}: {
+  label: string
+  value: number
+  most: number
+}) {
+  const share = most <= 0 ? 1 : Math.min(1, value / most)
+  return (
+    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+      <meter className="sr-only" aria-label={label} value={share} />
+      <div
+        className={cn(
+          "h-full rounded-full bg-chart-1",
+          value > 0 && "min-w-px"
+        )}
+        style={{ width: `${share * 100}%` }}
+      />
+    </div>
+  )
+}
+
 /** A point of a line, with a ring of the card color so that it stands out where lines cross;
  * `x` and `y` go from 0 to 1 across and down the chart. */
-function Dot({ x, y, color }: { x: number; y: number; color: Line["color"] }) {
+function Dot({ x, y, color }: { x: number; y: number; color: Color }) {
   return (
     <span
       className={cn(

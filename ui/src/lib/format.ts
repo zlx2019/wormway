@@ -32,6 +32,33 @@ export function formatCount(value: number, language: string): string {
   })
 }
 
+/** The units of bytes, each 1024 times the one before. */
+const BYTES = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+
+/** Formats a number of bytes with up to three digits, such as "1.23 GiB" or "5 MiB". */
+export function formatBytes(bytes: number): string {
+  let [value, unit] = [bytes, 0]
+  // What would be rounded up to 1000 and more takes the next unit already.
+  while (value >= 999.5 && unit < BYTES.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  const digits = unit === 0 || value >= 99.95 ? 0 : value >= 9.995 ? 1 : 2
+  return `${Number(value.toFixed(digits))} ${BYTES[unit]}`
+}
+
+/** Returns the smallest number of bytes at or above `bytes` that is a round one in its unit: 1, 2,
+ * 5, 10, 20 and so on up to 500. */
+export function roundUpBytes(bytes: number): number {
+  const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500]
+  for (let unit = 1; ; unit *= 1024) {
+    const round = steps.find((step) => step * unit >= bytes)
+    if (round !== undefined) {
+      return round * unit
+    }
+  }
+}
+
 /** Formats a duration in seconds: milliseconds below a second, seconds from there. */
 export function formatSeconds(seconds: number): string {
   if (seconds >= 1) {

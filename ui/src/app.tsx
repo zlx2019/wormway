@@ -13,6 +13,7 @@ import { Layout } from "@/components/layout"
 import { ApiError } from "@/lib/api"
 import { useToken } from "@/lib/auth"
 import { ConfigPage } from "@/pages/config"
+import { ConnectionsPage } from "@/pages/connections"
 import { ConsumerPage, ConsumersPage } from "@/pages/consumers"
 import {
   CertificatesPage,
@@ -32,6 +33,7 @@ import {
 import { LoginPage } from "@/pages/login"
 import { NotFoundPage } from "@/pages/not-found"
 import { OverviewPage } from "@/pages/overview"
+import { UsagePage } from "@/pages/usage"
 import { VersionPage } from "@/pages/version"
 import { VersionsPage } from "@/pages/versions"
 
@@ -60,6 +62,8 @@ export function App() {
             }
           >
             <Route index element={<OverviewPage />} />
+            <Route path="usage" element={<UsagePage />} />
+            <Route path="connections" element={<ConnectionsPage />} />
             {entityRoutes(routes, <RoutesPage />)}
             {entityRoutes(upstreams, <UpstreamsPage />)}
             {entityRoutes(listeners, <ListenersPage />)}

@@ -152,6 +152,78 @@ export interface CertificateStatus {
   } | null
 }
 
+/** Whether a consumer may come in, and what it uses. */
+export interface ConsumerStatus {
+  name: string
+  state: "active" | "turned_off" | "expired" | "used_up"
+  /** Its open connections. */
+  connections: number
+  /** The bytes both ways in the period of its quota, or in the month without one. */
+  used: number
+  /** The most bytes in the period; null without a quota. */
+  quota: number | null
+  /** When the period started and when the next one does; null for a quota that does not come
+   * back. */
+  since: string | null
+  until: string | null
+}
+
+/** What usage is added up by. */
+export type UsageGroup = "hour" | "day" | "month" | "consumer" | "listener"
+
+/** Which usage or connections are meant: all of them where a name is missing. */
+export interface Whose {
+  /** A consumer, or clients that nobody knows if it is empty. */
+  consumer?: string
+  listener?: string
+}
+
+/** Usage added up: of a time, a consumer or a listener, as the request asked for. */
+export interface UsageSum {
+  time?: string
+  /** Null for clients that nobody knows. */
+  consumer?: string | null
+  listener?: string
+  /** The bytes from the clients, and those to them. */
+  upload: number
+  download: number
+  /** The connections, or the requests over HTTP. */
+  connections: number
+}
+
+/** A connection that is open, or what a client exchanges with one destination over UDP. */
+export interface OpenConnection {
+  id: number
+  since: string
+  listener: string
+  protocol: string
+  transport: "tcp" | "udp"
+  client: string
+  consumer: string | null
+  /** Where the client wants to go, if it has said so. */
+  destination: string | null
+  /** What decided where it goes, and where that is: on proxies the first two, on the gateway the
+   * others. */
+  rule: string | null
+  outbound: string | null
+  route: string | null
+  upstream: string | null
+  target: string | null
+  upload: number
+  download: number
+}
+
+/** Answer of `GET /api/v1/connections`. */
+export interface OpenConnections {
+  /** How many there are, those included that the answer leaves out. */
+  total: number
+  /** The latest of them, the latest one first. */
+  connections: OpenConnection[]
+}
+
+/** The most connections that a page shows. */
+export const MOST_CONNECTIONS = 500
+
 /** Number of versions loaded at a time. */
 export const PAGE_SIZE = 20
 
@@ -200,6 +272,16 @@ function tagged<T>(path: string, init: RequestInit = {}): Promise<Tagged<T>> {
  * must not exist yet without one. */
 function conditions(etag: string | null): Record<string, string> {
   return etag === null ? { "If-None-Match": "*" } : { "If-Match": etag }
+}
+
+/** Returns `parameters` as a query, without those that are not there. */
+function query(parameters: object): string {
+  const there = Object.entries(parameters).filter(
+    ([, value]) => value !== undefined
+  )
+  return there.length === 0
+    ? ""
+    : `?${new URLSearchParams(there.map(([name, value]) => [name, String(value)]))}`
 }
 
 /** Options of a request with `value` as its JSON body. */
@@ -319,6 +401,45 @@ export const api = {
   renew: (name: string) =>
     request<{ requested: boolean }>(`/certificates/${name}/renew`, {
       method: "POST",
+    }),
+
+  /** Whether each consumer may come in, and what it uses. */
+  consumers: () =>
+    request<{ consumers: ConsumerStatus[] }>("/status/consumers"),
+
+  /** Has what consumer `name` has used no longer count towards its quota. */
+  resetQuota: (name: string) =>
+    request<null>(`/consumers/${name}/reset-quota`, { method: "POST" }),
+
+  /** What was used since `since`, added up by `group`. Days and months start as many seconds
+   * before those in UTC as `offset` says. */
+  usage: async (
+    since: Date,
+    group: UsageGroup,
+    whose: Whose,
+    offset: number
+  ) => {
+    const parameters = { since: since.toISOString(), group, offset, ...whose }
+    const body = await request<{ usage: UsageSum[] }>(
+      `/usage${query(parameters)}`
+    )
+    return body.usage
+  },
+
+  /** The connections that are open. */
+  connections: (whose: Whose) =>
+    request<OpenConnections>(
+      `/connections${query({ limit: MOST_CONNECTIONS, ...whose })}`
+    ),
+
+  /** Ends connection `id`. */
+  closeConnection: (id: number) =>
+    request<null>(`/connections/${id}`, { method: "DELETE" }),
+
+  /** Ends every connection that is meant. */
+  closeConnections: (whose: Whose) =>
+    request<{ closed: number }>(`/connections${query(whose)}`, {
+      method: "DELETE",
     }),
 
   /** Makes a new API key for consumer `name`, if it still has `etag`. */

@@ -11,6 +11,8 @@ import { setToken } from "@/lib/auth"
 /** Pages in the navigation, with the key of their title and other paths that belong to them. */
 const pages = [
   { to: "/", title: "nav.overview", end: true, also: [] },
+  { to: "/usage", title: "nav.usage", end: false, also: [] },
+  { to: "/connections", title: "nav.connections", end: false, also: [] },
   { to: "/routes", title: "nav.routes", end: false, also: [] },
   { to: "/upstreams", title: "nav.upstreams", end: false, also: [] },
   { to: "/listeners", title: "nav.listeners", end: false, also: [] },
@@ -37,9 +39,18 @@ export function Layout() {
   return (
     <div className="min-h-svh">
       <header className="border-b">
-        <div className="mx-auto flex h-14 max-w-5xl items-center gap-6 px-4">
-          <span className="font-semibold">Wormway</span>
-          <nav className="flex gap-4 text-sm">
+        <div className="mx-auto max-w-5xl px-4">
+          <div className="flex h-14 items-center justify-between">
+            <span className="font-semibold">Wormway</span>
+            <div className="flex gap-2">
+              <LanguageSwitch />
+              <Button variant="outline" size="sm" onClick={signOut}>
+                <LogOutIcon />
+                {t("app.signOut")}
+              </Button>
+            </div>
+          </div>
+          <nav className="flex gap-4 overflow-x-auto whitespace-nowrap pb-3 text-sm">
             {pages.map((page) => (
               <NavLink
                 key={page.to}
@@ -60,13 +71,6 @@ export function Layout() {
               </NavLink>
             ))}
           </nav>
-          <div className="ml-auto flex gap-2">
-            <LanguageSwitch />
-            <Button variant="outline" size="sm" onClick={signOut}>
-              <LogOutIcon />
-              {t("app.signOut")}
-            </Button>
-          </div>
         </div>
       </header>
       <main className="mx-auto max-w-5xl px-4 py-6">
