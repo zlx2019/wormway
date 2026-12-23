@@ -2,6 +2,7 @@
 //! comes in at an address, and its endpoint tells the connections apart by the numbers that it has
 //! given them, so that a client may move to another address.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use quinn::{Connection, ConnectionError, Endpoint, Incoming, ServerConfig};
+use quinn::{Connection, ConnectionError, ConnectionId, Endpoint, Incoming, ServerConfig};
 use tokio_util::sync::CancellationToken;
 use wormway_quic::{Salamander, Socket};
 
@@ -18,6 +19,9 @@ use crate::host::Host;
 /// How many clients may be about to connect at a time that have not shown yet that they are where
 /// they say. Others have to show it first, which takes them one more round trip.
 const MAX_UNPROVEN: usize = 100;
+/// How many of those are remembered that were turned away last. What else they have sent by then
+/// follows within moments.
+const TURNED_AWAY: usize = 64;
 /// How long the connections of an endpoint may take to end after everything is over that was served
 /// on them: their clients have to hear about it.
 const FAREWELL: Duration = Duration::from_secs(1);
@@ -59,8 +63,9 @@ impl Newcomer {
         self.incoming.accept_with(config)?.await
     }
 
-    /// Tells the client that it cannot connect.
-    pub(crate) fn refuse(self) {
+    /// Tells the client that it cannot connect, which is one of `crowd`.
+    pub(crate) fn refuse(self, crowd: &mut Crowd) {
+        crowd.turn_away(self.incoming.orig_dst_cid(), false);
         self.incoming.refuse();
     }
 
@@ -70,11 +75,19 @@ impl Newcomer {
     }
 
     /// Has the client join `crowd`, unless it has shown where it is already. If there is no place
-    /// left, it is told to come back with proof, and this returns `None`.
-    pub(crate) fn join(mut self, crowd: &Crowd) -> Option<Self> {
-        if !self.incoming.remote_address_validated() {
+    /// left, it is told to come back with proof, and this returns `None`, as it does for what comes
+    /// late from a client that was turned away.
+    pub(crate) fn join(mut self, crowd: &mut Crowd) -> Option<Self> {
+        let id = self.incoming.orig_dst_cid();
+        let has_proof = self.incoming.remote_address_validated();
+        if crowd.has_turned_away(id, has_proof) {
+            self.ignore();
+            return None;
+        }
+        if !has_proof {
             self.place = crowd.place();
             if self.place.is_none() {
+                crowd.turn_away(id, true);
                 // Whoever has shown nothing can be told that.
                 let _ = self.incoming.retry();
                 return None;
@@ -88,17 +101,40 @@ impl Newcomer {
 /// they say. Anyone can start connections in the name of others, each of which keeps the machine
 /// busy for a while.
 #[derive(Default)]
-pub(crate) struct Crowd(Arc<AtomicUsize>);
+pub(crate) struct Crowd {
+    /// How many there are.
+    count: Arc<AtomicUsize>,
+    /// Those that were turned away last, by the numbers that they had chosen for their connections,
+    /// and whether they may come back with proof. What a client begins with often takes more than
+    /// one packet. The later ones would look like another client, one that never says more.
+    turned_away: VecDeque<(ConnectionId, bool)>,
+}
 
 impl Crowd {
     /// Takes a place, if there is one left.
     fn place(&self) -> Option<Place> {
         // Only one loop takes them.
-        if self.0.load(Ordering::Relaxed) >= MAX_UNPROVEN {
+        if self.count.load(Ordering::Relaxed) >= MAX_UNPROVEN {
             return None;
         }
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Some(Place(self.0.clone()))
+        self.count.fetch_add(1, Ordering::Relaxed);
+        Some(Place(self.count.clone()))
+    }
+
+    /// Remembers that the client with this `id` was turned away, and whether it `may_return` with
+    /// proof.
+    fn turn_away(&mut self, id: ConnectionId, may_return: bool) {
+        if self.turned_away.len() >= TURNED_AWAY {
+            self.turned_away.pop_front();
+        }
+        self.turned_away.push_back((id, may_return));
+    }
+
+    /// Whether the client with this `id` was turned away, which may have come back as it
+    /// `has_proof`.
+    fn has_turned_away(&self, id: ConnectionId, has_proof: bool) -> bool {
+        let mut turned_away = self.turned_away.iter();
+        turned_away.any(|(other, may_return)| *other == id && !(has_proof && *may_return))
     }
 }
 
@@ -148,7 +184,7 @@ impl Entrance {
     ) -> impl Future<Output = ()> + Send + use<> {
         let (endpoint, mut local) = (self.endpoint.clone(), self.socket.local());
         async move {
-            let crowd = Crowd::default();
+            let mut crowd = Crowd::default();
             loop {
                 let accepted = tokio::select! {
                     biased;
@@ -166,7 +202,7 @@ impl Entrance {
                     local,
                     place: None,
                 };
-                target.load().spawn_quic(newcomer, &crowd);
+                target.load().spawn_quic(newcomer, &mut crowd);
             }
             endpoint.set_server_config(None);
         }
@@ -196,5 +232,29 @@ mod tests {
         assert_eq!(places.len(), MAX_UNPROVEN);
         places.pop();
         assert!(crowd.place().is_some());
+    }
+
+    /// Those that were turned away last are known for a while, also with proof unless they were
+    /// asked for that.
+    #[test]
+    fn knows_who_was_turned_away() {
+        let id = |number: usize| ConnectionId::new(&number.to_be_bytes());
+        let mut crowd = Crowd::default();
+        crowd.turn_away(id(0), false);
+        crowd.turn_away(id(1), true);
+        let known = |crowd: &Crowd, number| {
+            [false, true].map(|has_proof| crowd.has_turned_away(id(number), has_proof))
+        };
+        assert_eq!(known(&crowd, 0), [true, true]);
+        assert_eq!(known(&crowd, 1), [true, false]);
+        assert_eq!(known(&crowd, 2), [false, false]);
+        for number in 2..=TURNED_AWAY {
+            crowd.turn_away(id(number), false);
+        }
+        assert_eq!(known(&crowd, 0), [false, false]);
+        assert_eq!(known(&crowd, 1), [true, false]);
+        // It has come back, and there was no room.
+        crowd.turn_away(id(1), false);
+        assert_eq!(known(&crowd, 1), [true, true]);
     }
 }

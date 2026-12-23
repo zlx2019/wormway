@@ -130,23 +130,59 @@ fn free() -> String {
 
 /// A client of its own, which `password` hides if there is one, and that connects to `address`.
 async fn connect(address: SocketAddr, password: &str) -> Result<Client, ConnectionError> {
-    let any: SocketAddr = if address.is_ipv4() {
-        "127.0.0.1:0".parse().expect("address")
+    let any = if address.is_ipv4() {
+        "127.0.0.1:0"
     } else {
-        "[::1]:0".parse().expect("address")
+        "[::1]:0"
     };
-    let socket = std::net::UdpSocket::bind(any).expect("bind");
-    let socket = Socket::new(socket).expect("socket");
-    if !password.is_empty() {
-        socket.hide(Some(Salamander::new(password.as_bytes())));
-    }
-    let endpoint = Arc::new(socket).endpoint().expect("endpoint");
+    let endpoint = endpoint(any, password);
     let connecting = endpoint.connect_with(client_config(), address, HOST);
     let connection = connecting.expect("connect").await?;
     Ok(Client {
         endpoint,
         connection,
     })
+}
+
+/// Returns the endpoint of clients at `any` address, which `password` hides if there is one.
+fn endpoint(any: &str, password: &str) -> Endpoint {
+    let socket = std::net::UdpSocket::bind(any).expect("bind");
+    let socket = Socket::new(socket).expect("socket");
+    if !password.is_empty() {
+        socket.hide(Some(Salamander::new(password.as_bytes())));
+    }
+    Arc::new(socket).endpoint().expect("endpoint")
+}
+
+/// Returns a socket that only hears what comes from `address`: whoever had its port before may still
+/// be sent something.
+fn hears(address: SocketAddr) -> UdpSocket {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    socket.connect(address).expect("connect");
+    socket.set_nonblocking(true).expect("nonblocking");
+    // By now, some of that may have arrived already.
+    while socket.recv(&mut [0; 2000]).is_ok() {}
+    UdpSocket::from_std(socket).expect("socket")
+}
+
+/// Returns what a client begins with that hears nothing: two packets.
+async fn beginning() -> [Vec<u8>; 2] {
+    let client = endpoint("127.0.0.1:0", "");
+    let nowhere = hears(client.local_addr().expect("address"));
+    let lost = nowhere.local_addr().expect("address");
+    let connecting = client.connect_with(client_config(), lost, HOST);
+    let receiving = async {
+        let mut packets = [(); 2].map(|()| vec![0; 2000]);
+        for packet in &mut packets {
+            let length = nowhere.recv(packet).await.expect("a packet");
+            packet.truncate(length);
+        }
+        packets
+    };
+    tokio::select! {
+        packets = receiving => packets,
+        _ = connecting.expect("connect") => unreachable!("nobody answers"),
+    }
 }
 
 /// How clients connect: they know the certificate.
@@ -297,6 +333,25 @@ async fn limits_clients() {
     assert!(timeout(SILENCE, connect(address, "")).await.is_err());
 }
 
+/// What comes late from a client that was turned away does not look like another one, which would
+/// have a place and never say anything.
+#[tokio::test]
+async fn turns_clients_away_once() {
+    let (_server, address) = start("127.0.0.1:0", "max_connections = 1").await;
+    let first = soon(connect(address, "")).await.unwrap();
+    let [begins, goes_on] = soon(beginning()).await;
+    let refused = hears(address);
+    refused.send(&begins).await.unwrap();
+    soon(refused.recv(&mut [0; 2000])).await.unwrap();
+
+    first.connection.close(0_u32.into(), b"");
+    // The server has heard of it by then.
+    soon(first.endpoint.wait_idle()).await;
+    refused.send(&goes_on).await.unwrap();
+    let next = soon(connect(address, "")).await.unwrap();
+    assert_eq!(soon(next.greeting(address)).await.unwrap(), 1);
+}
+
 /// Clients hear at once that the server ends, rather than find out after a while.
 #[tokio::test]
 async fn says_farewell() {
@@ -323,24 +378,22 @@ async fn asks_a_crowd_for_proof() {
     const KINDS: [(u8, bool); 2] = [(0xc0, false), (0xf0, true)];
 
     let (_server, address) = start("127.0.0.1:0", "").await;
-    // Clients that get no answers.
-    let nowhere = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let lost = nowhere.local_addr().unwrap();
-    let socket = Socket::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
-    let endpoint = Arc::new(socket).endpoint().unwrap();
-    let mut buffer = [0; 2000];
+    let (mut clients, mut buffer) = (Vec::new(), [0; 2000]);
     for number in 0..=CROWD {
-        let connecting = endpoint.connect_with(client_config(), lost, HOST).unwrap();
-        let first = soon(nowhere.recv(&mut buffer)).await.unwrap();
-        // The others may not repeat theirs.
-        drop(connecting);
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        client.send_to(&buffer[..first], address).await.unwrap();
+        let [begins, goes_on] = soon(beginning()).await;
+        let client = hears(address);
+        client.send(&begins).await.unwrap();
         soon(client.recv(&mut buffer)).await.unwrap();
         let asks = KINDS.iter().find(|(kind, _)| buffer[0] & 0xf0 == *kind);
         assert_eq!(asks.unwrap().1, number == CROWD, "{number}");
-        // What comes when the client gives up.
-        while nowhere.try_recv(&mut buffer).is_ok() {}
+        if number == CROWD {
+            // Once is enough.
+            client.send(&goes_on).await.unwrap();
+            let again = timeout(SILENCE, client.recv(&mut buffer)).await;
+            assert!(again.is_err());
+        }
+        // So that nobody else gets its port.
+        clients.push(client);
     }
     let client = soon(connect(address, "")).await.unwrap();
     assert_eq!(soon(client.greeting(address)).await.unwrap(), 1);

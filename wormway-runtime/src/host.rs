@@ -149,7 +149,7 @@ impl Host {
 
     /// Serves `client`, which wants to connect over QUIC, like [`Host::spawn`], unless it is one of
     /// a `crowd` and has to come back first. Whoever may not connect does not hear why.
-    pub(crate) fn spawn_quic(&self, client: Newcomer, crowd: &Crowd) {
+    pub(crate) fn spawn_quic(&self, client: Newcomer, crowd: &mut Crowd) {
         let peer = client.peer();
         if !self.door.admits(peer) {
             self.door.metrics.accepted.increment(1);
@@ -165,7 +165,7 @@ impl Host {
             let (service, shutdown) = (self.service.clone(), self.shutdown.subscribe());
             self.track(service.serve_quic(client, shutdown));
         } else {
-            client.refuse();
+            client.refuse(crowd);
         }
     }
 
