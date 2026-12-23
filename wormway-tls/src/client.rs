@@ -7,6 +7,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use sha2::{Digest, Sha256};
+use wormway_core::config::Fingerprint;
 
 use crate::load::ClientCertificate;
 use crate::provider;
@@ -22,8 +24,16 @@ pub struct ClientSettings {
     /// Whether any certificate of the server will do, whoever issued it and whatever names it
     /// has.
     pub unchecked: bool,
+    /// The only certificates that will do, whoever issued them and whatever names they have, if
+    /// there are some.
+    pub pins: Vec<Fingerprint>,
     /// Application protocols to offer, such as `h2`, in order of preference.
     pub alpn: Vec<Vec<u8>>,
+}
+
+/// Returns the fingerprint of the certificate that `bytes` are.
+pub fn fingerprint(bytes: &[u8]) -> Fingerprint {
+    Fingerprint::from(<[u8; 32]>::from(Sha256::digest(bytes)))
 }
 
 /// Builds the rustls settings that `settings` ask for. Connections that share them can resume
@@ -34,8 +44,11 @@ pub fn client_config(settings: &ClientSettings) -> Result<Arc<ClientConfig>, Str
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?;
-    let builder = if settings.unchecked {
-        let verifier = Arc::new(Unchecked(provider));
+    let builder = if settings.unchecked || !settings.pins.is_empty() {
+        let verifier = Arc::new(WhoeverIssued {
+            pins: settings.pins.clone(),
+            provider,
+        });
         builder
             .dangerous()
             .with_custom_certificate_verifier(verifier)
@@ -90,20 +103,34 @@ fn system_authorities() -> Result<Arc<RootCertStore>, String> {
     Ok(SYSTEM.get_or_init(|| Arc::new(store)).clone())
 }
 
-/// Takes the certificate of any server. The server still has to prove that it has the key.
+/// Takes certificates whoever issued them: any, or only certain ones. The server still has to prove
+/// that it has the key.
 #[derive(Debug)]
-struct Unchecked(Arc<CryptoProvider>);
+struct WhoeverIssued {
+    /// The only ones that it takes, if there are some.
+    pins: Vec<Fingerprint>,
+    /// Checks the signatures.
+    provider: Arc<CryptoProvider>,
+}
 
-impl ServerCertVerifier for Unchecked {
-    /// Takes the certificate as it is.
+impl ServerCertVerifier for WhoeverIssued {
+    /// Takes the certificate by its fingerprint, if that matters. Nothing else about it does.
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        if !self.pins.is_empty() {
+            let found = fingerprint(end_entity);
+            if !self.pins.contains(&found) {
+                let problem =
+                    format!("the certificate of the server has another fingerprint: {found}");
+                return Err(rustls::Error::General(problem));
+            }
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -118,7 +145,7 @@ impl ServerCertVerifier for Unchecked {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -133,13 +160,14 @@ impl ServerCertVerifier for Unchecked {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     /// Returns the signature schemes that are checked.
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        let algorithms = &self.provider.signature_verification_algorithms;
+        algorithms.supported_schemes()
     }
 }
 
@@ -211,8 +239,18 @@ mod tests {
             ..ClientSettings::default()
         })
         .unwrap();
-        assert_eq!(handshake(unchecked.clone(), site), Ok(None));
-        assert_eq!(handshake(unchecked, other), Ok(None));
+        assert_eq!(handshake(unchecked.clone(), site.clone()), Ok(None));
+        assert_eq!(handshake(unchecked, other.clone()), Ok(None));
+
+        let pinned = client_config(&ClientSettings {
+            pins: vec![Fingerprint::from([1; 32]), fingerprint(&authority)],
+            ..ClientSettings::default()
+        })
+        .unwrap();
+        assert_eq!(handshake(pinned.clone(), site), Ok(None));
+        let refused = handshake(pinned, other).expect_err("another certificate");
+        let found = fingerprint(&other_authority).to_string();
+        assert!(refused.to_string().ends_with(&found), "{refused}");
     }
 
     /// Authorities that are no certificates are refused.

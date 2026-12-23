@@ -5002,6 +5002,7 @@ version = "0.0.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
+ "bytes",
  "nix",
  "rcgen",
  "tempfile",
@@ -5028,6 +5029,7 @@ dependencies = [
  "md-5",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "wormway-core",
  "wormway-testing",
 ]

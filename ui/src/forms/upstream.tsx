@@ -201,11 +201,24 @@ export function UpstreamForm() {
 }
 
 /** TLS to the servers of an entity, explained by `hint`: the name and the authorities to check
- * them against, and the certificate for those that ask for one. */
-export function TlsSection({ hint }: { hint: string }) {
+ * them against, and the certificate for those that ask for one. It cannot be switched off if it is
+ * `needed`. */
+export function TlsSection({
+  hint,
+  needed = false,
+}: {
+  hint: string
+  needed?: boolean
+}) {
   const { t } = useTranslation()
   return (
-    <Section path="tls" title={t("upstreams.tls")} hint={hint} initial={{}}>
+    <Section
+      path="tls"
+      title={t("upstreams.tls")}
+      hint={hint}
+      initial={{}}
+      always={needed}
+    >
       <TextSetting
         path="tls.sni"
         label={t("upstreams.sni")}
@@ -221,6 +234,12 @@ export function TlsSection({ hint }: { hint: string }) {
         label={t("upstreams.ca")}
         hint={t("upstreams.caHint")}
         placeholder="certs/ca.pem"
+      />
+      <LinesSetting
+        path="tls.pins"
+        label={t("upstreams.pins")}
+        hint={t("upstreams.pinsHint")}
+        placeholder="sha256:9F:86:D0:81:88:4C:7D:65:9A:2F:EA:A0:C5:5A:…"
       />
       <TextSetting
         path="tls.cert"

@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Sleep};
-use wormway_core::config::{Name, Transport};
-use wormway_outbound::{Destination, Exit, Kind, Outbound, Received, Target};
+use wormway_core::config::{Name, Protocol, Transport};
+use wormway_outbound::{Destination, Exit, Kind, Outbound, Received, Target, Trail};
 use wormway_protocols::address::{self, NAME};
 use wormway_runtime::{Direction, Listing, Meter, Pass};
 
@@ -70,6 +70,8 @@ pub(crate) struct Datagrams {
     protocol: &'static str,
     /// The consumer that it is.
     consumer: Option<Name>,
+    /// The outbounds that its datagrams have gone through, if it is this very process.
+    trail: Trail,
     /// The rules that the routes come from.
     rules: Arc<Rules>,
     /// Where datagrams go, by their destination as the client writes it.
@@ -116,7 +118,7 @@ enum WayState {
     /// Not yet. What was found out about these destinations waits.
     Opening(Vec<LookedUp>),
     /// It is.
-    Open(Exit),
+    Open(Box<Exit>),
 }
 
 /// A destination that the client sends to.
@@ -160,8 +162,14 @@ impl Datagrams {
         protocol: &'static str,
         whole: Arc<Tally>,
     ) -> Result<Self, Refusal> {
+        let transport = match service.protocol {
+            Protocol::Shadowsocks => Transport::Udp,
+            // They depend on a connection.
+            _ => Transport::Tcp,
+        };
         Ok(Self {
             rules: service.rules()?,
+            trail: client.trail(&service.shared.trails, transport),
             client,
             protocol,
             consumer: whole.consumer().cloned(),
@@ -263,7 +271,8 @@ impl Datagrams {
             },
             None => {
                 self.ways.push(Way::opening(&outbound, looked_up));
-                let opening = open(outbound, self.service.connect_timeout);
+                let limit = self.service.connect_timeout;
+                let opening = open(outbound, self.trail.clone(), limit);
                 match ready_or_spawn(&mut self.openings, opening) {
                     Some(opened) => self.enter(opened),
                     None => Pass::On,
@@ -280,7 +289,10 @@ impl Datagrams {
         let (waiting, refusal) = match opened.exit {
             Ok(exit) => {
                 let state = &mut self.ways[index].state;
-                (std::mem::replace(state, WayState::Open(exit)), None)
+                (
+                    std::mem::replace(state, WayState::Open(Box::new(exit))),
+                    None,
+                )
             }
             Err(refusal) => (self.ways.swap_remove(index).state, Some(refusal)),
         };
@@ -406,6 +418,11 @@ impl Datagrams {
             let Ok(opened) = opened else { continue };
             if self.enter(opened) == Pass::Stop {
                 return Poll::Ready(USED_UP);
+            }
+        }
+        for way in &mut self.ways {
+            if let WayState::Open(exit) = &mut way.state {
+                exit.flush(cx);
             }
         }
         if let Some(pause) = &mut self.pause {
@@ -576,6 +593,9 @@ impl Way {
         if let Some(aliases) = &mut self.aliases {
             aliases.retain(|_, peer| self.peers.contains_key(peer));
         }
+        if let WayState::Open(exit) = &mut self.state {
+            exit.rest();
+        }
     }
 
     /// Ends it, because of `error` if there is one.
@@ -618,9 +638,10 @@ fn ready_or_spawn<T: Send + 'static>(
     }
 }
 
-/// Opens the way through `outbound`, unless it takes longer than `limit`.
-async fn open(outbound: Arc<Outbound>, limit: Duration) -> Opened {
-    let opened = tokio::time::timeout(limit, outbound.open_datagrams()).await;
+/// Opens the way through `outbound` for what has gone through `trail` before, unless it takes longer
+/// than `limit`.
+async fn open(outbound: Arc<Outbound>, trail: Trail, limit: Duration) -> Opened {
+    let opened = tokio::time::timeout(limit, outbound.open_datagrams(&trail)).await;
     Opened {
         id: outbound.id(),
         exit: match opened {

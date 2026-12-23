@@ -35,7 +35,7 @@ use wormway_runtime::{CertificateReport, Services, TlsReport};
 use x509_parser::extensions::ParsedExtension;
 
 pub use crate::challenge::Challenges;
-pub use crate::client::{ClientSettings, client_config};
+pub use crate::client::{ClientSettings, client_config, fingerprint};
 pub use crate::client_auth::ClientIdentity;
 use crate::client_auth::ListenerVerifier;
 use crate::engine::Loader;
@@ -151,6 +151,7 @@ impl Certificates {
                 authorities,
                 certificate,
                 unchecked: !tls.verify(),
+                pins: tls.pins.clone(),
                 alpn: Vec::new(),
             }),
             (authorities, certificate) => {

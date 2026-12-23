@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveTime, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 
+use super::fingerprint::{read_sha256, write_sha256};
 use super::{ByteSize, Secret, Timestamp, Uuid};
 
 /// A client of the proxies and of the routes with authentication, known by its name. With a
@@ -243,9 +244,6 @@ pub struct InvalidPasswordHash;
 pub struct ApiKeyHash([u8; 32]);
 
 impl ApiKeyHash {
-    /// What the written form starts with.
-    const PREFIX: &str = "sha256:";
-
     /// Returns the hash.
     pub fn bytes(&self) -> &[u8; 32] {
         &self.0
@@ -257,18 +255,9 @@ impl TryFrom<String> for ApiKeyHash {
 
     /// Accepts `sha256:` and 64 hex digits, in either case.
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        let hex = value
-            .strip_prefix(Self::PREFIX)
-            .filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-        let Some(hex) = hex else {
-            return Err(InvalidApiKeyHash(value));
-        };
-        let mut bytes = [0; 32];
-        for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks(2)) {
-            let digits = std::str::from_utf8(pair).unwrap_or_default();
-            *byte = u8::from_str_radix(digits, 16).map_err(|_| InvalidApiKeyHash(value.clone()))?;
-        }
-        Ok(Self(bytes))
+        read_sha256(&value)
+            .map(Self)
+            .ok_or(InvalidApiKeyHash(value))
     }
 }
 
@@ -282,8 +271,7 @@ impl From<[u8; 32]> for ApiKeyHash {
 impl fmt::Display for ApiKeyHash {
     /// Writes `sha256:` and the hash in lowercase hex.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(Self::PREFIX)?;
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        write_sha256(&self.0, f)
     }
 }
 

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, date_time_ymd};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -104,11 +104,19 @@ struct TlsUpstream<'a> {
     client_auth: bool,
 }
 
-/// Starts an upstream with TLS. Each response tells the name the client sent, whether it
-/// presented a certificate, the protocol agreed on and the path. Returns the address and the
-/// number of connections accepted.
+/// Starts an upstream with TLS, whose certificate comes from the authority of `pki`. Returns the
+/// address and the number of connections accepted.
 async fn tls_upstream(pki: &Pki, upstream: TlsUpstream<'_>) -> (SocketAddr, Arc<AtomicUsize>) {
-    let (cert, key) = pki.issue("upstream", upstream.names);
+    let certificate = pki.issue("upstream", upstream.names);
+    serve_tls(acceptor(pki, &upstream, certificate)).await
+}
+
+/// Returns what makes the handshakes of `upstream`, which has the certificate and the key `own`.
+fn acceptor(
+    pki: &Pki,
+    upstream: &TlsUpstream<'_>,
+    own: (CertificateDer<'static>, PrivateKeyDer<'static>),
+) -> TlsAcceptor {
     let builder = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .expect("protocol versions");
@@ -122,12 +130,18 @@ async fn tls_upstream(pki: &Pki, upstream: TlsUpstream<'_>) -> (SocketAddr, Arc<
     } else {
         builder.with_no_client_auth()
     };
+    let (cert, key) = own;
     let mut config = builder
         .with_single_cert(vec![cert], key)
         .expect("server certificate");
     config.alpn_protocols = upstream.alpn.iter().map(|alpn| alpn.to_vec()).collect();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    TlsAcceptor::from(Arc::new(config))
+}
 
+/// Starts an upstream that makes its handshakes with `acceptor`. Each response tells the name the
+/// client sent, whether it presented a certificate, the protocol agreed on and the path. Returns
+/// the address and the number of connections accepted.
+async fn serve_tls(acceptor: TlsAcceptor) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local address");
     let connections = Arc::new(AtomicUsize::new(0));
@@ -374,6 +388,110 @@ async fn keeps_connections_of_different_trust_apart() {
         "the connection is reused"
     );
     assert_eq!(get(web, "/doubting").await.0, 502);
+}
+
+/// A certificate as `openssl req -x509` makes them, for an authority and not for `127.0.0.1`,
+/// which has expired on top of it, with its key and its fingerprint.
+fn own_certificate() -> (CertificateDer<'static>, PrivateKeyDer<'static>, String) {
+    let mut params = CertificateParams::new(["own.test".to_owned()]).expect("parameters");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.not_before = date_time_ymd(2000, 1, 1);
+    params.not_after = date_time_ymd(2001, 1, 1);
+    let key = KeyPair::generate().expect("key");
+    let made = params.self_signed(&key).expect("certificate");
+    let fingerprint = wormway_tls::fingerprint(made.der()).to_string();
+    let key = PrivatePkcs8KeyDer::from(key.serialize_der()).into();
+    (made.der().clone(), key, fingerprint)
+}
+
+/// With fingerprints, all that counts is which certificate it is, over either protocol and for
+/// probes too. A connection that another upstream has made to the same target without them is
+/// not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takes_only_the_certificates_it_knows() {
+    let pki = Pki::new();
+    let both = TlsUpstream {
+        names: &[],
+        alpn: &[b"h2", b"http/1.1"],
+        client_auth: false,
+    };
+    let (cert, key, pin) = own_certificate();
+    let (known, connections) = serve_tls(acceptor(&pki, &both, (cert, key))).await;
+    let (cert, key, other_pin) = own_certificate();
+    let (other, _) = serve_tls(acceptor(&pki, &both, (cert, key))).await;
+    let checked = format!(
+        "targets = [\"{known}\", \"{other}\"]\ntls = {{ pins = [\"{pin}\"] }}\nretries = 0\n\
+         health_check = {{ kind = \"http\", path = \"/healthz\", interval = \"1h\" }}"
+    );
+    let settings = |target, tls: &str| format!("targets = [\"{target}\"]\ntls = {{ {tls} }}");
+    let server = pki
+        .start(
+            &[
+                route("h1", "/h1", &checked),
+                route("h2", "/h2", &format!("protocol = \"h2\"\n{checked}")),
+                route(
+                    "open",
+                    "/open",
+                    &settings(other, "verify = false, sni = \"own.test\""),
+                ),
+                route(
+                    "wrong",
+                    "/wrong",
+                    &settings(other, &format!("pins = [\"{pin}\"], sni = \"own.test\"")),
+                ),
+                route(
+                    "either",
+                    "/either",
+                    &settings(
+                        other,
+                        &format!("pins = [\"{pin}\", \"{other_pin}\"], sni = \"own.test\""),
+                    ),
+                ),
+            ]
+            .concat(),
+        )
+        .await;
+    let web = addr(&server, "web").await;
+    connections.store(0, Ordering::SeqCst);
+    for _ in 0..4 {
+        for (path, protocol) in [("/h1", "http/1.1"), ("/h2", "h2")] {
+            let expected = format!("sni=- client=false alpn={protocol} {path}");
+            assert_eq!(get(web, path).await, (200, expected));
+        }
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 2, "one for each");
+    for (path, status) in [("/open", 200), ("/wrong", 502), ("/either", 200)] {
+        assert_eq!(get(web, path).await.0, status, "{path}");
+    }
+}
+
+/// Targets with another certificate do not get to see anything of a request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_nothing_to_others() {
+    let pki = Pki::new();
+    let upstream = TlsUpstream {
+        names: &[],
+        alpn: &[b"http/1.1"],
+        client_auth: false,
+    };
+    let (cert, key, _) = own_certificate();
+    let acceptor = acceptor(&pki, &upstream, (cert, key));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let other = listener.local_addr().expect("local address");
+    let seen = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut stream = acceptor.accept(stream).await.expect("handshake");
+        let mut seen = Vec::new();
+        // The end may come without saying so.
+        let _ = stream.read_to_end(&mut seen).await;
+        seen
+    });
+    let (_, _, pin) = own_certificate();
+    let settings = format!("targets = [\"{other}\"]\ntls = {{ pins = [\"{pin}\"] }}\nretries = 0");
+    let server = pki.start(&route("wrong", "/wrong", &settings)).await;
+    assert_eq!(get(addr(&server, "web").await, "/wrong").await.0, 502);
+    let seen = tokio::time::timeout(LIMIT, seen).await.expect("in time");
+    assert_eq!(String::from_utf8_lossy(&seen.expect("no panic")), "");
 }
 
 /// HTTP/2 reaches upstreams over TLS when agreed on and without TLS from the first byte, and

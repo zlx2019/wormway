@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{AlertDescription, ClientConfig, RootCertStore, ServerConfig};
 use tempfile::TempDir;
@@ -497,12 +498,15 @@ async fn tells_upstreams_about_clients() {
     assert_eq!(answer, expected);
 }
 
-/// Upstreams are reached over TLS if they have it, with their certificate checked and one of
-/// the gateway shown, after the PROXY header; and over Unix sockets.
+/// Upstreams are reached over TLS if they have it, with their certificate checked, by who issued it
+/// or by its fingerprint, and one of the gateway shown, after the PROXY header; and over Unix
+/// sockets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reaches_upstreams_over_tls_and_unix_sockets() {
     let pki = Pki::new();
     let secure = tls_echo(pki.server("db.test", true), true).await;
+    let own = CertificateDer::from_pem_file(pki.dir.path().join("db.test.crt"));
+    let pin = wormway_tls::fingerprint(&own.expect("the certificate"));
     let path = pki.dir.path().join("db.sock");
     let unix = UnixListener::bind(&path).expect("bind");
     tokio::spawn(async move {
@@ -515,6 +519,9 @@ async fn reaches_upstreams_over_tls_and_unix_sockets() {
         [listeners.secure]
         listen = ["127.0.0.1:0"]
         protocol = "tcp"
+        [listeners.pinned]
+        listen = ["127.0.0.1:0"]
+        protocol = "tcp"
         [listeners.wrong]
         listen = ["127.0.0.1:0"]
         protocol = "tcp"
@@ -524,6 +531,10 @@ async fn reaches_upstreams_over_tls_and_unix_sockets() {
         [routes.secure]
         listeners = ["secure"]
         upstream = "secure"
+        proxy_protocol = "v1"
+        [routes.pinned]
+        listeners = ["pinned"]
+        upstream = "pinned"
         proxy_protocol = "v1"
         [routes.wrong]
         listeners = ["wrong"]
@@ -535,6 +546,9 @@ async fn reaches_upstreams_over_tls_and_unix_sockets() {
         [upstreams.secure]
         targets = ["{secure}"]
         tls = {{ sni = "db.test", ca = "ca.crt", cert = "db.test.crt", key = "db.test.key" }}
+        [upstreams.pinned]
+        targets = ["{secure}"]
+        tls = {{ sni = "other.test", pins = ["{pin}"], cert = "db.test.crt", key = "db.test.key" }}
         [upstreams.wrong]
         targets = ["{secure}"]
         tls = {{ sni = "other.test", ca = "ca.crt", cert = "db.test.crt", key = "db.test.key" }}
@@ -554,6 +568,8 @@ async fn reaches_upstreams_over_tls_and_unix_sockets() {
         answer.ends_with(&format!(" {} hello", secure.port())),
         "{answer}"
     );
+    let answer = ask(addr(&server, "pinned").await, "hello").await;
+    assert!(answer.ends_with(" hello"), "{answer}");
     assert!(turns_away(addr(&server, "wrong").await).await);
     assert_eq!(
         ask(addr(&server, "unix").await, "hello").await,

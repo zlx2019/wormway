@@ -12,7 +12,7 @@ use bytes::{BufMut, BytesMut};
 
 use crate::address;
 use crate::destination::Destination;
-use crate::framing::{Framing, Over};
+use crate::framing::{self, Framing, Over};
 use crate::led::Led;
 
 /// What stands for a password: the digits of its SHA-224.
@@ -108,13 +108,18 @@ impl Request {
 
     /// Writes the request of a client with the password that `hash` stands for.
     pub fn write(&self, hash: &PasswordHash) -> Vec<u8> {
-        let (command, written) = match self {
-            Self::Connect(destination) => (CONNECT, address::write(destination)),
+        match self {
+            Self::Connect(destination) => request(hash, CONNECT, &address::write(destination)),
             // No destination in particular.
-            Self::Associate => (ASSOCIATE, vec![address::IPV4, 0, 0, 0, 0, 0, 0]),
-        };
-        [&hash[..], &END, &[command], &written, &END].concat()
+            Self::Associate => request(hash, ASSOCIATE, &[address::IPV4, 0, 0, 0, 0, 0, 0]),
+        }
     }
+}
+
+/// Returns the request of a client with the password that `hash` stands for: `command`, about the
+/// destination that is `written`.
+fn request(hash: &PasswordHash, command: u8, written: &[u8]) -> Vec<u8> {
+    [&hash[..], &END, &[command], written, &END].concat()
 }
 
 /// Asks for `request` over `stream`, as a client with the password that `hash` stands for. That
@@ -138,10 +143,24 @@ fn split_address(bytes: &[u8]) -> Result<Option<Split<'_>>, Malformed> {
 }
 
 /// How the datagrams on a connection are told apart: each is behind its destination and its length.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Frames {
+    /// What stands for the password of a client that has not asked for anything yet.
+    asking: Option<Box<PasswordHash>>,
     /// How long the destination of the last one is.
     address: usize,
+}
+
+impl Frames {
+    /// Those of a client with the password that `hash` stands for, whose request leaves with the
+    /// first datagram. It is about the destination of that one: most servers do not care, but some
+    /// send whatever comes there.
+    pub fn asking(hash: PasswordHash) -> Self {
+        Self {
+            asking: Some(Box::new(hash)),
+            address: 0,
+        }
+    }
 }
 
 impl Framing for Frames {
@@ -169,10 +188,14 @@ impl Framing for Frames {
 
     /// Puts the destination and the length in front.
     fn write(&mut self, address: &[u8], payload: &[u8], out: &mut BytesMut) {
-        let Ok(length) = u16::try_from(payload.len()) else {
+        let front = address.len() + 4;
+        let Some(length) = framing::length_of(payload, front) else {
             return;
         };
-        out.reserve(address.len() + 4 + payload.len());
+        if let Some(hash) = self.asking.take() {
+            out.put_slice(&request(&hash, ASSOCIATE, address));
+        }
+        out.reserve(front + payload.len());
         out.put_slice(address);
         out.put_u16(length);
         out.put_slice(&END);
@@ -265,8 +288,40 @@ mod tests {
             assert_eq!(frames.find(broken), Err(Over), "{broken:?}");
         }
         let before = bytes.len();
-        frames.write(&to, &vec![0; 0x10000], &mut bytes);
-        assert_eq!(bytes.len(), before);
+        for length in [8193 - to.len() - 4, 0x10000] {
+            frames.write(&to, &vec![0; length], &mut bytes);
+            assert_eq!(bytes.len(), before, "{length}");
+        }
+        frames.write(&to, &vec![0; 8192 - to.len() - 4], &mut bytes);
+        assert_eq!(bytes.len(), before + 8192);
+    }
+
+    /// The request of a client leaves with the first datagram that it can send, and is about the
+    /// destination of that one.
+    #[test]
+    fn asks_with_the_first_datagram() {
+        let to = address::write(&destination());
+        let (mut frames, mut bytes) = (Frames::asking(*HASH), BytesMut::new());
+        frames.write(&to, &[0; 10_000], &mut bytes);
+        assert!(bytes.is_empty());
+        frames.write(&to, b"one", &mut bytes);
+        let another = [address::IPV4, 192, 0, 2, 1, 0, 53];
+        frames.write(&another, b"two", &mut bytes);
+        let Opening::Password(HASH, rest) = Opening::read(&bytes) else {
+            panic!("no password");
+        };
+        assert_eq!(rest[..=to.len()], [&[ASSOCIATE], &to[..]].concat());
+        let (request, length) = Request::read(rest).unwrap().unwrap();
+        assert_eq!(request, Request::Associate);
+        let mut rest = &rest[length..];
+        let mut frames = Frames::default();
+        for (address, payload) in [(&to[..], b"one"), (&another, b"two")] {
+            let found = frames.find(rest).unwrap().unwrap();
+            assert_eq!(frames.address(rest), address);
+            assert_eq!(rest[found.clone()], *payload);
+            rest = &rest[found.end..];
+        }
+        assert!(rest.is_empty());
     }
 
     /// Returns the bytes that `digits` stand for.

@@ -61,11 +61,11 @@ impl Proxy {
         outbounds: Outbounds,
     ) -> Self {
         Self {
-            outbounds,
             shared: Shared {
                 accounts,
                 certificates,
                 resolver,
+                trails: outbounds.trails().clone(),
                 rules: Arc::new(ArcSwapOption::empty()),
                 shadowsocks: Arc::new(ArcSwap::default()),
                 replays: Replays::default(),
@@ -75,6 +75,7 @@ impl Proxy {
                 connections: Connections::default(),
                 access_log: None,
             },
+            outbounds,
         }
     }
 

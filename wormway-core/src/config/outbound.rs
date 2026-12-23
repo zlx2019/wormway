@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Secret, TargetAddress, UpstreamTls};
+use super::{Secret, ShadowsocksMethod, TargetAddress, UpstreamTls};
 
 /// A way out for connections, which rules and upstreams name: through another proxy, or from
 /// certain addresses of this machine.
@@ -13,8 +13,9 @@ use super::{Secret, TargetAddress, UpstreamTls};
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Outbound {
-    /// How connections get out: `"socks5"` or `"http_proxy"` for another proxy that speaks it, or
-    /// `"direct"` for straight to their destination, from the addresses in `bind`.
+    /// How connections get out: `"socks5"`, `"http_proxy"`, `"shadowsocks"`, `"trojan"` or `"vless"`
+    /// for another proxy that speaks it, or `"direct"` for straight to their destination, from the
+    /// addresses in `bind`.
     pub protocol: OutboundProtocol,
     /// The other proxy, such as `"proxy.example.com:1080"`. It looks up the names of destinations
     /// itself, and decides who gets where. If it is a listener of this same Wormway, the rules
@@ -22,19 +23,27 @@ pub struct Outbound {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub address: Option<TargetAddress>,
-    /// The name to sign in to it with. Set together with `password`.
+    /// The name to sign in to it with, for `"socks5"` and `"http_proxy"`. Set together with
+    /// `password`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    /// The password for that, which the configuration refers to: `{ env = "NAME" }` or `{ file =
-    /// "path" }`.
+    /// The password for that: `{ env = "NAME" }` or `{ file = "path" }` refer to it, and `"text"`
+    /// is the password itself. The other protocols need it without a name: for `"vless"`, it is
+    /// the UUID of the client, or a text that stands for one, and with the methods of
+    /// `"shadowsocks"` that start with `2022`, it is the key of the server, a colon, and that of
+    /// the client if each has its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<Secret>,
+    /// How to encrypt, for `"shadowsocks"`. Default: `"2022-blake3-aes-128-gcm"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<ShadowsocksMethod>,
     /// Speak TLS with the proxy. `tls = {}` checks its certificate against the system's
-    /// certificate authorities.
+    /// certificate authorities, which `"trojan"` and `"vless"` do without this setting too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<UpstreamTls>,
-    /// Send datagrams through the proxy as well, for `"socks5"`; an outbound without them drops
-    /// them. They are not encrypted, so with `tls` the default is `false`, otherwise `true`.
+    /// Send datagrams through the proxy as well; an outbound without them drops them. HTTP proxies
+    /// take none, and those of `"socks5"` are not encrypted, so with `tls` the default is `false`
+    /// there, otherwise `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp: Option<bool>,
     /// Send the credentials and the request along with the first message, for `"socks5"`, rather
@@ -59,7 +68,25 @@ impl Outbound {
             OutboundProtocol::Direct => true,
             OutboundProtocol::Socks5 => self.udp.unwrap_or(self.tls.is_none()),
             OutboundProtocol::HttpProxy => false,
+            OutboundProtocol::Shadowsocks | OutboundProtocol::Trojan | OutboundProtocol::Vless => {
+                self.udp.unwrap_or(true)
+            }
         }
+    }
+
+    /// Returns how Shadowsocks encrypts.
+    pub fn method(&self) -> ShadowsocksMethod {
+        self.method.unwrap_or_default()
+    }
+
+    /// Returns the settings of the TLS with the other proxy, if it speaks that.
+    pub fn tls(&self) -> Option<UpstreamTls> {
+        let implied = matches!(
+            self.protocol,
+            OutboundProtocol::Trojan | OutboundProtocol::Vless
+        );
+        let implied = implied.then(UpstreamTls::default);
+        self.tls.clone().or(implied)
     }
 }
 
@@ -74,6 +101,19 @@ pub enum OutboundProtocol {
     Socks5,
     /// Through an HTTP proxy, with `CONNECT`.
     HttpProxy,
+    /// Through a Shadowsocks server.
+    Shadowsocks,
+    /// Through a Trojan server, over TLS.
+    Trojan,
+    /// Through a VLESS server, over TLS.
+    Vless,
+}
+
+impl OutboundProtocol {
+    /// Whether the other proxy knows its clients by a password without a name.
+    pub fn needs_password(self) -> bool {
+        matches!(self, Self::Shadowsocks | Self::Trojan | Self::Vless)
+    }
 }
 
 impl fmt::Display for OutboundProtocol {
@@ -83,6 +123,9 @@ impl fmt::Display for OutboundProtocol {
             Self::Direct => "direct",
             Self::Socks5 => "socks5",
             Self::HttpProxy => "http_proxy",
+            Self::Shadowsocks => "shadowsocks",
+            Self::Trojan => "trojan",
+            Self::Vless => "vless",
         })
     }
 }
@@ -119,9 +162,18 @@ mod tests {
             ("protocol = \"socks5\"\ntls = {}\n", false),
             ("protocol = \"socks5\"\nudp = false\n", false),
             ("protocol = \"http_proxy\"\n", false),
+            ("protocol = \"shadowsocks\"\n", true),
+            ("protocol = \"trojan\"\ntls = {}\n", true),
+            ("protocol = \"vless\"\nudp = false\n", false),
         ] {
             let outbound: Outbound = toml::from_str(text).unwrap();
             assert_eq!(outbound.udp(), datagrams, "{text}");
+        }
+        for (protocol, tls) in [("socks5", false), ("shadowsocks", false), ("trojan", true)] {
+            let outbound = format!("protocol = \"{protocol}\"\n");
+            let outbound: Outbound = toml::from_str(&outbound).unwrap();
+            assert_eq!(outbound.tls().is_some(), tls, "{protocol}");
+            assert_eq!(outbound.protocol.to_string(), protocol);
         }
         assert!(toml::from_str::<Outbound>("protocol = \"http\"\n").is_err());
         assert_eq!(OutboundProtocol::HttpProxy.to_string(), "http_proxy");

@@ -75,6 +75,8 @@ impl Prober {
             .get_http_session(&peer)
             .await
             .map_err(|error| describe(&error))?;
+        let checked = connect.check(session.digest());
+        checked.map_err(|error| describe(&error))?;
         let mut request = RequestHeader::build("GET", check.path().as_bytes(), None)
             .map_err(|error| describe(&error))?;
         request

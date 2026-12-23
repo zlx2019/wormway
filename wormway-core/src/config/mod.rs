@@ -18,6 +18,7 @@ mod dns;
 mod duration;
 mod error;
 mod error_pages;
+mod fingerprint;
 mod http;
 mod limit;
 mod listener;
@@ -56,6 +57,7 @@ pub use dns::{DnsServer, DnsSettings, InvalidDnsServer, IpVersion};
 pub use duration::{Duration, ParseDurationError};
 pub use error::{ConfigError, Issue, ParseError, Position};
 pub use error_pages::{ErrorPages, ErrorStatus, InvalidErrorStatus};
+pub use fingerprint::{Fingerprint, InvalidFingerprint};
 pub use http::{
     HeaderName, HeaderValue, InvalidHeaderName, InvalidHeaderValue, InvalidMethod, Method,
 };

@@ -6,6 +6,7 @@
 //! with the way that SOCKS5 writes them, which most of the protocols have taken over.
 
 pub mod address;
+mod carrier;
 mod destination;
 mod framing;
 mod led;
@@ -14,6 +15,7 @@ pub mod shadowsocks;
 pub mod trojan;
 pub mod vless;
 
+pub use crate::carrier::{Carrier, Datagram};
 pub use crate::destination::{Destination, Host};
 pub use crate::framing::{Framing, Over};
 pub use crate::led::Led;

@@ -5,13 +5,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use pingora::lb::Backend;
+use pingora::protocols::Digest;
 use pingora::protocols::tls::CaType;
 use pingora::upstreams::peer::{HttpPeer, Scheme};
 use pingora::utils::tls::{CertKey, WrappedX509, parse_x509};
 use pingora::{Error, ErrorType};
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::TlsConnector;
-use wormway_core::config::{Issue, Name, UpstreamTls};
+use wormway_core::config::{Fingerprint, Issue, Name, UpstreamTls};
 use wormway_runtime::Stream;
 use wormway_tls::{Certificates, client_config};
 
@@ -26,6 +27,8 @@ pub(crate) struct PeerTls {
     /// Authorities that the certificates of the targets must come from, in place of the
     /// system's.
     ca: Option<Arc<CaType>>,
+    /// The only certificates of targets that will do, if there are some, whoever issued them.
+    pins: Vec<Fingerprint>,
     /// Certificate presented to targets that ask for one.
     client: Option<Arc<CertKey>>,
     /// Makes the handshakes of connections that are passed on, without Pingora; `None` for
@@ -61,11 +64,13 @@ impl PeerTls {
             )]
         })??;
         let (ca, client) = (read.authorities, read.certificate);
-        let group_key = group_key(ca.as_deref(), client.as_ref().map(|client| &*client.chain));
+        let client_chain = client.as_ref().map(|client| &*client.chain);
+        let group_key = group_key(ca.as_deref(), &read.pins, client_chain);
         Ok(Self {
             sni: settings.sni.clone(),
             verify: settings.verify(),
             ca: ca.map(|ca| authorities(&ca)),
+            pins: read.pins,
             client: client.map(|client| {
                 let chain = client.chain.iter().map(|cert| cert.to_vec()).collect();
                 Arc::new(CertKey::new(chain, client.key.secret_der().to_vec()))
@@ -121,10 +126,29 @@ impl PeerTls {
     /// Sets TLS on `peer`, whose name is already set.
     pub(crate) fn configure(&self, peer: &mut HttpPeer) {
         peer.scheme = Scheme::HTTPS;
-        peer.options.verify_cert = self.verify;
-        peer.options.verify_hostname = self.verify;
+        // The fingerprints are for `check`, since Pingora does not know about them.
+        let verify = self.verify && self.pins.is_empty();
+        peer.options.verify_cert = verify;
+        peer.options.verify_hostname = verify;
         peer.options.ca = self.ca.clone();
         peer.client_cert_key = self.client.clone();
+    }
+
+    /// Checks the certificate of a target that Pingora has connected to, which `digest` is about,
+    /// against the fingerprints, if there are some. Nothing may be sent there before.
+    pub(crate) fn check(&self, digest: Option<&Digest>) -> pingora::Result<()> {
+        if self.pins.is_empty() {
+            return Ok(());
+        }
+        let digest = digest.and_then(|digest| digest.ssl_digest.as_ref());
+        let found = digest.and_then(|digest| <[u8; 32]>::try_from(&*digest.cert_digest).ok());
+        let found = found.map(Fingerprint::from);
+        if found.is_some_and(|found| self.pins.contains(&found)) {
+            return Ok(());
+        }
+        let found = found.map_or_else(|| "none".to_owned(), |found| found.to_string());
+        let problem = format!("the certificate of the target has another fingerprint: {found}");
+        Err(Error::explain(ErrorType::InvalidCert, problem).into_up())
     }
 
     /// Returns the key that keeps connections made with this trust apart from others.
@@ -133,10 +157,14 @@ impl PeerTls {
     }
 }
 
-/// Returns the key that keeps connections made with authorities `ca` and client certificate
-/// chain `client` apart from connections made with others. The two parts are hashed apart, so
-/// that a certificate counts differently as an authority and as the client's.
-fn group_key(ca: Option<&[CertificateDer<'_>]>, client: Option<&[CertificateDer<'_>]>) -> u64 {
+/// Returns the key that keeps connections made with authorities `ca`, the fingerprints `pins` and
+/// client certificate chain `client` apart from connections made with others. The parts are hashed
+/// apart, so that a certificate counts differently as an authority and as the client's.
+fn group_key(
+    ca: Option<&[CertificateDer<'_>]>,
+    pins: &[Fingerprint],
+    client: Option<&[CertificateDer<'_>]>,
+) -> u64 {
     /// The bytes of each of `certificates`.
     fn bytes<'a>(certificates: &'a [CertificateDer<'_>]) -> Vec<&'a [u8]> {
         certificates
@@ -146,6 +174,7 @@ fn group_key(ca: Option<&[CertificateDer<'_>]>, client: Option<&[CertificateDer<
     }
     let mut hasher = DefaultHasher::new();
     ca.map(bytes).hash(&mut hasher);
+    pins.hash(&mut hasher);
     client.map(bytes).hash(&mut hasher);
     hasher.finish()
 }
@@ -173,10 +202,14 @@ mod tests {
     fn keeps_trust_settings_apart() {
         let (a, b) = ([certificate(b"a")], [certificate(b"b")]);
         let both = [certificate(b"a"), certificate(b"b")];
-        assert_eq!(group_key(Some(&a), None), group_key(Some(&a), None));
-        assert_ne!(group_key(Some(&a), None), group_key(Some(&b), None));
-        assert_ne!(group_key(Some(&a), None), group_key(None, Some(&a)));
-        assert_ne!(group_key(Some(&a), Some(&b)), group_key(Some(&both), None));
-        assert_ne!(group_key(None, None), group_key(Some(&a), None));
+        let key = |ca, client| group_key(ca, &[], client);
+        assert_eq!(key(Some(&a), None), key(Some(&a), None));
+        assert_ne!(key(Some(&a), None), key(Some(&b), None));
+        assert_ne!(key(Some(&a), None), key(None, Some(&a)));
+        assert_ne!(key(Some(&a), Some(&b)), key(Some(&both), None));
+        assert_ne!(key(None, None), key(Some(&a), None));
+        let pinned = |byte| group_key(None, &[Fingerprint::from([byte; 32])], None);
+        assert_eq!(pinned(1), pinned(1));
+        assert!(pinned(1) != pinned(2) && pinned(1) != key(None, None));
     }
 }

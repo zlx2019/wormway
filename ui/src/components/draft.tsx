@@ -540,37 +540,42 @@ export function AccessSettings({ hint }: { hint: string }) {
 
 /**
  * Settings that the entity has only when they are switched on, such as a rate limit:
- * switching on puts `initial` at `path`, switching off removes it.
+ * switching on puts `initial` at `path`, switching off removes it. With `always`, they are there
+ * without a switch.
  */
 export function Section({
   path,
   title,
   hint,
   initial,
+  always = false,
   children,
 }: {
   path: string
   title: string
   hint?: string
   initial: Json
+  always?: boolean
   children?: ReactNode
 }) {
   const id = useId()
   const { value, set, exactMessages, readOnly } = useSetting(path)
-  const on = value !== undefined
+  const on = always || value !== undefined
   return (
     <div className="rounded-lg border p-4">
       <FieldSet>
         <div className="flex items-center justify-between gap-4">
           <FieldLegend className="mb-0">
-            <label htmlFor={id}>{title}</label>
+            {always ? title : <label htmlFor={id}>{title}</label>}
           </FieldLegend>
-          <Switch
-            id={id}
-            checked={on}
-            disabled={readOnly}
-            onCheckedChange={(next) => set(next ? initial : undefined)}
-          />
+          {!always && (
+            <Switch
+              id={id}
+              checked={on}
+              disabled={readOnly}
+              onCheckedChange={(next) => set(next ? initial : undefined)}
+            />
+          )}
         </div>
         {hint && <FieldDescription>{hint}</FieldDescription>}
         <FieldError errors={exactMessages.map((message) => ({ message }))} />

@@ -483,6 +483,9 @@ export const en = {
     ca: "Certificate authorities",
     caHint:
       "A PEM file that replaces the authorities of the system, relative to the configuration file.",
+    pins: "Fingerprints",
+    pinsHint:
+      "The only certificates that will do, whoever issued them, one per line: sha256: and the digits that openssl x509 -noout -fingerprint -sha256 prints. This is for servers that have signed theirs themselves.",
     clientCert: "Client certificate",
     clientKey: "Client key",
     checks: "Checks",
@@ -772,6 +775,9 @@ export const en = {
     protocol: "Kind",
     socks5: "Another proxy, with SOCKS5",
     httpProxy: "Another proxy, with HTTP (CONNECT)",
+    shadowsocks: "Another proxy, with Shadowsocks",
+    trojan: "Another proxy, with Trojan",
+    vless: "Another proxy, with VLESS",
     direct: "Straight, from certain addresses",
     proxyHint:
       "The other proxy looks names up itself, and decides who gets where: the private networks setting of listeners does not hold for it.",
@@ -786,9 +792,27 @@ export const en = {
     password: "Password",
     passwordHint:
       "Whoever can read the configuration can read a text; with an environment variable or a file, it only says where the password is.",
+    uuid: "UUID",
+    passwordHints: {
+      shadowsocks:
+        "For the methods that start with 2022, the key of the server, or that key, a colon and the key of the client if each one has its own. $t(outbounds.passwordHint)",
+      trojan: "What the other proxy knows you by. $t(outbounds.passwordHint)",
+      vless:
+        "What the other proxy knows you by, or a text that stands for one. $t(outbounds.passwordHint)",
+    },
+    method: "Method",
+    methodHint: "The one that the other proxy is set up for.",
     udp: "Pass datagrams on",
-    udpHint:
-      "They are not encrypted, so with TLS this is off by default. Without it, datagrams that a rule sends here are dropped.",
+    udpHints: {
+      socks5:
+        "They are not encrypted, so with TLS this is off by default. Without it, datagrams that a rule sends here are dropped.",
+      shadowsocks:
+        "They go to the same port over UDP, encrypted as well. Without it, datagrams that a rule sends here are dropped.",
+      trojan:
+        "They go inside of a connection. Without it, datagrams that a rule sends here are dropped.",
+      vless:
+        "They go inside of a connection. Without it, datagrams that a rule sends here are dropped.",
+    },
     pipelining: "Send everything at once",
     pipeliningHint:
       "Saves two round trips for each connection, which counts when the proxy is far away. A few simple proxies cannot take it.",
@@ -796,6 +820,8 @@ export const en = {
     bindHint:
       "Addresses of this machine, one per line, used in turn. Destinations are reached with the versions of IP among them only. Any when empty.",
     tlsHint: "Speak TLS with the other proxy.",
+    tlsNeededHint:
+      "Everything goes over TLS here. Without settings, the certificate has to come from an authority that the system knows, for the host name in the address.",
   },
   jwt: {
     title: "JWT settings",

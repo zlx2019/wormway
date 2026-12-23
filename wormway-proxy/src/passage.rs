@@ -10,7 +10,7 @@ use http::Method;
 use tokio_util::sync::CancellationToken;
 use wormway_accounts::{Account, Session};
 use wormway_core::config::{Name, Transport};
-use wormway_outbound::{Destination, Host, Outbound};
+use wormway_outbound::{Destination, Host, Noted, Outbound, Trail, Trails};
 use wormway_runtime::{
     CLOSED, Counted, Direction, Endpoint, Listing, Meter, OpenConnection, Pass, Record, Way,
 };
@@ -28,7 +28,7 @@ pub(crate) struct Client {
     /// The trusted proxy that told it.
     pub(crate) proxy: Option<IpAddr>,
     /// The address of this machine that it has connected to.
-    pub(crate) local: IpAddr,
+    pub(crate) local: SocketAddr,
     /// The version of the TLS that it speaks with this proxy.
     pub(crate) tls: Option<&'static str>,
 }
@@ -40,9 +40,15 @@ impl Client {
         Self {
             address: SocketAddr::new(address.ip().to_canonical(), address.port()),
             proxy: proxy.map(|proxy| proxy.ip().to_canonical()),
-            local: local.ip(),
+            local,
             tls: None,
         }
+    }
+
+    /// Returns which outbounds what comes in from it over `transport` has gone through, as `trails`
+    /// has it: none, unless it is this very process.
+    pub(crate) fn trail(&self, trails: &Trails, transport: Transport) -> Trail {
+        trails.of(transport, self.address, self.local)
     }
 }
 
@@ -98,6 +104,8 @@ pub(crate) struct Passage {
     pub(crate) outbound: Option<Arc<Outbound>>,
     /// The address that it went to.
     pub(crate) target: Option<SocketAddr>,
+    /// Keeps the note about the connection there.
+    pub(crate) noted: Option<Noted>,
     /// How long it took to get there.
     pub(crate) connecting: Option<Duration>,
     /// Counts what goes through.
@@ -144,6 +152,7 @@ impl Passage {
             rule: None,
             outbound: None,
             target: None,
+            noted: None,
             connecting: None,
             tally: None,
             before: (0, 0),

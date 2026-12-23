@@ -178,21 +178,38 @@ outbound = "block"
 match = { domains = ["corp.example.com"], ips = ["10.8.0.0/16"] }
 outbound = "office"
 
-# Ways out for connections, for rules and upstreams to name: through another proxy, "socks5" or
-# "http_proxy" (which takes CONNECT), or "direct" from addresses of this machine. Another proxy
-# looks names up itself and decides who gets where, so private_networks of the listener does not
-# hold for it. Datagrams go through SOCKS5 proxies only, and are dropped by outbounds without
-# them; they are not encrypted, so with tls the default of udp is false.
+# Ways out for connections, for rules and upstreams to name: through another proxy, "socks5",
+# "http_proxy" (which takes CONNECT), "shadowsocks", "trojan" or "vless", or "direct" from
+# addresses of this machine. Another proxy looks names up itself and decides who gets where, so
+# private_networks of the listener does not hold for it. Datagrams go there as well, but not
+# through HTTP proxies, and are dropped by outbounds without them. What leads back to a listener
+# of this same file is stopped before it goes out the same way again.
 [outbounds.office]
 protocol = "socks5"
 address = "10.8.0.1:1080"
 # username = "wormway"                   # together with password, which this file only refers to
 # password = { env = "OFFICE_PASSWORD" }
-# tls = {}                               # as tls of upstreams: sni, verify, ca, cert and key
-udp = true                               # default without tls
+# tls = {}                               # as tls of upstreams: sni, verify, ca, pins, cert and key
+udp = true                               # default without tls: SOCKS5 does not encrypt datagrams
 pipelining = false                       # default; true: credentials and request go out at once,
                                          # two round trips less to a proxy that is far away; a few
                                          # simple proxies cannot take it
+
+# These know their clients by the password alone. With "shadowsocks", it is the key of the server,
+# a colon and that of the client for the methods that start with 2022, if each client has its own;
+# with "vless", it is a UUID, or a text that stands for one. "trojan" and "vless" always speak TLS.
+[outbounds.far]
+protocol = "shadowsocks"
+address = "far.example.com:8388"
+method = "2022-blake3-aes-128-gcm"       # default; as method of listeners
+password = { env = "FAR_PASSWORD" }
+udp = true                               # default
+
+[outbounds.hidden]
+protocol = "trojan"
+address = "192.0.2.20:443"
+password = { file = "secrets/hidden.password" }
+tls = { sni = "hidden.example.com" }
 
 [outbounds.second-address]
 protocol = "direct"
@@ -376,7 +393,9 @@ passive = { max_fails = 1, fail_timeout = "10s" }
 
 # HTTPS to the targets, here over HTTP/2 (protocol "h1" is the default; "h2c" is HTTP/2 without
 # TLS). Certificates are checked against the system's authorities unless ca is set, for the host
-# name of each target, or its IP address. Relative paths are relative to this file.
+# name of each target, or its IP address. Relative paths are relative to this file. In place of
+# ca, pins = ["sha256:..."] takes certificates by their fingerprint only, whoever issued them:
+# openssl x509 -noout -fingerprint -sha256 -in cert.pem prints the digits.
 [upstreams.payments]
 targets = ["payments.internal:443"]
 protocol = "h2"

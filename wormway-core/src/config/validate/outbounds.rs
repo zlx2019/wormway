@@ -21,20 +21,20 @@ pub(super) fn check_outbounds(config: &Config, issues: &mut Vec<Issue>) {
 fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
     let at = |field: &str| format!("outbounds.{name}.{field}");
     check_bind(&format!("outbounds.{name}"), &outbound.bind, issues);
-    if outbound.protocol == OutboundProtocol::Direct {
-        for (field, set) in [
-            ("address", outbound.address.is_some()),
-            ("username", outbound.username.is_some()),
-            ("password", outbound.password.is_some()),
-            ("tls", outbound.tls.is_some()),
-            ("udp", outbound.udp.is_some()),
-            ("pipelining", outbound.pipelining.is_some()),
-        ] {
-            if set {
-                let problem = "only for other proxies, not with protocol \"direct\"";
-                issues.push(Issue::new(at(field), problem));
-            }
+    for (field, set) in [
+        ("address", outbound.address.is_some()),
+        ("username", outbound.username.is_some()),
+        ("password", outbound.password.is_some()),
+        ("method", outbound.method.is_some()),
+        ("tls", outbound.tls.is_some()),
+        ("udp", outbound.udp.is_some()),
+        ("pipelining", outbound.pipelining.is_some()),
+    ] {
+        if set && let Some(problem) = unused(outbound.protocol, field) {
+            issues.push(Issue::new(at(field), problem));
         }
+    }
+    if outbound.protocol == OutboundProtocol::Direct {
         return;
     }
     match &outbound.address {
@@ -45,45 +45,54 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
         }
         Some(_) => {}
     }
-    if outbound.protocol == OutboundProtocol::HttpProxy {
-        for (field, set, problem) in [
-            (
-                "udp",
-                outbound.udp.is_some(),
-                "only for protocol \"socks5\": HTTP proxies take no datagrams",
-            ),
-            (
-                "pipelining",
-                outbound.pipelining.is_some(),
-                "only for protocol \"socks5\": HTTP proxies get everything at once anyway",
-            ),
-        ] {
-            if set {
-                issues.push(Issue::new(at(field), problem));
-            }
+    check_credentials(name, outbound, issues);
+    if let Some(tls) = &outbound.tls {
+        check_client_tls(&at("tls"), tls, issues);
+    }
+}
+
+/// Returns why outbounds with `protocol` do not have the setting `field`, if they do not.
+fn unused(protocol: OutboundProtocol, field: &str) -> Option<&'static str> {
+    use OutboundProtocol::{Direct, HttpProxy, Shadowsocks, Socks5};
+    Some(match (field, protocol) {
+        (_, Direct) => "only for other proxies, not with protocol \"direct\"",
+        ("username", protocol) if protocol.needs_password() => {
+            "only for protocols \"socks5\" and \"http_proxy\": the password is enough here"
         }
+        ("method", protocol) if protocol != Shadowsocks => "only for protocol \"shadowsocks\"",
+        ("tls", Shadowsocks) => "not with protocol \"shadowsocks\", which encrypts by itself",
+        ("udp", HttpProxy) => "not with protocol \"http_proxy\": HTTP proxies take no datagrams",
+        ("pipelining", protocol) if protocol != Socks5 => {
+            "only for protocol \"socks5\": the others get everything at once anyway"
+        }
+        _ => return None,
+    })
+}
+
+/// Outbound `name` can sign in to the other proxy, if that asks for it.
+fn check_credentials(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
+    let at = |field: &str| format!("outbounds.{name}.{field}");
+    if outbound.protocol.needs_password() {
+        if outbound.password.is_none() {
+            let problem = "needed: the proxy knows its clients by nothing else";
+            issues.push(Issue::new(at("password"), problem));
+        }
+        return;
     }
     if outbound.username.is_some() != outbound.password.is_some() {
         let problem = "set username and password together";
         issues.push(Issue::new(format!("outbounds.{name}"), problem));
     }
-    if let Some(username) = &outbound.username {
-        let problem = match outbound.protocol {
-            OutboundProtocol::HttpProxy if username.contains(':') => {
-                Some("must not contain \":\", which ends it in HTTP")
-            }
-            _ if !(1..=MAX_CREDENTIAL).contains(&username.len()) => {
-                Some("must have 1 to 255 bytes")
-            }
-            _ => None,
-        };
-        if let Some(problem) = problem {
-            issues.push(Issue::new(at("username"), problem));
+    let problem = match (&outbound.username, outbound.protocol) {
+        (Some(username), OutboundProtocol::HttpProxy) if username.contains(':') => {
+            "must not contain \":\", which ends it in HTTP"
         }
-    }
-    if let Some(tls) = &outbound.tls {
-        check_client_tls(&at("tls"), tls, issues);
-    }
+        (Some(username), _) if !(1..=MAX_CREDENTIAL).contains(&username.len()) => {
+            "must have 1 to 255 bytes"
+        }
+        _ => return,
+    };
+    issues.push(Issue::new(at("username"), problem));
 }
 
 /// The setting at `at` names an outbound that there is, or that every configuration has, and that
@@ -135,6 +144,21 @@ mod tests {
             username = "me"
             password = { file = "far.password" }
             tls = { ca = "far.pem" }
+            [outbounds.ss]
+            protocol = "shadowsocks"
+            address = "ss.example.com:8388"
+            password = "correct horse"
+            method = "aes-128-gcm"
+            udp = false
+            [outbounds.trojan]
+            protocol = "trojan"
+            address = "trojan.example.com:443"
+            password = { env = "TROJAN" }
+            [outbounds.vless]
+            protocol = "vless"
+            address = "192.0.2.1:443"
+            password = "0b31381d-6324-4d53-ad4f-8cda48b30811"
+            tls = { sni = "site.test", pins = ["sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] }
             [rules.a]
             match = { transports = ["udp"] }
             outbound = "office"
@@ -181,6 +205,18 @@ mod tests {
             password = { env = "C" }
             udp = true
             pipelining = true
+            [outbounds.d]
+            protocol = "trojan"
+            address = "10.8.0.1:443"
+            username = "me"
+            method = "aes-128-gcm"
+            tls = { ca = "ca.pem", pins = ["sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] }
+            [outbounds.e]
+            protocol = "shadowsocks"
+            address = "10.8.0.1:8388"
+            password = "correct horse"
+            tls = {}
+            pipelining = true
             [rules.r]
             match = { transports = ["udp"] }
             outbound = "c"
@@ -214,6 +250,12 @@ mod tests {
             "outbounds.c.udp",
             "outbounds.c.pipelining",
             "outbounds.c.username",
+            "outbounds.d.username",
+            "outbounds.d.method",
+            "outbounds.d.password",
+            "outbounds.d.tls.pins",
+            "outbounds.e.tls",
+            "outbounds.e.pipelining",
             "rules.r.outbound",
             "rules.s.outbound",
         ];

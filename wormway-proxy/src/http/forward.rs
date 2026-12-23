@@ -21,7 +21,7 @@ use hyper::client::conn::http1::{Builder, SendRequest};
 use hyper_util::rt::TokioIo;
 use wormway_accounts::Account;
 use wormway_core::config::Name;
-use wormway_outbound::{Destination, Host, Outbound};
+use wormway_outbound::{Destination, Host, Noted, Outbound};
 use wormway_runtime::Listing;
 
 use super::stream::Metered;
@@ -160,7 +160,7 @@ impl Visit {
             tally.clone(),
             idle,
             ended.clone(),
-            listing,
+            (listing, passage.noted.take()),
         ));
         Ok(Server {
             sender,
@@ -264,14 +264,14 @@ impl Drop for Answer {
 }
 
 /// Drives a connection to a server until the server or the visit is done with it, it has to end, or
-/// nothing goes through for `idle`. Notes in `ended` why, if it ends from this side. `_listing`
-/// keeps it in the list of open connections meanwhile.
+/// nothing goes through for `idle`. Notes in `ended` why, if it ends from this side. `_kept` keeps
+/// it in the list of open connections meanwhile, and the note about it.
 async fn drive(
     connection: impl Future<Output = hyper::Result<()>>,
     tally: Arc<Tally>,
     idle: Duration,
     ended: Arc<OnceLock<Refusal>>,
-    _listing: Option<Listing>,
+    _kept: (Option<Listing>, Option<Noted>),
 ) {
     // The reason has to be there before the connection is gone, which is what others notice.
     let gone = async {

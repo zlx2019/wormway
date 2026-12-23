@@ -18,7 +18,7 @@ use wormway_core::config::Uuid;
 
 use crate::address;
 use crate::destination::Destination;
-use crate::framing::{Framing, Over};
+use crate::framing::{self, Framing, Over};
 use crate::led::Led;
 
 /// The only version of the protocol.
@@ -261,14 +261,23 @@ impl<S: AsyncRead + Unpin> AsyncRead for Answered<S> {
         let this = self.get_mut();
         let start = buffer.filled().len();
         loop {
-            ready!(Pin::new(&mut this.stream).poll_read(cx, buffer))?;
-            if this.missing == Missing::NOTHING {
-                return Poll::Ready(Ok(()));
+            let result = ready!(Pin::new(&mut this.stream).poll_read(cx, buffer));
+            if this.missing == Missing::NOTHING || buffer.capacity() == start {
+                return Poll::Ready(result);
+            }
+            // TLS that ends without saying so is an end like others.
+            if let Err(error) = result
+                && error.kind() != io::ErrorKind::UnexpectedEof
+            {
+                return Poll::Ready(Err(error));
             }
             let read = &mut buffer.filled_mut()[start..];
             if read.is_empty() {
                 let problem = "the server has left without an answer";
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::UnexpectedEof, problem)));
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    problem,
+                )));
             }
             let taken = this.missing.take(read);
             let left = read.len() - *taken.as_ref().unwrap_or(&read.len());
@@ -446,12 +455,14 @@ impl Framing for Frames {
     /// Puts the length in front, or what else a frame has. If there is only one destination, whatever
     /// comes back is taken for its answer.
     fn write(&mut self, address: &[u8], payload: &[u8], out: &mut BytesMut) {
-        let Ok(length) = u16::try_from(payload.len()) else {
+        // That of a frame, which is the longer one.
+        let front = 7 + address.len() + 2;
+        let Some(length) = framing::length_of(payload, front) else {
             return;
         };
+        out.reserve(front + payload.len());
         if let Some(kind) = &mut self.kind {
             let start = out.len();
-            out.reserve(8 + address.len() + 2 + payload.len());
             // The length of this is not known yet.
             out.put_slice(&[
                 0,
@@ -656,8 +667,14 @@ mod tests {
             rest = &rest[found.end..];
         }
         assert_eq!(rest, b"");
-        frames.write(&from, &vec![0; 0x10000], &mut bytes);
-        assert_eq!(bytes.len(), 2 + 3 + 2 + 2 + 1400);
+        let before = bytes.len();
+        assert_eq!(before, 2 + 3 + 2 + 2 + 1400);
+        for length in [8193 - 7 - from.len() - 2, 0x10000] {
+            frames.write(&from, &vec![0; length], &mut bytes);
+            assert_eq!(bytes.len(), before, "{length}");
+        }
+        frames.write(&from, &vec![0; 8192 - 7 - from.len() - 2], &mut bytes);
+        assert!(bytes.len() > before);
     }
 
     /// Datagrams in frames go where those say, or where the last one went, and frames without any
@@ -792,8 +809,8 @@ mod tests {
         }
 
         for (answer, kind) in [
-            (&b""[..], io::ErrorKind::UnexpectedEof),
-            (b"\0\x03ab", io::ErrorKind::UnexpectedEof),
+            (&b""[..], io::ErrorKind::ConnectionAborted),
+            (b"\0\x03ab", io::ErrorKind::ConnectionAborted),
             (b"HTTP/1.1 400 Bad Request", io::ErrorKind::InvalidData),
         ] {
             let mut client = Answered {

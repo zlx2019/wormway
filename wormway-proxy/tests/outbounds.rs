@@ -6,6 +6,9 @@ mod common;
 mod datagrams;
 #[path = "../../wormway-gateway/tests/common/log_file.rs"]
 mod log_file;
+#[allow(dead_code, reason = "the clients with TLS are outbounds here")]
+#[path = "common/tls.rs"]
+mod tls;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -14,6 +17,9 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio_rustls::rustls::pki_types::CertificateDer;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use wormway_protocols::shadowsocks::{Key, Method};
 use wormway_runtime::Server;
 
 use crate::common::{
@@ -21,6 +27,7 @@ use crate::common::{
 };
 use crate::datagrams::{Client, MOMENT, mirror, named, written};
 use crate::log_file::LogFile;
+use crate::tls::certificate;
 
 /// Two proxies: `near`, whose clients do not get to this machine by themselves, and `far`, which
 /// has the settings `far` and wants to know who is there.
@@ -431,4 +438,259 @@ async fn connects_from_certain_addresses() {
         lines[2..].iter().all(|line| line["status"] == 502),
         "{lines:?}"
     );
+}
+
+/// Another proxy that encrypts, and the outbound that leads there.
+struct Hop {
+    /// What the logs call its protocol.
+    protocol: &'static str,
+    /// The settings of the listener `far`.
+    far: String,
+    /// Those of the outbound `office`, besides its address.
+    office: String,
+}
+
+impl Hop {
+    /// One of each kind, with their certificate in `dir`. They let `office` in, whose password is
+    /// `through`.
+    fn all(dir: &Path) -> Vec<Self> {
+        certificate(dir);
+        let method = Method::Blake3Aes256Gcm;
+        let keys = ["server", "through"].map(|text| Key::of_user(method, text));
+        let [server, user] = &keys;
+        let site = CertificateDer::from_pem_file(dir.join("site.pem")).expect("the certificate");
+        let pin = wormway_tls::fingerprint(&site);
+        vec![
+            Self {
+                protocol: "Shadowsocks",
+                far: format!(
+                    "protocol = \"shadowsocks\"\n\
+                     shadowsocks = {{ method = \"{method}\", key = \"{server}\" }}\n"
+                ),
+                office: format!(
+                    "protocol = \"shadowsocks\"\nmethod = \"{method}\"\n\
+                     password = \"{server}:{user}\"\n"
+                ),
+            },
+            Self {
+                protocol: "Shadowsocks",
+                far: "protocol = \"shadowsocks\"\nshadowsocks = { method = \"aes-128-gcm\" }\n"
+                    .to_owned(),
+                office: "protocol = \"shadowsocks\"\nmethod = \"aes-128-gcm\"\n\
+                         password = \"through\"\n"
+                    .to_owned(),
+            },
+            Self {
+                protocol: "Trojan",
+                far: "protocol = \"trojan\"\ntls = { certificates = [\"site\"] }\n".to_owned(),
+                office: "protocol = \"trojan\"\npassword = \"through\"\n\
+                         tls = { sni = \"site.test\", ca = \"site.pem\" }\n"
+                    .to_owned(),
+            },
+            Self {
+                protocol: "VLESS",
+                far: "protocol = \"vless\"\ntls = { certificates = [\"site\"] }\n".to_owned(),
+                office: format!(
+                    "protocol = \"vless\"\npassword = \"through\"\ntls = {{ pins = [\"{pin}\"] }}\n"
+                ),
+            },
+        ]
+    }
+
+    /// Starts a server with both proxies, whose files are in `dir` and which writes to `file`.
+    async fn start(&self, dir: &Path, file: &LogFile) -> Server {
+        let text = format!(
+            "[certificates.site]\ncert = \"site.pem\"\nkey = \"site.key\"\n\
+             [listeners.near]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"mixed\"\n\
+             [listeners.far]\nlisten = [\"127.0.0.1:0\"]\n{}proxy = {{ private_networks = true }}\n\
+             [consumers.office]\npassword = \"through\"\n{}",
+            self.far,
+            consumer("alice", "")
+        );
+        chain(&text, dir, file, |far| {
+            format!(
+                "[outbounds.office]\naddress = \"{far}\"\n{}\
+                 [rules.away]\nmatch = {{ listeners = [\"near\"] }}\noutbound = \"office\"\n",
+                self.office
+            )
+        })
+        .await
+    }
+}
+
+/// Connections go through proxies that encrypt as through any others, also when the destination
+/// speaks first, and those know who is there.
+#[tokio::test]
+async fn connects_through_encrypted_proxies() {
+    let echo = echo().await;
+    let greeter = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let greets = greeter.local_addr().expect("local address");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = greeter.accept().await {
+            let _ = stream.write_all(b"220 hello").await;
+        }
+    });
+    let dir = tempfile::tempdir().expect("directory");
+    for (index, hop) in Hop::all(dir.path()).into_iter().enumerate() {
+        let logs = dir.path().join(index.to_string());
+        std::fs::create_dir(&logs).expect("directory");
+        let file = LogFile::open(&logs);
+        let server = hop.start(dir.path(), &file).await;
+        let (mut stream, reply) = ask(&server, &named("Site.Test", echo.port())).await;
+        assert_eq!(reply, 0);
+        assert_eq!(exchange(&mut stream, b"ping", 4).await, b"ping");
+        let much = vec![7; 1_000_000];
+        let (mut reader, mut writer) = stream.split();
+        let mut got = vec![0; much.len()];
+        let both = async { tokio::join!(writer.write_all(&much), reader.read_exact(&mut got)) };
+        let (sent, received) = tokio::time::timeout(LIMIT, both).await.expect("in time");
+        assert!(sent.is_ok() && received.is_ok() && got == much);
+        stream.shutdown().await.expect("shutdown");
+        assert!(rest(&mut stream).await.is_empty());
+        let (mut stream, _) = ask(&server, &written(greets)).await;
+        assert_eq!(rest(&mut stream).await, b"220 hello");
+        drop(stream);
+
+        let lines = file.lines(4).await;
+        let far = addr(&server, "far").await.to_string();
+        let named = format!("site.test:{}", echo.port());
+        for (listener, protocol, consumer, target) in [
+            ("near", "SOCKS5", "alice", &far),
+            ("far", hop.protocol, "office", &echo.to_string()),
+        ] {
+            let line = line(&lines, listener);
+            assert_eq!(
+                (&line["protocol"], &line["consumer"]),
+                (&protocol.into(), &consumer.into())
+            );
+            assert_eq!(
+                (&line["uri"], &line["target"]),
+                (&named.as_str().into(), &target.as_str().into())
+            );
+            assert_eq!(
+                (&line["request_bytes"], &line["response_bytes"]),
+                (&1_000_004.into(), &1_000_004.into())
+            );
+        }
+        assert!(
+            lines.iter().all(|line| line["error"].is_null()),
+            "{lines:?}"
+        );
+    }
+}
+
+/// Datagrams go through proxies that encrypt, wherever they are for, and what comes back counts for
+/// the destination that the client asked for.
+#[tokio::test]
+async fn sends_datagrams_through_encrypted_proxies() {
+    let (one, two) = (mirror("127.0.0.1:0").await, mirror("127.0.0.1:0").await);
+    let dir = tempfile::tempdir().expect("directory");
+    for (index, hop) in Hop::all(dir.path()).into_iter().enumerate() {
+        let logs = dir.path().join(index.to_string());
+        std::fs::create_dir(&logs).expect("directory");
+        let file = LogFile::open(&logs);
+        let server = hop.start(dir.path(), &file).await;
+        let client = Client::new(addr(&server, "near").await).await;
+        let to = named("Site.Test", one.port());
+        let seen = client.ask(&to, one, b"hello").await;
+        assert_eq!(client.ask(&written(two), two, &[7; 8000]).await, seen);
+        assert_eq!(client.ask(&to, one, b"").await, seen);
+        for payload in [b"a", b"b", b"c"] {
+            client.send(&to, payload).await;
+        }
+        for _ in 0..3 {
+            client.receive(LIMIT).await.expect("an answer");
+        }
+        drop(client);
+        let lines = file.lines(2).await;
+        let near = lines.iter().filter(|line| line["listener"] == "near");
+        let mut uris: Vec<_> = near.map(|line| line["uri"].clone()).collect();
+        uris.sort_by_key(ToString::to_string);
+        let mut expected = [format!("site.test:{}", one.port()), two.to_string()];
+        expected.sort();
+        assert_eq!(uris, expected, "{}", hop.protocol);
+    }
+}
+
+/// Servers that are not the right one, and that do not let anybody in, are told in the log.
+#[tokio::test]
+async fn tells_encrypted_proxies_that_fail() {
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let echo = echo().await;
+    let mut hops = Hop::all(dir.path());
+    let mut hop = hops.pop().expect("VLESS");
+    let pinned = hop.office.clone();
+    let pin = pinned.split('"').find(|text| text.starts_with("sha256:"));
+    let pin = pin.expect("a fingerprint").to_owned();
+    hop.office = pinned.replace(&pin, &format!("sha256:{}", "00".repeat(32)));
+    let server = hop.start(dir.path(), &file).await;
+    let (_, reply) = ask(&server, &written(echo)).await;
+    assert_eq!(reply, 1);
+    let line = &file.lines(1).await[0];
+    let error = line["error"].as_str().expect("why");
+    assert!(error.ends_with(&pin), "{error}");
+    drop(server);
+
+    hop.office = pinned.replace("through", "nobody");
+    let server = hop.start(dir.path(), &file).await;
+    let (mut stream, reply) = ask(&server, &written(echo)).await;
+    assert_eq!(reply, 0, "nothing is known yet");
+    stream.write_all(b"ping").await.expect("send");
+    assert!(rest(&mut stream).await.is_empty());
+    drop(stream);
+    let lines = file.lines(3).await;
+    let near = lines[1..].iter().find(|line| line["listener"] == "near");
+    let error = near.expect("a line")["error"].as_str().expect("why");
+    assert_eq!(error, "upstream: the server has left without an answer");
+}
+
+/// What goes out through an outbound that leads back to where it comes from is stopped after one
+/// round, whatever it is, and however many outbounds there are in between.
+#[tokio::test]
+async fn stops_going_round_in_circles() {
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let key = Key::of_user(Method::default(), "key");
+    let text = format!(
+        "[listeners.one]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"mixed\"\nproxy = {{ auth = false }}\n\
+         [listeners.two]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"shadowsocks\"\n\
+         shadowsocks = {{ key = \"{key}\" }}\nproxy = {{ auth = false }}\n"
+    );
+    let server = start(&text, dir.path(), Some(file.log.clone())).await;
+    let (one, two) = (addr(&server, "one").await, addr(&server, "two").await);
+    let more = format!(
+        "[outbounds.to-one]\nprotocol = \"socks5\"\naddress = \"{one}\"\n\
+         [outbounds.to-two]\nprotocol = \"shadowsocks\"\naddress = \"{two}\"\npassword = \"{key}\"\n\
+         [rules.a]\nmatch = {{ listeners = [\"one\"] }}\noutbound = \"to-two\"\n\
+         [rules.b]\nmatch = {{ listeners = [\"two\"] }}\noutbound = \"to-one\"\n"
+    );
+    apply(&server, &format!("{text}{more}")).await;
+
+    let mut stream = connect(one).await;
+    assert_eq!(exchange(&mut stream, &[5, 1, 0], 2).await, [5, 0]);
+    let request = [&[5, 1, 0], &named("site.test", 80)[..]].concat();
+    // The first one does not know yet.
+    assert_eq!(exchange(&mut stream, &request, 10).await[1], 0);
+    stream.write_all(b"ping").await.expect("send");
+    assert!(rest(&mut stream).await.is_empty());
+    drop(stream);
+    let lines = file.lines(3).await;
+    let told = |line: &Value| {
+        line["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("leads back here"))
+    };
+    assert_eq!(
+        lines.iter().filter(|line| told(line)).count(),
+        1,
+        "{lines:?}"
+    );
+
+    let client = Client::open(one).await;
+    client.send(&named("site.test", 53), b"ping").await;
+    assert_eq!(client.receive(MOMENT).await, None);
+    let lines = file.lines(4).await;
+    let datagrams = lines.iter().filter(|line| line["method"] == "UDP");
+    assert_eq!(datagrams.filter(|line| told(line)).count(), 1, "{lines:?}");
 }

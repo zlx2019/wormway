@@ -10,7 +10,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{Duration, HeaderName, Name};
+use super::{Duration, Fingerprint, HeaderName, Name};
 
 /// A group of servers that requests are balanced over.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +137,12 @@ pub struct UpstreamTls {
     /// from, in place of the system's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca: Option<PathBuf>,
+    /// Fingerprints of the certificates of the targets, such as `["sha256:..."]` with the digits
+    /// that `openssl x509 -noout -fingerprint -sha256 -in cert.pem` prints. Those are trusted
+    /// whoever issued them, whatever names they have and however old they are, such as ones that
+    /// are signed by themselves, and no others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<Fingerprint>,
     /// PEM file with the certificate chain, leaf first, that Wormway presents to targets that ask
     /// for one. Set together with `key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

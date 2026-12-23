@@ -1103,6 +1103,14 @@ fn check_client_tls(at: &str, tls: &UpstreamTls, issues: &mut Vec<Issue>) {
             "unused while verify is false",
         ));
     }
+    if !tls.pins.is_empty() && (tls.ca.is_some() || !tls.verify()) {
+        let problem = if tls.verify() {
+            "not together with ca: the certificates with these fingerprints are trusted whoever issued them"
+        } else {
+            "unused while verify is false"
+        };
+        issues.push(Issue::new(format!("{at}.pins"), problem));
+    }
     if tls.cert.is_some() != tls.key.is_some() {
         issues.push(Issue::new(at, "set cert and key together"));
     }

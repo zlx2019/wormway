@@ -18,10 +18,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::server::TlsStream;
 use wormway_accounts::Account;
 use wormway_core::config::Protocol;
-use wormway_protocols::{Framing, vless};
+use wormway_protocols::{Carrier, Framing, vless};
 use wormway_runtime::{Decrypted, Stream, TlsFacts};
 
-use self::framed::Framed;
 use self::opening::{Asked, Opening};
 use self::rewound::Rewound;
 use crate::association::Association;
@@ -113,7 +112,7 @@ pub(crate) async fn serve(
             // Each destination that the client sends to has a line of its own.
             passage.withdraw();
             Opened::Association(Association {
-                caller: Box::new(Framed::new(stream, read, framing)),
+                caller: Box::new(Carrier::new(stream, read, framing)),
                 datagrams: *datagrams,
                 idle: service.idle_timeout,
                 shutdown: None,

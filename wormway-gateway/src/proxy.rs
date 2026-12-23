@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::net::SocketAddr;
+use std::os::unix::io::RawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,6 +14,7 @@ use bytes::Bytes;
 use http::{HeaderValue, StatusCode, Version};
 use pingora::http::{CasedHeaderName, Method, RequestHeader, ResponseHeader};
 use pingora::lb::Backend;
+use pingora::protocols::Digest;
 use pingora::proxy::{FailToProxy, ProxyHttp, ProxyWarnLogContext, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorSource, ErrorType, HTTPStatus, RetryType};
@@ -615,6 +617,21 @@ impl ProxyHttp for Proxy {
         _context: ProxyWarnLogContext,
     ) -> bool {
         true
+    }
+
+    /// Turns a target away whose certificate is none of those that the upstream takes, before
+    /// anything is sent there.
+    async fn connected_to_upstream(
+        &self,
+        _session: &mut Session,
+        _reused: bool,
+        _peer: &HttpPeer,
+        _socket: RawFd,
+        digest: Option<&Digest>,
+        ctx: &mut RequestContext,
+    ) -> pingora::Result<()> {
+        let upstream = ctx.upstream.as_ref();
+        upstream.map_or(Ok(()), |upstream| upstream.check(digest))
     }
 
     /// Tells the upstream about the client, then rewrites the path and changes the headers as

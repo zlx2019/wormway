@@ -17,6 +17,7 @@ use pingora::connectors::l4::BindTo;
 use pingora::lb::discovery::ServiceDiscovery;
 use pingora::lb::selection::{BackendIter, BackendSelection, Consistent, Random, RoundRobin};
 use pingora::lb::{Backend, Backends, Extensions, LoadBalancer};
+use pingora::protocols::Digest;
 use pingora::protocols::l4::ext;
 use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
 use pingora::protocols::l4::stream::Stream as PeerStream;
@@ -29,7 +30,7 @@ use wormway_core::config::{
     Balance, HashKey, Name, RouteTimeouts, Target, TargetAddress, Timeouts, Upstream,
     UpstreamProtocol,
 };
-use wormway_outbound::{ConnectError, Destination, Failure, Host, Kind, Outbound};
+use wormway_outbound::{ConnectError, Destination, Failure, Host, Kind, Outbound, Trail};
 use wormway_runtime::{
     Counted, Endpoint, Stream, TargetReport, TargetState, UpstreamReport, keep_alive,
     open_datagrams, relay,
@@ -149,6 +150,12 @@ impl CompiledUpstream {
         options.write_timeout = Some(route.write.unwrap_or(self.timeouts.write()).get());
         options.idle_timeout = Some(self.timeouts.idle().get());
         Ok(peer)
+    }
+
+    /// Checks what Pingora could not about a target that it has connected to, see
+    /// [`Connect::check`].
+    pub(crate) fn check(&self, digest: Option<&Digest>) -> pingora::Result<()> {
+        self.connect.check(digest)
     }
 
     /// Opens a connection to `target` for one that is passed on, within the time limit of the
@@ -337,6 +344,12 @@ impl Connect {
         self.bind.iter().filter(fits).nth(turn).copied()
     }
 
+    /// Checks what Pingora could not about a target that it has connected to, which `digest` is
+    /// about. Nothing may be sent there before.
+    pub(crate) fn check(&self, digest: Option<&Digest>) -> pingora::Result<()> {
+        self.tls.as_ref().map_or(Ok(()), |tls| tls.check(digest))
+    }
+
     /// Whether the targets are reached over TLS.
     pub(crate) fn tls(&self) -> bool {
         self.tls.is_some()
@@ -378,7 +391,12 @@ impl Through {
             // Only other proxies get names, and look them up themselves.
             Host::Name(_) => None,
         };
-        let connected = self.outbound.connect(&self.destination, address.as_slice());
+        // Requests have gone through no outbound yet. If this one leads to a proxy of the same
+        // process, whose rules send them the same way, that one stops them.
+        let trail = Trail::default();
+        let connected = self
+            .outbound
+            .connect(&self.destination, address.as_slice(), &trail);
         connected
             .await
             .map(|connected| connected.stream)

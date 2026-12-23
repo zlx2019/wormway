@@ -67,15 +67,15 @@ function isDisguised(protocol: Json | undefined): boolean {
 
 /** The methods of Shadowsocks, with the bytes that the key of the listener has; the older ones
  * make it from a password. */
-const METHODS: Record<string, number | undefined> = {
+export const METHODS: Record<string, number | undefined> = {
   "2022-blake3-aes-128-gcm": 16,
   "2022-blake3-aes-256-gcm": 32,
   "aes-128-gcm": undefined,
   "aes-256-gcm": undefined,
   "chacha20-ietf-poly1305": undefined,
 }
-/** The method of listeners that do not say. */
-const DEFAULT_METHOD = "2022-blake3-aes-128-gcm"
+/** The method where none is set. */
+export const DEFAULT_METHOD = "2022-blake3-aes-128-gcm"
 
 /** The protocol of a listener. Another one takes the settings away that it does not have. */
 function ProtocolSetting({ protocol }: { protocol: Protocol }) {

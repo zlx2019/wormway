@@ -17,7 +17,7 @@ use tokio_rustls::server::TlsStream;
 use wormway_accounts::{Account, Accounts, Counter};
 use wormway_core::config::{Listener, Name, PortRange, Protocol, Transport};
 use wormway_dns::Resolver;
-use wormway_outbound::{Addresses, ConnectError, Destination, Kind, Outbound};
+use wormway_outbound::{Addresses, ConnectError, Destination, Kind, Outbound, Trails};
 use wormway_protocols::shadowsocks::Replays;
 use wormway_runtime::{
     AccessLog, BoxError, BoxFuture, Connection, Connections, DatagramClient, Handover, Service,
@@ -54,6 +54,8 @@ pub(crate) struct Shared {
     pub(crate) certificates: Certificates,
     /// Looks up the names of destinations.
     pub(crate) resolver: Resolver,
+    /// Tells which outbounds the clients have come through that are this very process.
+    pub(crate) trails: Trails,
     /// The rules in effect; there are some before any client comes.
     pub(crate) rules: Arc<ArcSwapOption<Rules>>,
     /// What the listeners that speak Shadowsocks know of their clients.
@@ -389,8 +391,11 @@ impl ProxyService {
             .await;
         passage.rule = found.rule;
         let outbound = passage.outbound.insert(found.outbound);
-        let connected = outbound.connect(destination, &found.addresses?).await?;
+        let trail = passage.client.trail(&self.shared.trails, Transport::Tcp);
+        let addresses = found.addresses?;
+        let connected = outbound.connect(destination, &addresses, &trail).await?;
         passage.target = Some(connected.peer);
+        passage.noted = connected.noted;
         Ok(connected.stream)
     }
 
@@ -403,11 +408,12 @@ impl ProxyService {
     ) -> Result<(SocketAddr, UdpSocket, Datagrams), Refusal> {
         let from = client.address.ip();
         let turn = self.udp_turn.fetch_add(1, Ordering::Relaxed);
-        let opened = association::open(client.local, self.udp_ports, turn);
+        let local = client.local.ip();
+        let opened = association::open(local, self.udp_ports, turn);
         let opened = opened.and_then(|socket| Ok((socket.local_addr()?.port(), socket)));
         let (port, socket) = opened.map_err(Refusal::no_port)?;
         let told = self.udp_address;
-        let told = told.unwrap_or_else(|| association::told(client.local, from));
+        let told = told.unwrap_or_else(|| association::told(local, from));
         let datagrams = Datagrams::new(self.clone(), client, "SOCKS5", tally)?;
         Ok((SocketAddr::new(told, port), socket, datagrams))
     }

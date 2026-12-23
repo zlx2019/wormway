@@ -460,6 +460,9 @@ export const zh: Messages = {
     verify: "校验对方的证书",
     ca: "证书颁发机构",
     caHint: "PEM 文件，替换系统自带的颁发机构；路径相对配置文件。",
+    pins: "证书指纹",
+    pinsHint:
+      "只接受这些证书，不看由谁签发，每行一个：sha256: 加上 openssl x509 -noout -fingerprint -sha256 输出的数字。适合对方使用自签名证书的情况。",
     clientCert: "客户端证书",
     clientKey: "客户端私钥",
     checks: "检查",
@@ -724,6 +727,9 @@ export const zh: Messages = {
     protocol: "类型",
     socks5: "别的代理，SOCKS5",
     httpProxy: "别的代理，HTTP（CONNECT）",
+    shadowsocks: "别的代理，Shadowsocks",
+    trojan: "别的代理，Trojan",
+    vless: "别的代理，VLESS",
     direct: "直连，从指定的地址",
     proxyHint:
       "域名由对方代理解析，能去哪里也由它决定：监听器的内网限制对它不起作用。",
@@ -736,9 +742,25 @@ export const zh: Messages = {
     password: "密码",
     passwordHint:
       "直接写文字时，能看到配置的人就能看到它；写环境变量或文件则配置里只有引用。",
+    uuid: "UUID",
+    passwordHints: {
+      shadowsocks:
+        "2022 开头的加密方法填服务器的密钥；如果每个客户端各有密钥，填“服务器密钥:客户端密钥”。$t(outbounds.passwordHint)",
+      trojan: "对方代理凭它认出你。$t(outbounds.passwordHint)",
+      vless:
+        "对方代理凭它认出你，也可以是代表 UUID 的一段文字。$t(outbounds.passwordHint)",
+    },
+    method: "加密方法",
+    methodHint: "与对方代理的设置一致。",
     udp: "转发数据报",
-    udpHint:
-      "数据报不加密，所以用 TLS 时默认关闭。关闭后，规则发到这里的数据报会被丢弃。",
+    udpHints: {
+      socks5:
+        "数据报不加密，所以用 TLS 时默认关闭。关闭后，规则发到这里的数据报会被丢弃。",
+      shadowsocks:
+        "数据报走同一端口的 UDP，同样加密。关闭后，规则发到这里的数据报会被丢弃。",
+      trojan: "数据报走在连接里。关闭后，规则发到这里的数据报会被丢弃。",
+      vless: "数据报走在连接里。关闭后，规则发到这里的数据报会被丢弃。",
+    },
     pipelining: "合并发送握手",
     pipeliningHint:
       "每个连接省两个往返，对方代理较远时明显更快。个别简单的代理不支持。",
@@ -746,6 +768,8 @@ export const zh: Messages = {
     bindHint:
       "本机的地址，每行一个，轮流使用；只用其中有的 IP 版本去连目的地。留空则不限。",
     tlsHint: "与对方代理之间使用 TLS。",
+    tlsNeededHint:
+      "这个协议的流量都走 TLS。不做设置时，对方的证书必须由系统信任的机构签发，并且与地址里的主机名相符。",
   },
   jwt: {
     title: "JWT 设置",

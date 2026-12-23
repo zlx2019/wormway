@@ -4,6 +4,18 @@ use std::ops::Range;
 
 use bytes::BytesMut;
 
+/// How long a datagram on a connection may be, with all that is in front of it. Several of the
+/// programs that others use give the whole connection up when a longer one comes, which hardly
+/// exist, so those get lost instead.
+const MAX_LENGTH: usize = 8192;
+
+/// Returns the length of `payload` as it is written behind `front` bytes, or `None` if it is too
+/// long.
+pub(crate) fn length_of(payload: &[u8], front: usize) -> Option<u16> {
+    let length = u16::try_from(payload.len()).ok()?;
+    (front + payload.len() <= MAX_LENGTH).then_some(length)
+}
+
 /// How a protocol tells the datagrams on a connection apart. One side of a connection has one for
 /// both directions. Destinations are in the form of SOCKS5, see [`crate::address`].
 pub trait Framing: Send {
@@ -16,7 +28,7 @@ pub trait Framing: Send {
     fn address<'a>(&'a self, bytes: &'a [u8]) -> &'a [u8];
 
     /// Writes `payload`, which goes to `address` or comes from there, at the end of `out`. Nothing
-    /// is written if it is too long, which no datagram is.
+    /// is written if it is too long, which hardly any datagram is.
     fn write(&mut self, address: &[u8], payload: &[u8], out: &mut BytesMut);
 }
 

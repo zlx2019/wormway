@@ -1,30 +1,36 @@
 //! The ways that datagrams take: straight to their destinations, through one socket for each
-//! version of IP, or through the port that another proxy has opened for them.
+//! version of IP, or through another proxy.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
-use wormway_protocols::address::{self, Header, MAX_LEN, Written};
-use wormway_runtime::{Stream, bind_datagrams, connect_datagrams, send_datagram, send_datagram_to};
+use wormway_protocols::address::{MAX_LEN, Written};
+use wormway_runtime::{bind_datagrams, send_datagram_to};
 
 use crate::dial::Sources;
 use crate::error::ConnectError;
+use crate::relayed::Relayed;
+use crate::trail::Noted;
 
 /// The way that the datagrams of one client take through an outbound. What comes back is for that
 /// client, whoever sent it.
-pub struct Exit(ExitWay);
+pub struct Exit {
+    /// Where it leads.
+    way: Way,
+    /// Keeps the note about what goes to another proxy.
+    _noted: Option<Noted>,
+}
 
 /// Where the way of datagrams leads.
-enum ExitWay {
+enum Way {
     /// Straight to destinations.
     Straight(Sockets),
     /// To another proxy.
-    Proxy(Association),
+    Proxy(Relayed),
 }
 
 /// Where datagrams go.
@@ -32,8 +38,7 @@ enum ExitWay {
 pub struct Target {
     /// How what comes back from there is marked, most likely: the destination as SOCKS5 writes it.
     pub written: Box<[u8]>,
-    /// The address that they are sent to: that of the destination, or the port of the other
-    /// proxy.
+    /// The address that they are sent to: that of the destination, or of the other proxy.
     pub address: SocketAddr,
 }
 
@@ -49,27 +54,22 @@ pub struct Received<'a> {
 impl Exit {
     /// The way straight out, from `sources`.
     pub(crate) fn straight(sources: Arc<Sources>) -> Self {
-        Self(ExitWay::Straight(Sockets {
-            sources,
-            v4: None,
-            v6: None,
-        }))
+        Self {
+            way: Way::Straight(Sockets {
+                sources,
+                v4: None,
+                v6: None,
+            }),
+            _noted: None,
+        }
     }
 
-    /// The way through a proxy that has opened the port `relay`, for as long as `control` is open,
-    /// from the address `source` if set.
-    pub(crate) fn through_socks5(
-        control: Stream,
-        relay: SocketAddr,
-        source: Option<IpAddr>,
-    ) -> io::Result<Self> {
-        let socket = open(source, relay)?;
-        connect_datagrams(&socket, relay)?;
-        Ok(Self(ExitWay::Proxy(Association {
-            control,
-            socket,
-            relay,
-        })))
+    /// The way through another proxy, which `noted` is about.
+    pub(crate) fn through(relayed: Relayed, noted: Option<Noted>) -> Self {
+        Self {
+            way: Way::Proxy(relayed),
+            _noted: noted,
+        }
     }
 
     /// Sends `payload` to a destination for the first time: straight to `port` at the first of
@@ -82,32 +82,48 @@ impl Exit {
         port: u16,
         payload: &[u8],
     ) -> Result<Target, ConnectError> {
-        match &mut self.0 {
-            ExitWay::Straight(sockets) => {
+        match &mut self.way {
+            Way::Straight(sockets) => {
                 let address = sockets.reach(addresses, port, payload)?;
                 Ok(Target {
                     written: Written::from(address).as_bytes().into(),
                     address,
                 })
             }
-            ExitWay::Proxy(association) => {
-                let _ = association.send(written, payload);
+            Way::Proxy(relayed) => {
+                let _ = relayed.send(written, payload);
                 Ok(Target {
                     written: written.into(),
-                    address: association.relay,
+                    address: relayed.proxy(),
                 })
             }
         }
     }
 
-    /// Sends `payload` to `target`. Datagrams get lost now and then, so an error means little.
+    /// Sends `payload` to `target`. Datagrams get lost now and then, so an error means little. Those
+    /// that share a connection wait for [`Exit::flush`].
     pub fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
-        match &mut self.0 {
-            ExitWay::Straight(sockets) => {
+        match &mut self.way {
+            Way::Straight(sockets) => {
                 let socket = sockets.towards(target.address)?;
                 send_datagram_to(socket, payload, target.address)
             }
-            ExitWay::Proxy(association) => association.send(&target.written, payload),
+            Way::Proxy(relayed) => relayed.send(&target.written, payload),
+        }
+    }
+
+    /// Has everything leave that waits for more to go with. What does not leave now does so the next
+    /// time, for which `cx` is woken.
+    pub fn flush(&mut self, cx: &mut Context<'_>) {
+        if let Way::Proxy(relayed) = &mut self.way {
+            relayed.flush(cx);
+        }
+    }
+
+    /// Gives back what it holds only for when much comes at once.
+    pub fn rest(&mut self) {
+        if let Way::Proxy(relayed) = &mut self.way {
+            relayed.rest();
         }
     }
 
@@ -118,15 +134,15 @@ impl Exit {
         cx: &mut Context<'_>,
         scratch: &'a mut [u8],
     ) -> Poll<Option<Received<'a>>> {
-        match &mut self.0 {
-            ExitWay::Straight(sockets) => sockets.poll_receive(cx, scratch).map(Some),
-            ExitWay::Proxy(association) => association.poll_receive(cx, scratch),
+        match &mut self.way {
+            Way::Straight(sockets) => sockets.poll_receive(cx, scratch).map(Some),
+            Way::Proxy(relayed) => relayed.poll_receive(cx, scratch),
         }
     }
 }
 
 /// Opens a socket that sends datagrams to `target`, from the address `source` if set.
-fn open(source: Option<IpAddr>, target: SocketAddr) -> io::Result<UdpSocket> {
+pub(crate) fn open(source: Option<IpAddr>, target: SocketAddr) -> io::Result<UdpSocket> {
     let any = match target {
         SocketAddr::V4(_) => IpAddr::from(Ipv4Addr::UNSPECIFIED),
         SocketAddr::V6(_) => IpAddr::from(Ipv6Addr::UNSPECIFIED),
@@ -210,61 +226,5 @@ impl Sockets {
             }
         }
         Poll::Pending
-    }
-}
-
-/// A port that another proxy has opened, which speaks SOCKS5.
-struct Association {
-    /// The connection that has to stay open meanwhile.
-    control: Stream,
-    /// The socket that is connected to the port.
-    socket: UdpSocket,
-    /// The address of the port.
-    relay: SocketAddr,
-}
-
-impl Association {
-    /// Sends `payload` for the destination that is `written`.
-    fn send(&self, written: &[u8], payload: &[u8]) -> io::Result<()> {
-        let header = Header::new(written).ok_or(io::ErrorKind::InvalidInput)?;
-        send_datagram(&self.socket, header.as_bytes(), payload)
-    }
-
-    /// Receives a datagram into `scratch`. It is `None` once the proxy has closed the connection.
-    fn poll_receive<'a>(
-        &mut self,
-        cx: &mut Context<'_>,
-        scratch: &'a mut [u8],
-    ) -> Poll<Option<Received<'a>>> {
-        if self.poll_closed(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        let length = loop {
-            let mut buffer = ReadBuf::new(scratch);
-            match self.socket.poll_recv(cx, &mut buffer) {
-                Poll::Ready(Ok(())) if address::split_datagram(buffer.filled()).is_some() => {
-                    break buffer.filled().len();
-                }
-                // An error is about something that was sent before, and what has no sender is
-                // not for the client.
-                Poll::Ready(_) => {}
-                Poll::Pending => return Poll::Pending,
-            }
-        };
-        let received = address::split_datagram(&scratch[..length]);
-        Poll::Ready(received.map(|(from, payload)| Received { from, payload }))
-    }
-
-    /// Is ready once the proxy has closed the connection, on which there is nothing to say.
-    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut bytes = [0; 64];
-        loop {
-            let mut buffer = ReadBuf::new(&mut bytes);
-            match Pin::new(&mut self.control).poll_read(cx, &mut buffer) {
-                Poll::Ready(Ok(())) if !buffer.filled().is_empty() => {}
-                Poll::Ready(_) => return Poll::Ready(()),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
     }
 }

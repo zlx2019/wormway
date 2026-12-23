@@ -8,17 +8,22 @@ use arc_swap::ArcSwap;
 use tokio_rustls::TlsConnector;
 use wormway_core::config::{self, Config, Issue, Name, OutboundProtocol, Rule, TargetAddress};
 use wormway_dns::Resolver;
-use wormway_protocols::{Destination, Host};
+use wormway_protocols::shadowsocks::Password;
+use wormway_protocols::{Destination, Host, trojan, vless};
 use wormway_runtime::{BoxFuture, Engine, Services, Staged};
 use wormway_tls::{Certificates, ClientSettings, client_config};
 
 use crate::dial::Sources;
 use crate::server::{Credentials, Server, Speaks};
 use crate::socks5::MAX_CREDENTIAL;
+use crate::trail::Trails;
 use crate::{Outbound, Way};
 
 /// The application protocol of HTTP proxies.
 const HTTP1: &[u8] = b"http/1.1";
+/// The one that browsers would rather have, which proxies that look like a web server are offered
+/// too.
+const HTTP2: &[u8] = b"h2";
 
 /// The outbounds. Clones share them.
 #[derive(Clone)]
@@ -39,6 +44,8 @@ struct Shared {
     current: ArcSwap<Table>,
     /// Those of the configuration that was prepared last.
     prepared: ArcSwap<BTreeMap<Name, Arc<Outbound>>>,
+    /// What has left for other proxies.
+    trails: Trails,
 }
 
 /// Outbounds by their name, with what they were built from.
@@ -74,6 +81,7 @@ impl Outbounds {
                 ],
                 current: ArcSwap::default(),
                 prepared: ArcSwap::default(),
+                trails: Trails::default(),
             }),
         }
     }
@@ -92,6 +100,12 @@ impl Outbounds {
             return Some(fixed.clone());
         }
         self.shared.prepared.load().get(name).cloned()
+    }
+
+    /// Returns what tells which outbounds something has gone through that comes in from this very
+    /// process.
+    pub fn trails(&self) -> &Trails {
+        &self.shared.trails
     }
 
     /// Returns the outbound that connects straight to destinations, from any address.
@@ -123,13 +137,29 @@ impl Outbounds {
         } = loaded;
         let at = |field: &str| format!("outbounds.{name}.{field}");
         let sources = Sources::new(&settings.bind);
+        let password = password.as_deref();
+        let credentials = settings.username.clone().zip(password);
+        let credentials = credentials.map(|(username, password)| Credentials {
+            username,
+            password: password.to_owned(),
+        });
+        // Validation asks for one.
+        let needed = || password.ok_or_else(|| Issue::new(at("password"), "needed"));
         let speaks = match settings.protocol {
             OutboundProtocol::Direct => return Ok(Way::Direct(Arc::new(sources))),
             OutboundProtocol::Socks5 => Speaks::Socks5 {
-                datagrams: settings.udp(),
+                credentials,
                 pipelining: settings.pipelining(),
             },
-            OutboundProtocol::HttpProxy => Speaks::Http,
+            OutboundProtocol::HttpProxy => Speaks::Http(credentials),
+            OutboundProtocol::Shadowsocks => {
+                let password = Password::read(settings.method(), needed()?);
+                let password =
+                    password.map_err(|error| Issue::new(at("password"), error.to_string()))?;
+                Speaks::Shadowsocks(Box::new(password))
+            }
+            OutboundProtocol::Trojan => Speaks::Trojan(Box::new(trojan::hash(needed()?))),
+            OutboundProtocol::Vless => Speaks::Vless(vless::uuid_of(needed()?)),
         };
         let (host, port) = match &settings.address {
             Some(TargetAddress::Ip(address)) => (Some(address.ip().into()), address.port()),
@@ -144,7 +174,6 @@ impl Outbounds {
             let name = Server::tls_name(&server.host, sni)?;
             Ok((TlsConnector::from(client_config(client)?), name))
         });
-        let credentials = settings.username.as_ref().zip(password.as_ref());
         Ok(Way::Proxy(Box::new(Server {
             at: server,
             resolver: self.shared.resolver.clone(),
@@ -153,10 +182,8 @@ impl Outbounds {
                 .transpose()
                 .map_err(|problem: String| Issue::new(at("tls"), problem))?,
             speaks,
-            credentials: credentials.map(|(username, password)| Credentials {
-                username: username.clone(),
-                password: password.clone(),
-            }),
+            datagrams: settings.udp(),
+            trails: self.shared.trails.clone(),
         })))
     }
 
@@ -173,11 +200,15 @@ impl Outbounds {
         });
         let password = password.transpose();
         let password = password.map_err(|problem| vec![Issue::new(at("password"), problem)]);
-        let tls = settings.tls.as_ref().map(|tls| {
-            let mut client = certificates.read_client_settings(tls, &at("tls"))?;
-            if settings.protocol == OutboundProtocol::HttpProxy {
-                client.alpn = vec![HTTP1.to_vec()];
-            }
+        let tls = settings.tls().map(|tls| {
+            let mut client = certificates.read_client_settings(&tls, &at("tls"))?;
+            client.alpn = match settings.protocol {
+                OutboundProtocol::HttpProxy => vec![HTTP1.to_vec()],
+                OutboundProtocol::Trojan | OutboundProtocol::Vless => {
+                    vec![HTTP2.to_vec(), HTTP1.to_vec()]
+                }
+                _ => Vec::new(),
+            };
             Ok(client)
         });
         match (password, tls.transpose()) {
@@ -393,5 +424,22 @@ mod tests {
         write_authority(dir.path(), "authority.pem");
         let http = OFFICE.replace("socks5", "http_proxy");
         assert!(outbounds.prepare(&parse(&http)).await.is_ok());
+
+        // Text is no key, which only the older methods of Shadowsocks make of it.
+        std::fs::write(dir.path().join("password"), "not a key").unwrap();
+        let shadowsocks = |method| {
+            parse(&format!(
+                "[outbounds.far]\nprotocol = \"shadowsocks\"\naddress = \"192.0.2.1:8388\"\n\
+                 method = \"{method}\"\npassword = {{ file = \"password\" }}\n"
+            ))
+        };
+        let settings = shadowsocks("2022-blake3-aes-256-gcm");
+        let issues = outbounds.prepare(&settings).await.err().unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].path, "outbounds.far.password");
+        assert!(issues[0].message.contains("Base64"), "{}", issues[0]);
+        let settings = shadowsocks("aes-256-gcm");
+        assert!(outbounds.prepare(&settings).await.is_ok());
+        assert!(outbounds.find("far").unwrap().takes_datagrams());
     }
 }

@@ -12,8 +12,11 @@ mod dial;
 mod engine;
 mod error;
 mod http;
+mod prompt;
+mod relayed;
 mod server;
 mod socks5;
+mod trail;
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -31,6 +34,7 @@ use crate::dial::Sources;
 pub use crate::engine::Outbounds;
 pub use crate::error::{ConnectError, Failure};
 use crate::server::Server;
+pub use crate::trail::{Noted, Trail, Trails};
 
 /// A way out for connections.
 pub struct Outbound {
@@ -69,6 +73,9 @@ pub struct Connected {
     pub stream: Stream,
     /// The address that it goes to: that of the destination, or of the other proxy.
     pub peer: SocketAddr,
+    /// Keeps the note about it if it goes to another proxy, which should stay for as long as the
+    /// connection does.
+    pub noted: Option<Noted>,
 }
 
 impl Outbound {
@@ -103,11 +110,13 @@ impl Outbound {
     }
 
     /// Connects to `destination`, which is at one of `addresses`: those are for outbounds that go
-    /// straight there, in the order to try them. The caller decides how long it may take.
+    /// straight there, in the order to try them. This is for something that has gone through the
+    /// outbounds in `trail` already. The caller decides how long it may take.
     pub async fn connect(
         &self,
         destination: &Destination,
         addresses: &[IpAddr],
+        trail: &Trail,
     ) -> Result<Connected, ConnectError> {
         match &self.way {
             Way::Direct(sources) => {
@@ -115,11 +124,15 @@ impl Outbound {
                 Ok(Connected {
                     peer: stream.peer_addr()?,
                     stream: stream.into(),
+                    noted: None,
                 })
             }
             Way::Proxy(server) => {
-                let connected = server.connect(destination).await;
-                connected.map_err(|error| error.through(&self.name))
+                let connecting = async {
+                    let trail = self.follow(trail)?;
+                    server.connect(destination, &trail).await
+                };
+                connecting.await.map_err(|error| error.through(&self.name))
             }
             Way::Block => Err(ConnectError::outbound("leads nowhere").through(&self.name)),
         }
@@ -129,22 +142,35 @@ impl Outbound {
     pub fn takes_datagrams(&self) -> bool {
         match &self.way {
             Way::Direct(_) => true,
-            Way::Proxy(server) => server.takes_datagrams(),
+            Way::Proxy(server) => server.datagrams,
             Way::Block => false,
         }
     }
 
-    /// Opens the way for the datagrams of one client. What goes straight out has nothing to wait
-    /// for. The caller decides how long it may take.
-    pub async fn open_datagrams(&self) -> Result<Exit, ConnectError> {
+    /// Opens the way for the datagrams of one client, which have gone through the outbounds in
+    /// `trail` already. What goes straight out has nothing to wait for. The caller decides how long
+    /// it may take.
+    pub async fn open_datagrams(&self, trail: &Trail) -> Result<Exit, ConnectError> {
         match &self.way {
             Way::Direct(sources) => Ok(Exit::straight(sources.clone())),
             Way::Proxy(server) => {
-                let opened = server.open_datagrams().await;
-                opened.map_err(|error| error.through(&self.name))
+                let opening = async {
+                    let trail = self.follow(trail)?;
+                    server.open_datagrams(&trail).await
+                };
+                opening.await.map_err(|error| error.through(&self.name))
             }
             Way::Block => Err(ConnectError::outbound("leads nowhere").through(&self.name)),
         }
+    }
+
+    /// Returns `trail` with this outbound at the end, or an error if it is on there already.
+    fn follow(&self, trail: &Trail) -> Result<Trail, ConnectError> {
+        if trail.contains(&self.id) {
+            let problem = "leads back here: what goes out this way comes in again, and the rules send it out the same way";
+            return Err(ConnectError::outbound(problem));
+        }
+        Ok(trail.iter().copied().chain([self.id]).collect())
     }
 }
 
