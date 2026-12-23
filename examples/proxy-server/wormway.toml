@@ -1,0 +1,73 @@
+#:schema ../../wormway.schema.json
+# A proxy for a few people and machines, SOCKS5 and HTTP on the same port: everybody signs in with
+# a name and a password of their own, has a quota, and gets to the internet but not to the network
+# that the proxy is in. Set other passwords before anybody else can reach it, see README.md.
+#
+#   wormway run -c examples/proxy-server/wormway.toml
+#   curl -x socks5h://alice:change-me@127.0.0.1:1080 https://example.com/
+#   curl -x http://alice:change-me@127.0.0.1:1080 https://example.com/
+#
+# The settings live in this file: edit it and send SIGHUP to apply the changes.
+
+version = 1
+
+[config]
+source = "file"
+
+# A line of JSON for every connection: who, where to, how long and how much.
+[log.access]
+path = "logs/access.log"
+format = "json"
+
+# Names are looked up over TLS, so that the network does not see where clients go. "system" asks
+# the name servers of the machine.
+[dns]
+servers = ["tls://1.1.1.1", "tls://8.8.8.8"]
+
+# With SOCKS5, clients send datagrams as well, each one to a port of its own among udp_ports: a
+# firewall has to let those in, besides port 1080.
+[listeners.proxy]
+listen = ["127.0.0.1:1080"]   # ["0.0.0.0:1080"] to serve other machines
+protocol = "mixed"
+proxy = { udp_ports = "40000-40999" }
+
+# Names, passwords and datagrams go to that port as they are. Over HTTPS nobody on the way sees
+# them, which takes a certificate, such as the one below from Let's Encrypt.
+# [listeners.secure]
+# listen = ["0.0.0.0:443"]
+# protocol = "http_proxy"
+# tls = { certificates = ["proxy"] }
+#
+# [certificates.proxy]
+# acme = { domains = ["proxy.example.com"] }
+#
+# [listeners.challenges]        # where Let's Encrypt asks whether the name is yours
+# listen = ["0.0.0.0:80"]
+# protocol = "http"
+
+# The password of both is change-me. htpasswd -nB alice asks for one and prints its hash.
+[consumers.alice]
+password_hash = "$2y$10$2ZYniVES./XVmN/2WiInUOvfdFGcZjoevUruePvF9YIQjkajz5omm"
+quota = { traffic = "500GiB", per = "month" }
+
+[consumers.build-server]
+password_hash = "$2y$10$zpcvp.bHP/1Gb0kU31THUuKGeB2uFyKeHFHX.slzRkrWvRjUeYoQy"
+quota = { traffic = "50GiB", per = "day" }
+limits = { connections = 100, bandwidth = "10MiB" }
+
+# Of the rules that match, the one with the highest priority decides; without any, connections go
+# straight to where the client wants to.
+[rules.no-mail]
+priority = 10
+match = { ports = [25, 465, 587] }
+outbound = "block"
+
+# The build server gets to these names, and nowhere else.
+[rules.build-server]
+priority = 1
+match = { consumers = ["build-server"], domains = ["github.com", "githubusercontent.com", "crates.io", "npmjs.org"] }
+outbound = "direct"
+
+[rules.build-server-elsewhere]
+match = { consumers = ["build-server"] }
+outbound = "block"

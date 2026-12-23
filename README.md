@@ -21,8 +21,10 @@ Out of scope for now: end-user proxy clients (TUN, system proxy, client-side rul
 
 ## What works today
 
-The gateway is done; the proxy protocols, the forward proxy and the reverse tunnels are not
-started. `wormway run` is a reverse proxy that can stand in for Nginx in front of a few sites:
+The gateway is done, and so is the proxy for SOCKS5 and HTTP. The encrypted proxy protocols
+(Shadowsocks, Trojan, VLESS and Hysteria2) and the reverse tunnels are not started.
+
+As a gateway, `wormway run` can stand in for Nginx in front of a few sites:
 
 - HTTP/1.1, HTTP/2 over TLS and h2c, with WebSocket, gRPC and server-sent events passed through.
 - Routes by host name (exact or wildcard), path (exact, prefix or regular expression), method,
@@ -35,6 +37,9 @@ started. `wormway run` is a reverse proxy that can stand in for Nginx in front o
   hashing, backups and limits per target; HTTPS and HTTP/2 to them, with their certificates
   checked; timeouts, retries, active and passive health checks, and splits by weight between
   upstreams.
+- Connections and datagrams that are passed on as they are: TCP, TLS by the host name that the
+  client asks for, without decrypting it, and UDP, to upstreams with the same balancing, health
+  checks and limits.
 - Certificates from files, picked by the host name that clients send and read again without a
   restart, or from Let's Encrypt and other ACME authorities (HTTP-01, or DNS-01 through
   Cloudflare), renewed before they expire.
@@ -44,6 +49,23 @@ started. `wormway run` is a reverse proxy that can stand in for Nginx in front o
   responses, by client, header or consumer.
 - Authentication with Basic, API keys, JWTs or client certificates (mutual TLS), or through a
   service such as Authelia, Authentik or oauth2-proxy.
+
+As a proxy, it is a way out for people and machines:
+
+- SOCKS5, with datagrams, and HTTP, with `CONNECT` and plain requests: on a port each or on the
+  same one, and for HTTP over TLS and HTTP/2 as well.
+- Consumers that sign in with a name and a password, with a traffic quota per day, week or month,
+  an end date, and limits on their connections and their speed.
+- Rules by name, address, port, client and consumer: straight to the destination, nowhere, or
+  through another proxy, which upstreams of the gateway can use too. The network that Wormway is in
+  stays out of reach unless a listener opens it.
+- Names looked up by the name servers of the system or by others, over TLS or HTTPS if they offer
+  it.
+- What every consumer and listener uses, by hour, day and month, and the connections that are open,
+  which the dashboard shows and ends.
+
+For both:
+
 - Access logs (JSON, the combined format of Nginx, or a line of your own), Prometheus metrics, and
   the traffic of the last minute in the dashboard.
 - Settings in a TOML file, or kept in SQLite with a version for each change and rollbacks: change
@@ -95,11 +117,11 @@ dynamic settings live in the database instead, where the dashboard, the Admin AP
 
 | Path | Content |
 |---|---|
-| `wormway-*/` | Library crates, one directory each: `wormway-core` (configuration model and route matching), `wormway-runtime` (listeners, configuration reloads and graceful shutdown), `wormway-gateway` (the HTTP gateway on Pingora: routes and load-balanced upstreams), `wormway-tls` (certificates picked by the host name the client sends), `wormway-acme` (certificates from Let's Encrypt and other ACME certificate authorities, renewed before they expire) and `wormway-control` (SQLite storage with configuration versions, the Admin API, Prometheus metrics and the dashboard). |
-| `apps/wormway/` | The `wormway` binary: `wormway run` (the gateway, the Admin API and the dashboard), `wormway check` (validate a configuration file), `wormway schema`, and `wormway config export` and `wormway config apply` (the dynamic settings of a running Wormway, through its Admin API). |
+| `wormway-*/` | Library crates, one directory each: `wormway-core` (configuration model and route matching), `wormway-runtime` (listeners, configuration reloads and graceful shutdown), `wormway-gateway` (the gateway: HTTP on Pingora, and TCP, TLS and UDP passed on, with routes and load-balanced upstreams), `wormway-proxy` (the SOCKS5 and HTTP proxies, and their rules), `wormway-outbound` (the ways out: straight, or through other proxies), `wormway-accounts` (consumers: passwords, quotas and limits), `wormway-dns` (names looked up for the proxies), `wormway-tls` (certificates picked by the host name the client sends), `wormway-acme` (certificates from Let's Encrypt and other ACME certificate authorities, renewed before they expire) and `wormway-control` (SQLite storage with configuration versions, the Admin API, Prometheus metrics and the dashboard); `wormway-testing` makes input for their tests. |
+| `apps/wormway/` | The `wormway` binary: `wormway run` (the gateway, the proxies, the Admin API and the dashboard), `wormway check` (validate a configuration file), `wormway schema`, and `wormway config export` and `wormway config apply` (the dynamic settings of a running Wormway, through its Admin API). |
 | `ui/` | The dashboard (React and TypeScript). Wormway serves it under `/ui/` on the Admin API address, `http://127.0.0.1:9872/ui/` by default, and asks for the Admin API token. |
-| `benches/` | How performance is measured against Nginx on one Linux machine: the method, and `bench.py`, which runs the scenarios (request rates, TLS handshakes, memory of WebSocket and keep-alive connections, configuration reloads, CPU profiles) and records the test environment; the latest results are in `benches/RESULTS.md`. |
-| `examples/` | Configurations to start from, one directory each: `web-server` answers like a fresh Nginx, with a welcome page and a 404 page; `reverse-proxy` puts HTTPS with a certificate from Let's Encrypt in front of an application on two machines, with health checks and a rate limit; `frontend` serves the build of a single-page application and passes `/api/` on to its backend. |
+| `benches/` | How performance is measured against Nginx on one Linux machine: the method, and `bench.py`, which runs the scenarios (request rates, TLS handshakes, connections and datagrams passed on, the proxies, memory of idle connections, configuration reloads, CPU profiles) and records the test environment; the latest results are in `benches/RESULTS.md`. |
+| `examples/` | Configurations to start from, one directory each: `web-server` answers like a fresh Nginx, with a welcome page and a 404 page; `reverse-proxy` puts HTTPS with a certificate from Let's Encrypt in front of an application on two machines, with health checks and a rate limit; `frontend` serves the build of a single-page application and passes `/api/` on to its backend; `port-forwarding` passes a database, HTTPS by host name and a name server on to other machines; `proxy-server` is a SOCKS5 and HTTP proxy for a few people, with passwords, quotas and rules. |
 | `wormway.example.toml` | Example configuration. |
 | `wormway.schema.json` | JSON Schema of the configuration file, generated by `wormway schema`. Editors use it for completion and validation, for example VS Code with Even Better TOML through the `#:schema` line at the top of the example. |
 

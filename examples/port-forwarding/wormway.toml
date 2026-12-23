@@ -1,0 +1,92 @@
+#:schema ../../wormway.schema.json
+# Ports that lead to other machines, as with stream in the configuration of Nginx: a database with
+# a machine that stands in for it, TLS that goes to the machine that the host name belongs to
+# without being decrypted here, and a name server over UDP and TCP. Replace the addresses and names
+# with your own, see README.md.
+#
+#   sudo wormway run -c examples/port-forwarding/wormway.toml   # ports 53 and 443 need root
+#
+# The settings live in this file: edit it and send SIGHUP to apply the changes.
+
+version = 1
+
+[config]
+source = "file"
+
+# A line for every connection, and for every client of the UDP listener: where it went, for how
+# long, and how much went each way.
+[log.access]
+path = "logs/access.log"
+format = "json"
+
+# ---- A database ----
+
+# Only from the network of the applications.
+[listeners.postgres]
+listen = ["0.0.0.0:5432"]
+protocol = "tcp"
+access = { allow = ["10.0.0.0/8"] }
+
+[routes.postgres]
+listeners = ["postgres"]
+upstream = "postgres"
+timeouts = { idle = "1h" }          # how long both sides may be silent
+concurrency_limit = { requests = 100, key = "client_ip" }
+
+# Probed every 5 seconds by connecting. The second one gets connections while the first one is
+# down.
+[upstreams.postgres]
+targets = ["10.0.0.5:5432", { address = "10.0.0.6:5432", backup = true }]
+health_check = { kind = "tcp", interval = "5s" }
+
+# ---- HTTPS by host name ----
+
+# The certificates stay with the machines, which decrypt TLS themselves. Clients that ask for
+# another name are told that there is none.
+[listeners.tls]
+listen = ["0.0.0.0:443"]
+protocol = "tls"
+
+[routes.shop]
+listeners = ["tls"]
+match = { hosts = ["shop.example.com"] }
+upstream = "shop"
+proxy_protocol = "v2"               # tells the machine the address of the client; Nginx reads it
+                                    # with listen 443 ssl proxy_protocol
+
+[routes.wiki]
+listeners = ["tls"]
+match = { hosts = ["wiki.example.com", "*.wiki.example.com"] }
+upstream = "wiki"
+
+[upstreams.shop]
+targets = ["10.0.0.11:443", "10.0.0.12:443"]
+balance = "least_conn"
+
+[upstreams.wiki]
+targets = ["10.0.0.20:443"]
+
+# ---- A name server ----
+
+[listeners.dns]
+listen = ["0.0.0.0:53"]
+protocol = "udp"
+
+[listeners.dns-tcp]                 # for answers that do not fit into a datagram
+listen = ["0.0.0.0:53"]
+protocol = "tcp"
+
+[routes.dns]
+listeners = ["dns"]
+upstream = "dns"
+responses = 1                       # one answer to each question, so that nothing is kept after it
+timeouts = { idle = "5s" }
+
+[routes.dns-tcp]
+listeners = ["dns-tcp"]
+upstream = "dns"
+
+# A server that leaves 3 questions in a row without an answer gets none for 10 seconds.
+[upstreams.dns]
+targets = ["10.0.0.8:53", "10.0.0.9:53"]
+passive = { max_fails = 3, fail_timeout = "10s" }
