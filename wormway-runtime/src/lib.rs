@@ -22,6 +22,7 @@ mod engine;
 mod handover;
 mod health;
 mod host;
+mod inbox;
 mod proxy_protocol;
 mod quic;
 mod relay;
@@ -46,6 +47,7 @@ pub use datagram::{
 pub use engine::{Engine, Staged};
 pub use handover::{Decrypted, Handover, Inside, TlsFacts};
 pub use health::{HealthReport, TargetReport, TargetState, UpstreamReport};
+pub use inbox::{Batch, Inbox, Reader};
 pub use proxy_protocol::{datagram_header, proxy_header};
 pub use quic::{Newcomer, QuicSettings};
 pub use relay::{Counted, Direction, End, Meter, Pass, relay};

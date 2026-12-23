@@ -7,7 +7,7 @@ use std::ops::RangeBounds;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-use wormway_runtime::{DatagramClient, Flow};
+use crate::datagram::{DatagramClient, Flow};
 
 /// How much waits for a task at most, in bytes: more than the loop may take in before the task has
 /// its turn. What is more gets lost, as it does where a network has no room.
@@ -18,7 +18,7 @@ const OVERHEAD: usize = 64;
 const MAX_KEPT: usize = 4 * 1024;
 
 /// Datagrams of clients, each known as a `C`, that lie behind each other.
-pub(crate) struct Batch<C> {
+pub struct Batch<C> {
     /// The datagrams.
     bytes: Vec<u8>,
     /// Where each of them ends.
@@ -43,7 +43,7 @@ impl<C> Default for Batch<C> {
 
 impl<C: Clone + PartialEq> Batch<C> {
     /// Holds `parts` of a datagram behind each other, which are not one to take out.
-    pub(crate) fn of_parts(parts: [&[u8]; 2]) -> Self {
+    pub fn of_parts(parts: [&[u8]; 2]) -> Self {
         Self {
             bytes: parts.concat(),
             ..Self::default()
@@ -51,7 +51,7 @@ impl<C: Clone + PartialEq> Batch<C> {
     }
 
     /// Returns this part of its bytes.
-    pub(crate) fn part(&self, part: impl RangeBounds<usize>) -> &[u8] {
+    pub fn part(&self, part: impl RangeBounds<usize>) -> &[u8] {
         let part = (part.start_bound().cloned(), part.end_bound().cloned());
         &self.bytes[part]
     }
@@ -72,7 +72,7 @@ impl<C: Clone + PartialEq> Batch<C> {
     }
 
     /// Returns the next datagram with the place where it starts, and who has sent it.
-    pub(crate) fn next(&mut self) -> Option<(usize, &mut [u8], &C)> {
+    pub fn take_next(&mut self) -> Option<(usize, &mut [u8], &C)> {
         let number = self.taken;
         let end = *self.ends.get(number)?;
         let start = number.checked_sub(1).map_or(0, |last| self.ends[last]);
@@ -110,7 +110,7 @@ struct Waiting<C> {
 }
 
 /// The inbox of a client.
-pub(crate) struct Inbox<C>(Mutex<Waiting<C>>);
+pub struct Inbox<C>(Mutex<Waiting<C>>);
 
 impl<C> Default for Inbox<C> {
     /// An empty one.
@@ -130,14 +130,14 @@ impl<C> Inbox<C> {
     }
 
     /// Whether the task has ended that takes the datagrams out.
-    pub(crate) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.lock().closed
     }
 }
 
 impl<C: Clone + PartialEq> Inbox<C> {
     /// Leaves a `datagram` from `client` for the task. Returns `false` if that has ended.
-    pub(crate) fn put(&self, client: &C, datagram: &[u8]) -> bool {
+    pub fn put(&self, client: &C, datagram: &[u8]) -> bool {
         let waker = {
             let mut waiting = self.lock();
             if waiting.closed {
@@ -161,17 +161,17 @@ impl Flow for Inbox<DatagramClient> {
 }
 
 /// The side of an inbox that takes the datagrams out. Nothing more gets in once it is dropped.
-pub(crate) struct Reader<C>(Arc<Inbox<C>>);
+pub struct Reader<C>(Arc<Inbox<C>>);
 
 impl<C: Clone + PartialEq> Reader<C> {
     /// Reads from `inbox`, which has no other reader.
-    pub(crate) fn new(inbox: Arc<Inbox<C>>) -> Self {
+    pub fn new(inbox: Arc<Inbox<C>>) -> Self {
         Self(inbox)
     }
 
     /// Has `batch`, all of which was taken out, hold what has come in since the last time, once
     /// there is something.
-    pub(crate) fn poll_batch(&self, cx: &mut Context<'_>, batch: &mut Batch<C>) -> Poll<()> {
+    pub fn poll_batch(&self, cx: &mut Context<'_>, batch: &mut Batch<C>) -> Poll<()> {
         batch.clear();
         let mut waiting = self.0.lock();
         if waiting.batch.ends.is_empty() {
@@ -186,7 +186,7 @@ impl<C: Clone + PartialEq> Reader<C> {
     }
 
     /// Gives back the room that is needed only when much comes in, there and in `batch`.
-    pub(crate) fn shrink(&self, batch: &mut Batch<C>) {
+    pub fn shrink(&self, batch: &mut Batch<C>) {
         if batch.taken == batch.ends.len() {
             batch.clear();
             batch.shrink();
@@ -212,7 +212,7 @@ mod tests {
     /// Returns what is in `batch` with who has sent it.
     fn read(batch: &mut Batch<u8>) -> Vec<(Vec<u8>, u8)> {
         let next = || {
-            let (_, datagram, sender) = batch.next()?;
+            let (_, datagram, sender) = batch.take_next()?;
             Some((datagram.to_vec(), *sender))
         };
         std::iter::from_fn(next).collect()

@@ -9,12 +9,11 @@ use std::task::{Context, Poll, ready};
 
 use wormway_accounts::Account;
 use wormway_protocols::shadowsocks::ServerSession;
-use wormway_runtime::{DatagramClient, Shutdown, StartedFlow};
+use wormway_runtime::{Batch, DatagramClient, Inbox, Reader, Shutdown, StartedFlow};
 
 use super::PROTOCOL;
 use crate::association::{Association, Caller, SESSION_IDLE, Sent};
 use crate::datagrams::Datagrams;
-use crate::inbox::{Batch, Inbox, Reader};
 use crate::passage::{Client, Tally};
 use crate::refusal::Refusal;
 use crate::service::ProxyService;
@@ -119,7 +118,7 @@ impl Caller for User {
             }));
         }
         let (start, parts) = loop {
-            let Some((start, datagram, sender)) = self.batch.next() else {
+            let Some((start, datagram, sender)) = self.batch.take_next() else {
                 ready!(self.inbox.poll_batch(cx, &mut self.batch));
                 continue;
             };

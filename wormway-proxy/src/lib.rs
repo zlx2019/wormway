@@ -18,7 +18,6 @@ mod disguise;
 mod guard;
 mod http;
 mod hysteria2;
-mod inbox;
 mod passage;
 mod refusal;
 mod rules;

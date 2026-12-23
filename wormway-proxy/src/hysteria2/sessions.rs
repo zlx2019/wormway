@@ -10,15 +10,13 @@ use std::task::{Context, Poll, ready};
 
 use quinn::Connection;
 use tokio::task::JoinSet;
-use wormway_protocols::address;
-use wormway_protocols::hysteria2::{Assembly, Piece, read_address};
-use wormway_runtime::Shutdown;
+use wormway_protocols::hysteria2::{Payload, Piece, Session};
+use wormway_runtime::{Batch, Inbox, Reader, Shutdown};
 
 use super::PROTOCOL;
 use super::user::User;
 use crate::association::{Association, Caller, SESSION_IDLE, Sent, drained};
 use crate::datagrams::Datagrams;
-use crate::inbox::{Batch, Inbox, Reader};
 use crate::passage::Tally;
 use crate::refusal::Refusal;
 
@@ -61,7 +59,7 @@ impl Sessions {
                 },
                 Some(ended) = self.open.join_next() => {
                     if let Ok(number) = ended {
-                        self.forget(number);
+                        forget(&mut self.inboxes, number);
                     }
                 }
                 () = &mut drains, if !is_draining => is_draining = true,
@@ -112,61 +110,49 @@ impl Sessions {
         let tally = Arc::new(Tally::new(service.clone(), Some(opened)));
         let idle = service.idle_timeout;
         Ok(Association {
-            caller: Box::new(Session {
+            caller: Box::new(Open {
                 connection: connection.clone(),
-                number,
                 inbox: Reader::new(inbox),
                 batch: Batch::default(),
-                assembly: Assembly::default(),
-                to: Address::default(),
-                from: Address::default(),
-                packets: 0,
+                session: Session::new(number),
             }),
             datagrams: Datagrams::new(service.clone(), *client, PROTOCOL, tally)?,
             idle: idle.clamp(*SESSION_IDLE.start(), *SESSION_IDLE.end()),
             shutdown: Some(self.shutdown.clone()),
         })
     }
+}
 
-    /// Forgets the session with this `number` that has ended, unless there is another one with the
-    /// same number by now.
-    fn forget(&mut self, number: u32) {
-        let ended = self.inboxes.get(&number);
-        if ended.is_some_and(|inbox| inbox.is_closed()) {
-            self.inboxes.remove(&number);
-        }
+/// Takes the one of the session with this `number` out of `inboxes`, which has ended, unless there is
+/// another session with the same number by now.
+fn forget(inboxes: &mut HashMap<u32, Arc<Inbox<()>>>, number: u32) {
+    let ended = inboxes.get(&number);
+    if ended.is_some_and(|inbox| inbox.is_closed()) {
+        inboxes.remove(&number);
     }
 }
 
 /// A session.
-struct Session {
+struct Open {
     /// The connection that carries its datagrams.
     connection: Connection,
-    /// Its number.
-    number: u32,
     /// Where they come in.
     inbox: Reader<()>,
     /// Those that are being looked at.
     batch: Batch<()>,
-    /// Those that came in several pieces.
-    assembly: Assembly,
-    /// Where the last one went.
-    to: Address,
-    /// Where the last answer came from.
-    from: Address,
-    /// How many answers there were. Those in pieces are told apart by it.
-    packets: u16,
+    /// Knows what they say.
+    session: Session,
 }
 
-/// Where the next datagram of a client is.
+/// Where the payload of a client's datagram is.
 enum Place {
     /// In the batch.
     Batch(Range<usize>),
-    /// All of its pieces have been put together.
-    Assembly,
+    /// In the session, which has put it together.
+    Session,
 }
 
-impl Caller for Session {
+impl Caller for Open {
     /// Returns the next datagram that is whole and has a destination.
     fn poll_next<'a>(
         &'a mut self,
@@ -174,29 +160,22 @@ impl Caller for Session {
         _: &'a mut [u8],
     ) -> Poll<Option<Sent<'a>>> {
         let place = loop {
-            let Some((start, datagram, ())) = self.batch.next() else {
+            let Some((start, datagram, ())) = self.batch.take_next() else {
                 ready!(self.inbox.poll_batch(cx, &mut self.batch));
                 continue;
             };
-            let Some(piece) = Piece::read(datagram) else {
-                continue;
-            };
-            if !self.to.read(piece.address) {
-                continue;
-            }
-            if piece.count <= 1 {
-                let end = start + datagram.len();
-                break Place::Batch(end - piece.payload.len()..end);
-            }
-            if self.assembly.add(&piece) {
-                break Place::Assembly;
+            let end = start + datagram.len();
+            match self.session.take(datagram) {
+                Some(Payload::Last(length)) => break Place::Batch(end - length..end),
+                Some(Payload::Joined) => break Place::Session,
+                None => {}
             }
         };
         Poll::Ready(Some(Sent {
-            destination: &self.to.written,
+            destination: self.session.address(),
             payload: match place {
                 Place::Batch(place) => self.batch.part(place),
-                Place::Assembly => self.assembly.whole(),
+                Place::Session => self.session.joined(),
             },
         }))
     }
@@ -206,19 +185,7 @@ impl Caller for Session {
         let Some(most) = self.connection.max_datagram_size() else {
             return;
         };
-        if !self.from.write(from) {
-            return;
-        }
-        self.packets = self.packets.wrapping_add(1);
-        let whole = Piece {
-            session: self.number,
-            packet: self.packets,
-            number: 0,
-            count: 1,
-            address: &self.from.text,
-            payload,
-        };
-        whole.write(most, |piece| {
+        self.session.write(from, payload, most, |piece| {
             // Maybe the client is gone.
             let _ = self.connection.send_datagram(piece);
         });
@@ -227,44 +194,7 @@ impl Caller for Session {
     /// Gives back what the last burst has needed.
     fn rest(&mut self) {
         self.inbox.shrink(&mut self.batch);
-        self.assembly.rest();
-    }
-}
-
-/// An address both ways that it is written. Most datagrams go to the one that the last has gone to.
-#[derive(Default)]
-struct Address {
-    /// As text, such as `192.0.2.1:53`.
-    text: Vec<u8>,
-    /// In the form of SOCKS5.
-    written: Vec<u8>,
-}
-
-impl Address {
-    /// Takes the one that `text` is. Returns `false` if it is none.
-    fn read(&mut self, text: &[u8]) -> bool {
-        if self.text != text {
-            let Some(destination) = read_address(text) else {
-                return false;
-            };
-            self.written = address::write(&destination);
-            self.text.clear();
-            self.text.extend_from_slice(text);
-        }
-        true
-    }
-
-    /// Takes the one that is `written`. Returns `false` if it is none.
-    fn write(&mut self, written: &[u8]) -> bool {
-        if self.written != written {
-            let Some(destination) = address::read(written) else {
-                return false;
-            };
-            self.text = destination.to_string().into_bytes();
-            self.written.clear();
-            self.written.extend_from_slice(written);
-        }
-        true
+        self.session.rest();
     }
 }
 
@@ -272,17 +202,23 @@ impl Address {
 mod tests {
     use super::*;
 
-    /// Addresses are the same both ways, and what is none leaves the last one as it was.
+    /// A session is forgotten when it has ended, but not in place of the next one with its number.
     #[test]
-    fn keeps_the_last_address() {
-        let mut address = Address::default();
-        assert!(address.read(b"192.0.2.1:53"));
-        assert_eq!(address.written, b"\x01\xc0\x00\x02\x01\x00\x35");
-        assert!(!address.read(b"192.0.2.1") && !address.write(b"\x09"));
-        assert_eq!(address.text, b"192.0.2.1:53");
-        assert!(address.write(b"\x03\x09site.test\x01\xbb"));
-        assert_eq!(address.text, b"site.test:443");
-        assert!(address.read(b"site.test:443"));
-        assert_eq!(address.written, b"\x03\x09site.test\x01\xbb");
+    fn forgets_only_what_has_ended() {
+        let (first, second) = (Arc::new(Inbox::default()), Arc::new(Inbox::default()));
+        let (one, _two) = (Reader::new(first.clone()), Reader::new(second.clone()));
+        let mut inboxes = HashMap::from([(1, first), (2, second.clone())]);
+        drop(one);
+        forget(&mut inboxes, 2);
+        forget(&mut inboxes, 3);
+        assert_eq!(inboxes.len(), 2);
+        inboxes.insert(1, second);
+        forget(&mut inboxes, 1);
+        assert_eq!(inboxes.len(), 2);
+        let ended = Arc::new(Inbox::default());
+        drop(Reader::new(ended.clone()));
+        inboxes.insert(1, ended);
+        forget(&mut inboxes, 1);
+        assert!(!inboxes.contains_key(&1) && inboxes.contains_key(&2));
     }
 }

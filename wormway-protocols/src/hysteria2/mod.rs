@@ -6,11 +6,14 @@
 //! sends as datagrams goes in those of QUIC, in several pieces if one has no room for it, and what
 //! comes back likewise. They belong to sessions, each of which is like a port of the client.
 
-use std::mem;
-use std::ops::Range;
+mod answered;
+mod datagrams;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::BufMut;
 use http::{HeaderMap, HeaderName, HeaderValue};
+
+pub use self::answered::Answered;
+pub use self::datagrams::{Assembly, Payload, Piece, Session};
 
 use crate::destination::Destination;
 use crate::random;
@@ -43,8 +46,6 @@ const MAX_REASON: usize = 2048;
 const MAX_PADDING: usize = 4096;
 /// The most bytes that Wormway makes one longer by.
 const FILLER: [u8; 2048] = [b'x'; _];
-/// The longest datagram. UDP has none that are longer.
-const MAX_DATAGRAM: usize = 65_535;
 
 /// Returns bytes to make a message longer by, at least `least` and at most `most`: the lengths of
 /// the first messages would give them away otherwise. Nobody else sees what they are.
@@ -279,134 +280,6 @@ impl Answer {
     }
 }
 
-/// What a datagram of QUIC carries: one of a client or for it, or a piece of that.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Piece<'a> {
-    /// The session that it belongs to.
-    pub session: u32,
-    /// What it has in common with the other pieces.
-    pub packet: u16,
-    /// Which one of them it is, from 0 on.
-    pub number: u8,
-    /// How many there are.
-    pub count: u8,
-    /// Where it goes, or where it comes from, such as `192.0.2.1:53`.
-    pub address: &'a [u8],
-    /// What is in it.
-    pub payload: &'a [u8],
-}
-
-impl<'a> Piece<'a> {
-    /// Reads what is in the `bytes` of a datagram, if it makes sense.
-    pub fn read(bytes: &'a [u8]) -> Option<Self> {
-        let ([a, b, c, d, high, low, number, count], rest) = bytes.split_first_chunk()?;
-        let mut reader = Reader(rest);
-        let address = reader.text(MAX_ADDRESS).ok()??;
-        // One that is whole may say that it is one of none.
-        let makes_sense = !address.is_empty() && (*number == 0 || number < count);
-        makes_sense.then_some(Self {
-            session: u32::from_be_bytes([*a, *b, *c, *d]),
-            packet: u16::from_be_bytes([*high, *low]),
-            number: *number,
-            count: *count,
-            address,
-            payload: reader.0,
-        })
-    }
-
-    /// Writes a datagram, of which this is the only piece so far, in as many as it takes for none
-    /// of them to have more than `most` bytes, and hands each one to `send`. One that there cannot
-    /// be enough of them for gets lost.
-    pub fn write(&self, most: usize, mut send: impl FnMut(Bytes)) {
-        let front = 8 + width(self.address.len()) + self.address.len();
-        let room = most.saturating_sub(front);
-        if room == 0 {
-            return;
-        }
-        let Ok(count) = u8::try_from(self.payload.len().div_ceil(room).max(1)) else {
-            return;
-        };
-        for number in 0..count {
-            let start = usize::from(number) * room;
-            let end = self.payload.len().min(start + room);
-            let mut out = BytesMut::with_capacity(front + end - start);
-            out.put_u32(self.session);
-            out.put_u16(self.packet);
-            out.put_u8(number);
-            out.put_u8(count);
-            put_text(&mut out, self.address);
-            out.put_slice(&self.payload[start..end]);
-            send(out.freeze());
-        }
-    }
-}
-
-/// Puts the pieces of datagrams together again. It has one at a time: when a piece of another one
-/// comes, what is missing of the last one got lost on the way.
-#[derive(Default)]
-pub struct Assembly {
-    /// What its pieces have in common.
-    packet: u16,
-    /// Where each of its pieces is, once it is there.
-    pieces: Vec<Option<Range<usize>>>,
-    /// How many are still missing.
-    missing: usize,
-    /// The pieces, in the order that they came in.
-    arrived: Vec<u8>,
-    /// Room to put them in the right order, if that is another one.
-    sorted: Vec<u8>,
-}
-
-impl Assembly {
-    /// Takes in a `piece` of a datagram that has several. Returns whether the datagram is whole now,
-    /// which [`Assembly::whole`] returns until the next piece.
-    pub fn add(&mut self, piece: &Piece<'_>) -> bool {
-        let (number, count) = (usize::from(piece.number), usize::from(piece.count));
-        if self.packet != piece.packet || self.pieces.len() != count || self.missing == 0 {
-            self.packet = piece.packet;
-            self.pieces.clear();
-            self.pieces.resize(count, None);
-            self.missing = count;
-            self.arrived.clear();
-        }
-        let start = self.arrived.len();
-        let end = start + piece.payload.len();
-        let Some(place @ None) = self.pieces.get_mut(number) else {
-            return false;
-        };
-        if end > MAX_DATAGRAM {
-            return false;
-        }
-        *place = Some(start..end);
-        self.arrived.extend_from_slice(piece.payload);
-        self.missing -= 1;
-        if self.missing > 0 {
-            return false;
-        }
-        let pieces = self.pieces.iter().flatten();
-        if !pieces.clone().is_sorted_by_key(|piece| piece.start) {
-            self.sorted.clear();
-            for piece in pieces {
-                self.sorted.extend_from_slice(&self.arrived[piece.clone()]);
-            }
-            mem::swap(&mut self.arrived, &mut self.sorted);
-        }
-        true
-    }
-
-    /// Returns what is in the datagram that has become whole.
-    pub fn whole(&self) -> &[u8] {
-        &self.arrived
-    }
-
-    /// Gives back the room that it does not need until the next piece comes.
-    pub fn rest(&mut self) {
-        if self.missing == 0 {
-            *self = Self::default();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use wormway_testing::garbled;
@@ -550,100 +423,14 @@ mod tests {
         assert!(Answer::read(&long).unwrap().is_some());
     }
 
-    /// Returns a datagram with `payload` that has not been cut.
-    fn whole(payload: &[u8]) -> Piece<'_> {
-        Piece {
-            session: 7,
-            packet: 9,
-            number: 0,
-            count: 1,
-            address: b"192.0.2.1:53",
-            payload,
-        }
-    }
-
-    /// Returns the pieces that `piece` is written in, of `most` bytes each.
-    fn cut(piece: &Piece<'_>, most: usize) -> Vec<Bytes> {
-        let mut pieces = Vec::new();
-        piece.write(most, |piece| pieces.push(piece));
-        assert!(pieces.iter().all(|piece| piece.len() <= most));
-        pieces
-    }
-
-    /// Datagrams are one piece as long as there is room, and as many as it takes otherwise.
-    #[test]
-    fn cuts_datagrams() {
-        let payload: Vec<u8> = (0..1000).map(|at| at as u8).collect();
-        let piece = whole(&payload);
-        let front = 8 + 1 + 12;
-        for (most, count) in [(front + 1000, 1), (front + 999, 2), (front + 100, 10)] {
-            let written = cut(&piece, most);
-            assert_eq!(written.len(), count, "{most}");
-            for (number, written) in written.iter().enumerate() {
-                let read = Piece::read(written).unwrap();
-                let (at, of) = (usize::from(read.number), usize::from(read.count));
-                assert_eq!((at, of), (number, count));
-                assert_eq!((read.session, read.packet), (7, 9));
-                assert_eq!(read.address, piece.address);
-            }
-        }
-        assert_eq!(cut(&whole(b""), 100).len(), 1);
-        // Too many, or no room at all.
-        assert_eq!(cut(&piece, front + 3).len(), 0);
-        assert_eq!(cut(&whole(&payload[..255]), front + 1).len(), 255);
-        assert_eq!(cut(&piece, front).len(), 0);
-        assert_eq!(cut(&piece, 5).len(), 0);
-    }
-
-    /// What was cut is put together again, whatever the order, and nothing else is.
-    #[test]
-    fn puts_datagrams_together() {
-        let first: Vec<u8> = (0..1000).map(|at| (at % 251) as u8).collect();
-        let second = vec![7; 500];
-        let (one, other) = (cut(&whole(&first), 321), cut(&whole(&second), 321));
-        assert_eq!((one.len(), other.len()), (4, 2));
-        let mut assembly = Assembly::default();
-        let mut add = |bytes: &Bytes, packet| {
-            let piece = Piece::read(bytes).unwrap();
-            let is_whole = assembly.add(&Piece { packet, ..piece });
-            is_whole.then(|| assembly.whole().to_vec())
-        };
-        for order in [[0, 1, 2, 3], [3, 0, 2, 1], [1, 0, 3, 2]] {
-            let mut added = order.iter().map(|at| add(&one[*at], 1));
-            assert_eq!(added.nth(3).unwrap().as_ref(), Some(&first), "{order:?}");
-        }
-        // One piece twice, then one of another datagram.
-        assert_eq!(add(&one[0], 2), None);
-        assert_eq!(add(&one[0], 2), None);
-        assert_eq!(add(&one[1], 2), None);
-        assert_eq!(add(&other[1], 3), None);
-        assert_eq!(add(&one[2], 2), None);
-        assert_eq!(add(&one[3], 2), None);
-        assert_eq!(add(&other[0], 4), None);
-        assert_eq!(add(&other[1], 4).as_ref(), Some(&second));
-
-        let mut assembly = Assembly::default();
-        let long = vec![0; MAX_DATAGRAM / 2 + 1];
-        for number in 0..2 {
-            let (count, piece) = (2, whole(&long));
-            let piece = Piece {
-                number,
-                count,
-                ..piece
-            };
-            assert!(!assembly.add(&piece));
-        }
-    }
-
     /// Nothing that anyone sends does any harm.
     #[test]
     fn puts_up_with_anything() {
         let messages = [
             Request(destination()).write(),
             Answer::Refused("no".to_owned()).write(),
-            cut(&whole(&[7; 300]), 200)[1].to_vec(),
         ];
-        let (mut assembly, mut read) = (Assembly::default(), [0; 3]);
+        let mut read = [0; 2];
         for bytes in garbled(&messages, 20_000) {
             if let Ok(Some((_, length))) = Request::read(&bytes) {
                 assert!(length <= bytes.len());
@@ -653,14 +440,7 @@ mod tests {
                 assert!(length <= bytes.len());
                 read[1] += 1;
             }
-            if let Some(piece) = Piece::read(&bytes) {
-                assembly.add(&piece);
-                read[2] += 1;
-            }
         }
         assert!(read.iter().all(|count| *count > 500), "{read:?}");
-        for broken in [&b""[..], &[0; 8], &[0; 9], &[0, 0, 0, 1, 0, 0, 2, 2, 1, 1]] {
-            assert_eq!(Piece::read(broken), None, "{broken:?}");
-        }
     }
 }
