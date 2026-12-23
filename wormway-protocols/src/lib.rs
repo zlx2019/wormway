@@ -9,6 +9,7 @@ pub mod address;
 mod carrier;
 mod destination;
 mod framing;
+pub mod hysteria2;
 mod led;
 mod random;
 pub mod shadowsocks;

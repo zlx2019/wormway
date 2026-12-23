@@ -28,6 +28,13 @@ impl Destination {
     pub fn new(host: Host, port: u16) -> Option<Self> {
         (port > 0).then_some(Self { host, port })
     }
+
+    /// Returns the destination that `text` is, a host and a port with a colon in between, such as
+    /// `example.com:443`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (host, port) = text.rsplit_once(':')?;
+        Self::new(Host::parse(host)?, port.parse().ok()?)
+    }
 }
 
 impl Host {
@@ -82,6 +89,17 @@ mod tests {
         ] {
             let destination = Destination::new(Host::parse(host).unwrap(), 80);
             assert_eq!(destination.unwrap().to_string(), written, "{host}");
+            let read = Destination::parse(written).unwrap();
+            assert_eq!(read.to_string(), written);
+        }
+        for text in [
+            "example.com",
+            ":80",
+            "example.com:0",
+            "example.com:http",
+            "a b:80",
+        ] {
+            assert_eq!(Destination::parse(text), None, "{text}");
         }
         for host in [
             "",

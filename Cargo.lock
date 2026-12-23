@@ -5117,6 +5117,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "http",
  "md-5",
  "thiserror 2.0.21",
  "tokio",
