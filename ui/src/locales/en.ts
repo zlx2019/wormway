@@ -639,15 +639,24 @@ export const en = {
     basicUser: "Signs in to proxies and with Basic authentication as {{name}}.",
     password: "Password",
     passwordSet: "Set",
+    passwordKnown: "Set, and kept",
     noPassword:
       "No password: the consumer can use neither the proxies nor Basic authentication.",
-    passwordHint: "1 to 72 bytes. Wormway keeps its bcrypt hash only.",
+    passwordHint:
+      "It replaces the one that the consumer has now, everywhere and at once.",
     setPassword: "Set password",
     removePassword: "Remove password",
     newPassword: "New password",
-    passwordAgain: "Again",
-    mismatch: "The two passwords differ.",
+    generate: "Make one",
+    show: "Show",
+    hide: "Hide",
+    readable: "Keep the password itself",
+    readableHint:
+      "Shadowsocks, Trojan, VLESS and Hysteria2 need it. Whoever can read the configuration can read it too; otherwise Wormway keeps a hash only, of up to 72 bytes.",
     savePassword: "Save password",
+    uuid: "UUID",
+    uuidHint:
+      "What VLESS knows the consumer by. When empty, the one that stands for the password, which clients take for it as well.",
     apiKeys: "API keys",
     apiKeysHint: "Wormway keeps the SHA-256 of each key only.",
     noKeys: "No API key.",

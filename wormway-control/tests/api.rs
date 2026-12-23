@@ -1105,15 +1105,16 @@ async fn rejects_invalid_entities() {
     assert!(changes(&harness).await.is_empty());
 }
 
-/// A password is kept as a bcrypt hash that checks it. An API key is made at random and shown
-/// once, and the consumer keeps its SHA-256. Both need the consumer to exist, and passwords
-/// must fit bcrypt.
+/// A password is kept as a bcrypt hash that checks it, in place of one that was kept itself. An
+/// API key is made at random and shown once, and the consumer keeps its SHA-256. Both need the
+/// consumer to exist, and passwords must fit bcrypt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sets_passwords_and_makes_api_keys() {
     let harness = Harness::start("db").await;
     let uri = "/api/v1/consumers/alice";
-    harness.call("PUT", uri, Some(json!({})), &[]).await;
     let password = |text: &str| Some(json!({ "password": text }));
+    harness.call("PUT", uri, password("known"), &[]).await;
+    assert_eq!(harness.get(uri).await.1, json!({ "password": "known" }));
     let (status, headers, body) = harness
         .call(
             "PUT",
@@ -1126,6 +1127,7 @@ async fn sets_passwords_and_makes_api_keys() {
     assert_eq!(body, json!({ "version": 2, "changed": true }));
     let (_, now, alice) = harness.call("GET", uri, None, &[]).await;
     assert_eq!(headers[header::ETAG], now[header::ETAG]);
+    assert!(alice["password"].is_null());
     let hash = alice["password_hash"].as_str().expect("password hash");
     assert!(hash.starts_with("$2b$10$"), "{hash}");
     assert!(bcrypt::verify("s3cret:pass", hash).expect("bcrypt"));

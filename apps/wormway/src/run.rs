@@ -150,7 +150,7 @@ fn services(
     let acme_store = AcmeStore(store.clone());
     let acme = Acme::new(&config.acme, certificates.clone(), acme_store, config_dir);
     acme.register(&mut services);
-    let accounts = Accounts::with_store(UsageDatabase(store));
+    let accounts = Accounts::with_store(config_dir, UsageDatabase(store));
     accounts.register(&mut services);
     let resolver = Resolver::new(config.dns.clone());
     let outbounds = Outbounds::new(resolver.clone(), certificates.clone());

@@ -369,7 +369,7 @@
     },
     "Consumer": {
       "additionalProperties": false,
-      "description": "A client of the routes with authentication, known by its name. With a password it signs in\nwith Basic authentication, its name as the user name; with API keys it sends one of them in\na header. Only hashes are kept, never the passwords and keys themselves.",
+      "description": "A client of the proxies and of the routes with authentication, known by its name. With a\npassword it signs in to the proxies, and with Basic authentication on routes, its name as the\nuser name; with API keys it sends one of them in a header. A hash of each is enough, except for\nthe protocols that encrypt with the password, which need `password` itself.",
       "properties": {
         "api_keys": {
           "description": "The SHA-256 of each API key, as `sha256:` and 64 hex digits, such as\n`printf %s \"$KEY\" | shasum -a 256` prints.",
@@ -402,8 +402,19 @@
           ],
           "description": "What the connections of the consumer may take together."
         },
+        "password": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The password itself, in place of `password_hash`: `shadowsocks`, `trojan`, `vless` and\n`hysteria2` need it, or what comes from it. No two consumers may have the same, as some\nof them know a client by nothing else."
+        },
         "password_hash": {
-          "description": "The bcrypt hash of the password, as `htpasswd -nbB <name> <password>` prints it after\nthe colon, such as `\"$2y$05$...\"`.",
+          "description": "The bcrypt hash of the password, as `htpasswd -nbB <name> <password>` prints it after\nthe colon, such as `\"$2y$05$...\"`. Enough for routes, `socks5` and `http_proxy`.",
           "pattern": "^\\$2[abxy]\\$(0[4-9]|[12][0-9]|3[01])\\$[./A-Za-z0-9]{53}$",
           "type": [
             "string",
@@ -420,6 +431,14 @@
             }
           ],
           "description": "How much traffic the consumer may have, such as `{ traffic = \"200GiB\", per = \"month\" }`.\nDefault: no limit."
+        },
+        "uuid": {
+          "description": "The UUID by which `vless` knows the consumer. Default: the one that stands for the\npassword, which clients take for it as well: the password if that is a UUID, otherwise one\nof version 5 made from it.",
+          "pattern": "^([0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})$",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -2231,13 +2250,17 @@
       "type": "object"
     },
     "Secret": {
-      "description": "A secret that the configuration refers to instead of holding it, read whenever the\nconfiguration is applied: `{ env = \"NAME\" }` takes an environment variable, `{ file =\n\"path\" }` the content of a file, relative to the configuration file. Whitespace around the\nvalue is dropped.",
-      "oneOf": [
+      "anyOf": [
+        {
+          "description": "The secret itself.",
+          "type": "string"
+        },
         {
           "additionalProperties": false,
-          "description": "The value of this environment variable.",
+          "description": "Somewhere in the environment.",
           "properties": {
             "env": {
+              "description": "The name of the variable.",
               "type": "string"
             }
           },
@@ -2248,9 +2271,10 @@
         },
         {
           "additionalProperties": false,
-          "description": "The content of this file.",
+          "description": "Somewhere on the disk.",
           "properties": {
             "file": {
+              "description": "The path of the file.",
               "type": "string"
             }
           },
@@ -2259,7 +2283,8 @@
           ],
           "type": "object"
         }
-      ]
+      ],
+      "description": "A secret: its text, such as `\"correct horse\"`, or a reference to where it is, which is read\nwhenever the configuration is applied: `{ env = \"NAME\" }` takes an environment variable,\n`{ file = \"path\" }` the content of a file, relative to the configuration file, without the\nwhitespace around it. Whoever can read the configuration, its database or a backup of them can\nread a text as well."
     },
     "ServerSettings": {
       "additionalProperties": false,

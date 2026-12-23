@@ -361,10 +361,11 @@ acme = { domains = ["example.com", "www.example.com"] }
 [certificates.wildcard]
 acme = { domains = ["*.example.com"], challenge = "dns-01", dns = { provider = "cloudflare", api_token = { env = "CLOUDFLARE_API_TOKEN" } } }
 
-# The clients of routes with auth and of the proxies. Only hashes are kept: the password as
+# The clients of routes with auth and of the proxies. Hashes are enough for most: the password as
 # htpasswd -nbB alice <password> prints it after the colon, for Basic authentication and the
 # proxies, with the name of the consumer; each API key, for routes, as
-# printf %s "$KEY" | shasum -a 256 prints it.
+# printf %s "$KEY" | shasum -a 256 prints it. In place of the hash, password = "text", or
+# { env = "NAME" } or { file = "path" }, is the password itself.
 [consumers.alice]
 password_hash = "$2y$05$OIJr/ChnzQmxxSUrhXIs3OLzBkutUd/3ZoROBDs230b86rPkUV.GG"
 api_keys = ["sha256:c14cb8906b06c260910200e295695e574323eacc20b9820ea5f6e54390ea27a5"]

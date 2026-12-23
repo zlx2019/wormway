@@ -77,7 +77,7 @@ async fn issues_certificates_through_pebble() {
     certificates.register(&mut services);
     let acme = Acme::new(&config.acme, certificates.clone(), storage.clone(), ".");
     acme.register(&mut services);
-    let accounts = Accounts::new();
+    let accounts = Accounts::new("");
     accounts.register(&mut services);
     let resolver = Resolver::new(config.dns.clone());
     let outbounds = Outbounds::new(resolver, certificates.clone());

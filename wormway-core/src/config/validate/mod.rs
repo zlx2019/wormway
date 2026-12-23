@@ -12,8 +12,8 @@ use super::upstream::is_host_name;
 use super::{
     AccessLogFormat, AcmeChallenge, ApiKeyHash, Balance, Config, ConfigSource, Duration, Files,
     HashKey, HeaderName, HeaderRules, HealthCheckKind, Issue, LimitKey, Name, PathPattern,
-    Placeholder, Redirect, Rewrite, Route, Rule, Target, TargetAddress, Template, TextRegex,
-    Upstream, UpstreamProtocol, UpstreamTls, ValueCondition,
+    Placeholder, Redirect, Rewrite, Route, Rule, Secret, Target, TargetAddress, Template,
+    TextRegex, Upstream, UpstreamProtocol, UpstreamTls, ValueCondition,
 };
 use crate::routing::{is_hidden, normalize_path};
 
@@ -173,10 +173,31 @@ fn check_certificates(config: &Config, issues: &mut Vec<Issue>) {
     }
 }
 
-/// Each API key belongs to one consumer, listed once, and limits leave something.
+/// Each password, each UUID and each API key belongs to one consumer, listed once, and limits
+/// leave something.
 fn check_consumers(config: &Config, issues: &mut Vec<Issue>) {
     let mut owners: HashMap<&ApiKeyHash, &Name> = HashMap::new();
+    let (mut passwords, mut uuids) = (HashMap::new(), HashMap::new());
     for (name, consumer) in &config.consumers {
+        if consumer.password.is_some() && consumer.password_hash.is_some() {
+            let problem = "set either password or password_hash";
+            issues.push(Issue::new(format!("consumers.{name}.password"), problem));
+        }
+        // Those that are somewhere else are compared once they are read.
+        if let Some(Secret::Text(text)) = &consumer.password {
+            let at = format!("consumers.{name}.password");
+            if text.is_empty() {
+                issues.push(Issue::new(at, "must not be empty"));
+            } else if let Some(owner) = passwords.insert(text, name) {
+                issues.push(Issue::new(at, format!("also that of consumer \"{owner}\"")));
+            }
+        }
+        if let Some(uuid) = &consumer.uuid
+            && let Some(owner) = uuids.insert(uuid, name)
+        {
+            let problem = format!("also that of consumer \"{owner}\"");
+            issues.push(Issue::new(format!("consumers.{name}.uuid"), problem));
+        }
         for (field, size) in [
             ("limits.bandwidth", consumer.limits.bandwidth),
             ("quota.traffic", consumer.quota.map(|quota| quota.traffic)),
@@ -1907,6 +1928,44 @@ mod tests {
                 "needed by the RS, PS, ES and EdDSA algorithms",
                 "only for the HS algorithms",
                 "must not be empty",
+            ]
+        );
+    }
+
+    /// A consumer has one password, in one form, and no two have the same one or the same UUID.
+    #[test]
+    fn tells_consumers_apart() {
+        let uuid = "0b31381d-6324-4d53-ad4f-8cda48b30811";
+        let config = parse(&format!(
+            r#"
+            version = 1
+            [consumers.alice]
+            password = "one"
+            uuid = "{uuid}"
+            [consumers.bob]
+            password = "two"
+            [consumers.carol]
+            password = "one"
+            uuid = "{}"
+            [consumers.dave]
+            password = ""
+            [consumers.erin]
+            password = {{ env = "ERIN" }}
+            [consumers.frank]
+            password = {{ env = "ERIN" }}
+            password_hash = "$2y$05$atrG/e30xORMbAv1bZIkc.h3rExQKJ.8OeGA.FH5MZmlRoe1gClGC"
+            "#,
+            uuid.to_uppercase()
+        ));
+        let issues = errors(&config);
+        let told: Vec<String> = issues.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            told,
+            [
+                "consumers.carol.password: also that of consumer \"alice\"",
+                "consumers.carol.uuid: also that of consumer \"alice\"",
+                "consumers.dave.password: must not be empty",
+                "consumers.frank.password: set either password or password_hash",
             ]
         );
     }

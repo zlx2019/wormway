@@ -8,11 +8,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveTime, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 
-use super::{ByteSize, Timestamp};
+use super::{ByteSize, Secret, Timestamp, Uuid};
 
-/// A client of the routes with authentication, known by its name. With a password it signs in
-/// with Basic authentication, its name as the user name; with API keys it sends one of them in
-/// a header. Only hashes are kept, never the passwords and keys themselves.
+/// A client of the proxies and of the routes with authentication, known by its name. With a
+/// password it signs in to the proxies, and with Basic authentication on routes, its name as the
+/// user name; with API keys it sends one of them in a header. A hash of each is enough, except for
+/// the protocols that encrypt with the password, which need `password` itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -27,9 +28,19 @@ pub struct Consumer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
     /// The bcrypt hash of the password, as `htpasswd -nbB <name> <password>` prints it after
-    /// the colon, such as `"$2y$05$..."`.
+    /// the colon, such as `"$2y$05$..."`. Enough for routes, `socks5` and `http_proxy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_hash: Option<PasswordHash>,
+    /// The password itself, in place of `password_hash`: `shadowsocks`, `trojan`, `vless` and
+    /// `hysteria2` need it, or what comes from it. No two consumers may have the same, as some
+    /// of them know a client by nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<Secret>,
+    /// The UUID by which `vless` knows the consumer. Default: the one that stands for the
+    /// password, which clients take for it as well: the password if that is a UUID, otherwise one
+    /// of version 5 made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<Uuid>,
     /// The SHA-256 of each API key, as `sha256:` and 64 hex digits, such as
     /// `printf %s "$KEY" | shasum -a 256` prints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -47,6 +58,11 @@ impl Consumer {
     /// Whether the consumer is turned on.
     pub fn enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+
+    /// Whether the consumer has a password to sign in with.
+    pub fn has_password(&self) -> bool {
+        self.password_hash.is_some() || self.password.is_some()
     }
 }
 
@@ -340,6 +356,16 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<Consumer>(&json).unwrap(), consumer);
         assert_eq!(serde_json::to_string(&Consumer::default()).unwrap(), "{}");
+        assert!(consumer.has_password() && !Consumer::default().has_password());
+
+        let text = "password = \"secret\"\nuuid = \"0b31381d63244d53ad4f8cda48b30811\"\n";
+        let consumer: Consumer = toml::from_str(text).unwrap();
+        assert!(consumer.has_password());
+        assert_eq!(
+            serde_json::to_string(&consumer).unwrap(),
+            r#"{"password":"secret","uuid":"0b31381d-6324-4d53-ad4f-8cda48b30811"}"#
+        );
+        assert!(!format!("{consumer:?}").contains("secret"));
     }
 
     /// Hashes in other forms are rejected, and the message of a password hash does not repeat

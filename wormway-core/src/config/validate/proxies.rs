@@ -53,7 +53,7 @@ pub(super) fn check_listener(
         for (i, consumer) in proxy.consumers.iter().enumerate() {
             let problem = match config.consumers.get(consumer) {
                 None => format!("unknown consumer \"{consumer}\""),
-                Some(known) if known.password_hash.is_none() => {
+                Some(known) if !known.has_password() => {
                     format!("consumer \"{consumer}\" has no password, which the proxy asks for")
                 }
                 Some(_) => continue,

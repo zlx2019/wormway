@@ -60,11 +60,20 @@ impl Default for Period {
     }
 }
 
+/// What is known about the password of a consumer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Password {
+    /// Its bcrypt hash.
+    Hash(Arc<str>),
+    /// The password itself.
+    Text(Arc<str>),
+}
+
 /// What the configuration says about a consumer.
 #[derive(Default)]
 struct Settings {
-    /// The bcrypt hash of its password.
-    password: Option<Arc<str>>,
+    /// Its password.
+    password: Option<Password>,
     /// Whether it may come in.
     enabled: bool,
     /// When it may no longer.
@@ -95,15 +104,23 @@ impl Account {
         }
     }
 
-    /// Takes the settings of `consumer`, which hold for open sessions as well, and what is known
-    /// about the `period` of its quota, if that is another one than before. The sessions end if the
-    /// consumer may not come in any longer at `now`.
-    pub(crate) fn update(&self, consumer: &Consumer, period: Option<Period>, now: SystemTime) {
+    /// Takes the settings of `consumer`, whose password is `password` if it is known, which hold
+    /// for open sessions as well, and what is known about the `period` of its quota, if that is
+    /// another one than before. The sessions end if the consumer may not come in any longer at
+    /// `now`.
+    pub(crate) fn update(
+        &self,
+        consumer: &Consumer,
+        password: Option<Arc<str>>,
+        period: Option<Period>,
+        now: SystemTime,
+    ) {
         let limits = &consumer.limits;
         let connections = limits.connections;
-        let password = consumer.password_hash.as_ref();
+        let hash = consumer.password_hash.as_ref();
+        let hash = hash.map(|hash| Password::Hash(hash.as_str().into()));
         self.settings.store(Arc::new(Settings {
-            password: password.map(|hash| Arc::from(hash.as_str())),
+            password: password.map(Password::Text).or(hash),
             enabled: consumer.enabled(),
             expires_at: consumer.expires_at.map(|at| at.time()),
             connections: connections.map(|most| usize::try_from(most.get()).unwrap_or(usize::MAX)),
@@ -164,8 +181,8 @@ impl Account {
         self.end.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Returns the bcrypt hash of the password, if the consumer has one.
-    pub(crate) fn password(&self) -> Option<Arc<str>> {
+    /// Returns what is known about the password, if the consumer has one.
+    pub(crate) fn password(&self) -> Option<Password> {
         self.settings.load().password.clone()
     }
 

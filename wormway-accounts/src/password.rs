@@ -1,7 +1,7 @@
 //! The checks of passwords. bcrypt takes milliseconds of CPU on purpose, so it runs on the
 //! blocking pool, at most once per CPU core at the same time, and once for requests that show
 //! the same password at the same time. What it has accepted is not checked again for as long as
-//! the consumer keeps the same hash.
+//! the consumer keeps the same hash. Passwords that are known themselves are compared.
 
 use std::hash::{BuildHasher, RandomState};
 use std::num::NonZero;
@@ -9,17 +9,18 @@ use std::sync::Arc;
 
 use quick_cache::sync::Cache;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
-use crate::account::Refusal;
+use crate::account::{Password, Refusal};
 
 /// Most passwords remembered. When there are more, those seen once go first.
 const MAX_ACCEPTED: usize = 10_000;
 
 /// Checks passwords, and remembers the right ones.
 pub(crate) struct PasswordChecks {
-    /// The hash that each password matched, by the SHA-256 of the salt, the name of the consumer
-    /// and the password.
+    /// What each password matched, by the SHA-256 of the salt, the name of the consumer and the
+    /// password.
     accepted: Cache<[u8; 32], Arc<str>>,
     /// Random bytes hashed in front of each password, so that the keys do not give them away.
     salt: [u8; 16],
@@ -46,16 +47,20 @@ impl Default for PasswordChecks {
 }
 
 impl PasswordChecks {
-    /// Checks `password` of the consumer called `name` against its bcrypt hash `hash`. Passwords
+    /// Checks `password` of the consumer called `name` against what is `known` about it. Passwords
     /// that were not accepted before are not checked while `refuses` holds.
     pub(crate) async fn check(
         &self,
         name: &str,
         password: &[u8],
-        hash: Arc<str>,
+        known: Password,
         refuses: impl Fn() -> bool,
     ) -> Result<(), Refusal> {
         let key = self.key(name, password);
+        let hash = match known {
+            Password::Hash(hash) => hash,
+            Password::Text(text) => return self.compare(key, password, text, refuses),
+        };
         loop {
             // Whoever comes while another request has the same password checked waits for that.
             let guard = match self.accepted.get_value_or_guard_async(&key).await {
@@ -103,6 +108,28 @@ impl PasswordChecks {
         }
     }
 
+    /// Compares `password`, which has this `key`, with `text`, the right one. While `refuses`
+    /// holds, one that was not accepted before learns nothing.
+    fn compare(
+        &self,
+        key: [u8; 32],
+        password: &[u8],
+        text: Arc<str>,
+        refuses: impl Fn() -> bool,
+    ) -> Result<(), Refusal> {
+        if self.accepted.get(&key).is_some_and(|known| known == text) {
+            return Ok(());
+        }
+        if refuses() {
+            return Err(Refusal::TooManyGuesses);
+        }
+        if !bool::from(password.ct_eq(text.as_bytes())) {
+            return Err(Refusal::WrongPassword);
+        }
+        self.accepted.insert(key, text);
+        Ok(())
+    }
+
     /// Returns the key of `password` of the consumer called `name`.
     fn key(&self, name: &str, password: &[u8]) -> [u8; 32] {
         // Names hold no zero bytes, so nothing else has the same input.
@@ -143,7 +170,8 @@ mod tests {
         let checks = PasswordChecks::default();
         let (old, new) = (hash("secret"), hash("secret"));
         let check = async |name, password: &str, hash: &Arc<str>| {
-            let checked = checks.check(name, password.as_bytes(), hash.clone(), never);
+            let hash = Password::Hash(hash.clone());
+            let checked = checks.check(name, password.as_bytes(), hash, never);
             tokio::time::timeout(Duration::from_millis(300), checked).await
         };
         assert_eq!(check("a", "secret", &old).await, Ok(Ok(())));
@@ -153,7 +181,8 @@ mod tests {
         let taken = checks.permits.clone().acquire_many_owned(all).await;
         assert_eq!(check("a", "secret", &old).await, Ok(Ok(())));
         // Guesses that are refused do not touch what was accepted.
-        let refused = checks.check("a", b"secret", old.clone(), || true).await;
+        let hash_of = |hash: &Arc<str>| Password::Hash(hash.clone());
+        let refused = checks.check("a", b"secret", hash_of(&old), || true).await;
         assert_eq!(refused, Ok(()));
         for (name, password, hash) in [
             ("a", "Secret", &old),
@@ -167,13 +196,44 @@ mod tests {
         }
         drop(taken);
         assert_eq!(check("a", "secret", &new).await, Ok(Ok(())));
-        let refused = checks.check("b", b"secret", old, || true).await;
+        let refused = checks.check("b", b"secret", hash_of(&old), || true).await;
         assert_eq!(refused, Err(Refusal::TooManyGuesses));
 
         // The keys do not give the passwords away.
         let key = checks.key("a", b"secret");
         assert_ne!(key, PasswordChecks::default().key("a", b"secret"));
         assert_ne!(key, checks.key("a", b"secret "));
+    }
+
+    /// Passwords that are known are compared, and those that were right before still count while
+    /// no more are looked at.
+    #[tokio::test]
+    async fn compares_known_passwords() {
+        let checks = PasswordChecks::default();
+        let known = |text: &str| Password::Text(text.into());
+        let check = async |password: &str, text: &str, refuses: bool| {
+            let password = password.as_bytes();
+            checks.check("a", password, known(text), || refuses).await
+        };
+        assert_eq!(
+            check("one", "one", true).await,
+            Err(Refusal::TooManyGuesses)
+        );
+        for wrong in ["", "on", "One", "one "] {
+            let refused = check(wrong, "one", false).await;
+            assert_eq!(refused, Err(Refusal::WrongPassword), "{wrong:?}");
+        }
+        assert_eq!(check("one", "one", false).await, Ok(()));
+        assert_eq!(check("one", "one", true).await, Ok(()));
+        // It has another one by now.
+        assert_eq!(
+            check("one", "two", true).await,
+            Err(Refusal::TooManyGuesses)
+        );
+        assert_eq!(
+            check("one", "two", false).await,
+            Err(Refusal::WrongPassword)
+        );
     }
 
     /// Requests that show the same password at once have it checked once, unless it is wrong.
@@ -192,6 +252,7 @@ mod tests {
                     looked.fetch_add(1, Ordering::SeqCst);
                     false
                 };
+                let hash = Password::Hash(hash);
                 checks.check("a", b"secret", hash, count).await
             }));
         }

@@ -15,6 +15,7 @@ arc-swap.workspace = true
 bcrypt.workspace = true
 quick_cache.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
@@ -22,6 +23,7 @@ wormway-core.workspace = true
 wormway-runtime.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]

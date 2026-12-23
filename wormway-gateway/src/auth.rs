@@ -480,7 +480,7 @@ mod tests {
     /// The consumers and the JWT settings of `text`, with files relative to `base`.
     async fn consumers(text: &str, base: &Path) -> Arc<Consumers> {
         let config = parse(text);
-        let accounts = Accounts::new();
+        let accounts = Accounts::new(base);
         accounts.prepare(&config).await.ok().unwrap().commit();
         Arc::new(Consumers::load(&config, base, accounts).await.unwrap())
     }
@@ -761,7 +761,7 @@ mod tests {
             public_key = "ec.pub"
             "#,
         );
-        let issues = Consumers::load(&config, dir.path(), Accounts::new())
+        let issues = Consumers::load(&config, dir.path(), Accounts::new(dir.path()))
             .await
             .err()
             .unwrap();

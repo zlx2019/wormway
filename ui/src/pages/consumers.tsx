@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   ArrowLeftIcon,
-  CopyIcon,
   InfoIcon,
   KeyRoundIcon,
   PlusIcon,
@@ -16,6 +15,12 @@ import { DraftProvider } from "@/components/draft"
 import { EntityList, useReadOnly } from "@/components/entity"
 import { ErrorAlert } from "@/components/error-alert"
 import { PageHeader } from "@/components/page-header"
+import {
+  CopyButton,
+  KnownPassword,
+  type NewPassword,
+  PasswordFields,
+} from "@/components/password"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import {
   AlertDialog,
@@ -47,7 +52,6 @@ import {
 import {
   Field,
   FieldDescription,
-  FieldError,
   FieldGroup,
   FieldLabel,
 } from "@/components/ui/field"
@@ -66,7 +70,7 @@ import { issuePath, without } from "@/lib/draft"
 import { useConsumers } from "@/lib/queries"
 
 /** The settings of a consumer that have controls of their own, which take effect at once. */
-const CREDENTIALS = ["password_hash", "api_keys"]
+const CREDENTIALS = ["password", "password_hash", "api_keys"]
 
 /** The consumers with what they use and their credentials, and the settings that check JWTs. */
 export function ConsumersPage() {
@@ -104,9 +108,11 @@ export function ConsumersPage() {
           {
             title: t("consumers.password"),
             render: (consumer) =>
-              consumer.password_hash === undefined
-                ? "—"
-                : t("consumers.passwordSet"),
+              consumer.password !== undefined
+                ? t("consumers.passwordKnown")
+                : consumer.password_hash !== undefined
+                  ? t("consumers.passwordSet")
+                  : "—",
           },
           {
             title: t("consumers.apiKeys"),
@@ -168,12 +174,16 @@ function NewConsumer() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [name, setName] = useState("")
-  const [password, setPassword] = useState("")
+  const [password, setPassword] = useState({ text: "", readable: false })
   const create = useMutation({
     mutationFn: async () => {
-      const created = await api.saveEntity("consumers", name, {}, null)
-      if (password !== "") {
-        await api.setPassword(name, password, created.etag ?? "*")
+      const known: JsonObject =
+        password.readable && password.text !== ""
+          ? { password: password.text }
+          : {}
+      const created = await api.saveEntity("consumers", name, known, null)
+      if (!password.readable && password.text !== "") {
+        await api.setPassword(name, password.text, created.etag ?? "*")
       }
     },
     onSettled: () => void queryClient.invalidateQueries(),
@@ -185,7 +195,7 @@ function NewConsumer() {
       <PageHeader title={t("consumers.new")} />
       {create.isError && <ErrorAlert error={create.error} />}
       <form
-        className="max-w-sm"
+        className="max-w-md"
         onSubmit={(event) => {
           event.preventDefault()
           create.mutate()
@@ -202,19 +212,7 @@ function NewConsumer() {
             />
             <FieldDescription>{t("consumers.nameHint")}</FieldDescription>
           </Field>
-          <Field>
-            <FieldLabel htmlFor="consumer-password">
-              {t("consumers.password")}
-            </FieldLabel>
-            <Input
-              id="consumer-password"
-              type="password"
-              autoComplete="new-password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-            />
-            <FieldDescription>{t("consumers.passwordHint")}</FieldDescription>
-          </Field>
+          <PasswordFields value={password} onChange={setPassword} />
           <Button type="submit" className="w-fit" disabled={create.isPending}>
             <PlusIcon />
             {t("consumers.create")}
@@ -267,7 +265,9 @@ function Consumer({ name }: { name: string }) {
   const keys = Array.isArray(consumer.api_keys)
     ? consumer.api_keys.map(String)
     : []
-  const hasPassword = consumer.password_hash !== undefined
+  const known = consumer.password
+  const hasPassword =
+    known !== undefined || consumer.password_hash !== undefined
   const etag = loaded.data.etag
   const conflict =
     change.error instanceof ApiError && change.error.status === 412
@@ -321,9 +321,11 @@ function Consumer({ name }: { name: string }) {
         <CardHeader>
           <CardTitle>{t("consumers.password")}</CardTitle>
           <CardDescription>
-            {hasPassword
-              ? t("consumers.passwordSet")
-              : t("consumers.noPassword")}
+            {known !== undefined
+              ? t("consumers.passwordKnown")
+              : hasPassword
+                ? t("consumers.passwordSet")
+                : t("consumers.noPassword")}
           </CardDescription>
           {!readOnly && (
             <CardAction className="flex gap-2">
@@ -332,7 +334,9 @@ function Consumer({ name }: { name: string }) {
                   variant="outline"
                   size="sm"
                   disabled={change.isPending}
-                  onClick={() => replace(without(consumer, ["password_hash"]))}
+                  onClick={() =>
+                    replace(without(consumer, ["password", "password_hash"]))
+                  }
                 >
                   {t("consumers.removePassword")}
                 </Button>
@@ -348,6 +352,16 @@ function Consumer({ name }: { name: string }) {
             </CardAction>
           )}
         </CardHeader>
+        {known !== undefined && (
+          <CardContent>
+            {typeof known === "string" ? (
+              <KnownPassword text={known} />
+            ) : (
+              // It is somewhere else, and only Wormway reads it.
+              <code className="text-xs">{JSON.stringify(known)}</code>
+            )}
+          </CardContent>
+        )}
       </Card>
       <Card className="mb-6">
         <CardHeader>
@@ -438,12 +452,18 @@ function Consumer({ name }: { name: string }) {
       </Card>
       <PasswordDialog
         open={settingPassword}
+        readable={known !== undefined}
         onOpenChange={setSettingPassword}
-        onSubmit={(password) => {
+        onSubmit={({ text, readable }) => {
           setSettingPassword(false)
-          change.mutate((current) =>
-            api.setPassword(name, password, current.etag ?? "*")
-          )
+          if (readable) {
+            const rest = without(consumer, ["password_hash"])
+            replace({ ...rest, password: text })
+          } else {
+            change.mutate((current) =>
+              api.setPassword(name, text, current.etag ?? "*")
+            )
+          }
         }}
       />
       <KeyDialog apiKey={newKey} onClose={() => setNewKey(null)} />
@@ -482,78 +502,44 @@ function Consumer({ name }: { name: string }) {
   )
 }
 
-/** Asks for a new password twice. */
+/** Asks for a new password. */
 function PasswordDialog({
   open,
+  readable,
   onOpenChange,
   onSubmit,
 }: {
   open: boolean
+  readable: boolean
   onOpenChange: (open: boolean) => void
-  onSubmit: (password: string) => void
+  onSubmit: (password: NewPassword) => void
 }) {
   const { t } = useTranslation()
-  const [password, setPassword] = useState("")
-  const [again, setAgain] = useState("")
-  const mismatch = again !== "" && again !== password
+  const [password, setPassword] = useState({ text: "", readable })
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        setPassword("")
-        setAgain("")
+        setPassword({ text: "", readable })
         onOpenChange(next)
       }}
     >
-      <DialogContent>
+      <DialogContent className="sm:max-w-lg">
         <form
           className="grid gap-4"
           onSubmit={(event) => {
             event.preventDefault()
-            if (password !== "" && password === again) {
-              onSubmit(password)
-              setPassword("")
-              setAgain("")
-            }
+            onSubmit(password)
+            setPassword({ text: "", readable: password.readable })
           }}
         >
           <DialogHeader>
             <DialogTitle>{t("consumers.setPassword")}</DialogTitle>
             <DialogDescription>{t("consumers.passwordHint")}</DialogDescription>
           </DialogHeader>
-          <Field>
-            <FieldLabel htmlFor="password-new">
-              {t("consumers.newPassword")}
-            </FieldLabel>
-            <Input
-              id="password-new"
-              type="password"
-              autoComplete="new-password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-            />
-          </Field>
-          <Field data-invalid={mismatch}>
-            <FieldLabel htmlFor="password-again">
-              {t("consumers.passwordAgain")}
-            </FieldLabel>
-            <Input
-              id="password-again"
-              type="password"
-              autoComplete="new-password"
-              value={again}
-              aria-invalid={mismatch}
-              onChange={(event) => setAgain(event.target.value)}
-            />
-            <FieldError
-              errors={mismatch ? [{ message: t("consumers.mismatch") }] : []}
-            />
-          </Field>
+          <PasswordFields value={password} onChange={setPassword} />
           <DialogFooter>
-            <Button
-              type="submit"
-              disabled={password === "" || password !== again}
-            >
+            <Button type="submit" disabled={password.text === ""}>
               {t("consumers.savePassword")}
             </Button>
           </DialogFooter>
@@ -572,13 +558,11 @@ function KeyDialog({
   onClose: () => void
 }) {
   const { t } = useTranslation()
-  const [copied, setCopied] = useState(false)
   return (
     <Dialog
       open={apiKey !== null}
       onOpenChange={(open) => {
         if (!open) {
-          setCopied(false)
           onClose()
         }
       }}
@@ -596,21 +580,7 @@ function KeyDialog({
             aria-label={t("consumers.apiKeys")}
             onFocus={(event) => event.target.select()}
           />
-          <Button
-            variant="outline"
-            onClick={() =>
-              void navigator.clipboard
-                .writeText(apiKey?.key ?? "")
-                // Without the clipboard, the key stays there to copy by hand.
-                .then(
-                  () => setCopied(true),
-                  () => setCopied(false)
-                )
-            }
-          >
-            <CopyIcon />
-            {copied ? t("consumers.copied") : t("consumers.copy")}
-          </Button>
+          <CopyButton key={apiKey?.key} text={apiKey?.key ?? ""} />
         </div>
       </DialogContent>
     </Dialog>

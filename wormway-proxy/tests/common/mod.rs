@@ -77,7 +77,7 @@ pub async fn start(text: &str, dir: &Path, access_log: Option<AccessLog>) -> Ser
     let mut services = Services::new();
     let certificates = Certificates::new(dir);
     certificates.register(&mut services);
-    let accounts = Accounts::new();
+    let accounts = Accounts::new(dir);
     accounts.register(&mut services);
     let resolver = Resolver::new(config.dns.clone());
     let outbounds = Outbounds::new(resolver.clone(), certificates.clone());

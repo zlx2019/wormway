@@ -67,7 +67,7 @@ pub async fn start_with(
     certificates: Certificates,
     access_log: Option<AccessLog>,
 ) -> Server {
-    start_counting(text, certificates, Accounts::new(), access_log).await
+    start_counting(text, certificates, Accounts::new(""), access_log).await
 }
 
 /// Like [`start_with`], with `accounts` for the consumers.

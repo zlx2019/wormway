@@ -33,6 +33,7 @@ mod template;
 mod time_format;
 mod timestamp;
 mod upstream;
+mod uuid;
 mod validate;
 
 use std::collections::BTreeMap;
@@ -83,6 +84,7 @@ pub use upstream::{
     Balance, HashKey, HealthCheck, HealthCheckKind, InvalidTargetAddress, PassiveCheck,
     RouteTimeouts, Target, TargetAddress, Timeouts, Upstream, UpstreamProtocol, UpstreamTls,
 };
+pub use uuid::{InvalidUuid, Uuid};
 
 /// The configuration file, `wormway.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

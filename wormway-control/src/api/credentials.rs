@@ -47,8 +47,8 @@ pub(crate) struct ApiKeyResponse {
     hash: ApiKeyHash,
 }
 
-/// `PUT /api/v1/consumers/{name}/password`: sets the password that a consumer signs in with
-/// through Basic authentication, as a new version. Only its bcrypt hash is kept.
+/// `PUT /api/v1/consumers/{name}/password`: sets the password that a consumer signs in with, as a
+/// new version. Only its bcrypt hash is kept, in place of a password that was known itself.
 pub(crate) async fn set_password(
     State(admin): State<Arc<Admin>>,
     headers: HeaderMap,
@@ -67,6 +67,7 @@ pub(crate) async fn set_password(
     let mut edit = Edit::start(&admin, &headers).await?;
     let consumer = edit.existing::<Consumer>(&headers, &name)?;
     consumer.password_hash = Some(hash_password(request.password).await?);
+    consumer.password = None;
     let tag = etag(&*consumer);
     let outcome = edit
         .finish(&format!("set the password of consumers.{name}"))

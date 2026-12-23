@@ -28,6 +28,12 @@ export function ConsumerForm() {
         label={t("consumers.expires")}
         hint={t("consumers.expiresHint")}
       />
+      <TextSetting
+        path="uuid"
+        label={t("consumers.uuid")}
+        hint={t("consumers.uuidHint")}
+        placeholder="b831381d-6324-4d53-ad4f-8cda48b30811"
+      />
       <Group title={t("consumers.limits")} hint={t("consumers.limitsHint")}>
         <NumberSetting
           path="limits.connections"

@@ -19,6 +19,7 @@ mod usage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
-use wormway_core::config::{Config, Consumer, Issue, Name};
+use wormway_core::config::{Config, Consumer, Issue, Name, Secret, Uuid};
 use wormway_runtime::{
     AccountsReport, BoxError, BoxFuture, ConsumerReport, Engine, Services, Staged,
 };
@@ -44,7 +45,7 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// How often what was used is saved, on the minute.
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 
-/// The accounts of the consumers in effect. Clones share them.
+/// The accounts of the consumers in effect. Clones share them. By default there are none.
 #[derive(Clone, Default)]
 pub struct Accounts {
     /// What the clones share.
@@ -54,6 +55,8 @@ pub struct Accounts {
 /// What the clones of [`Accounts`] share.
 #[derive(Default)]
 struct Shared {
+    /// The directory that the files with passwords are relative to.
+    base: PathBuf,
     /// Where what was used is saved, if anywhere.
     store: Option<Arc<dyn UsageStore>>,
     /// What was used and is not saved yet.
@@ -96,19 +99,38 @@ struct Index {
     by_name: BTreeMap<Name, Arc<Account>>,
     /// By the SHA-256 of each API key.
     by_key: HashMap<[u8; 32], Arc<Account>>,
+    /// Those whose password is known.
+    known: Arc<Vec<Known>>,
+}
+
+/// A consumer whose password is known itself, rather than its hash.
+pub struct Known {
+    /// Its account.
+    pub account: Arc<Account>,
+    /// Its password.
+    pub password: Arc<str>,
+    /// Its UUID, if the configuration has one.
+    pub uuid: Option<Uuid>,
 }
 
 impl Accounts {
     /// Creates accounts without any consumer, whose usage is forgotten when the program ends.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates accounts without any consumer, whose usage is kept in `store`: [`Accounts::run`]
-    /// saves it, and [`Accounts::save`] what is left in the end.
-    pub fn with_store(store: impl UsageStore) -> Self {
+    /// Files with passwords are relative to `base`, the directory of the configuration.
+    pub fn new(base: impl Into<PathBuf>) -> Self {
         Self {
             shared: Arc::new(Shared {
+                base: base.into(),
+                ..Shared::default()
+            }),
+        }
+    }
+
+    /// Creates accounts like [`Accounts::new`] whose usage is kept in `store`: [`Accounts::run`]
+    /// saves it, and [`Accounts::save`] what is left in the end.
+    pub fn with_store(base: impl Into<PathBuf>, store: impl UsageStore) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                base: base.into(),
                 store: Some(Arc::new(store)),
                 ..Shared::default()
             }),
@@ -130,6 +152,14 @@ impl Accounts {
     /// Returns every account, in the order of the names.
     pub fn list(&self) -> Vec<Arc<Account>> {
         self.shared.index.load().by_name.values().cloned().collect()
+    }
+
+    /// Returns the consumers whose password is known, in the order of their names, for protocols
+    /// that know a client by something that comes from the password. The list is the same one
+    /// until the configuration changes. Whoever is on it may still have been turned off or have
+    /// expired: [`Account::open`] tells.
+    pub fn known(&self) -> Arc<Vec<Known>> {
+        self.shared.index.load().known.clone()
     }
 
     /// Returns what counts the traffic of clients on `listener` that nobody knows.
@@ -259,14 +289,14 @@ impl Accounts {
         let refuses = || guesses.refuse(from, Instant::now());
         let known = self.find(name);
         let known = known.and_then(|account| Some((account.password()?, account)));
-        let Some((hash, account)) = known else {
+        let Some((known, account)) = known else {
             if refuses() {
                 return Err(Refusal::TooManyGuesses);
             }
             guesses.add(from, Instant::now());
             return Err(Refusal::UnknownConsumer);
         };
-        let checked = passwords.check(name, password, hash, refuses).await;
+        let checked = passwords.check(name, password, known, refuses).await;
         if checked == Err(Refusal::WrongPassword) {
             guesses.add(from, Instant::now());
         }
@@ -294,7 +324,7 @@ impl AccountsReport for Accounts {
 }
 
 impl Engine for Accounts {
-    /// Takes the consumers of `config`, which have no problems that validation misses.
+    /// Takes the consumers of `config`, and reads the passwords that are kept somewhere else.
     fn prepare<'a>(
         &'a self,
         config: &'a Config,
@@ -304,6 +334,7 @@ impl Engine for Accounts {
                 tokio::spawn(watch(Arc::downgrade(&self.shared)));
             }
             let next: Box<dyn Staged> = Box::new(Next {
+                passwords: read_passwords(&config.consumers, &self.shared.base).await?,
                 periods: self.restore(&config.consumers, SystemTime::now()).await,
                 shared: self.shared.clone(),
                 consumers: config.consumers.clone(),
@@ -313,12 +344,60 @@ impl Engine for Accounts {
     }
 }
 
+/// Reads the passwords of `consumers` that are known themselves, from files relative to `base` if
+/// they are in some.
+async fn read_passwords(
+    consumers: &BTreeMap<Name, Consumer>,
+    base: &Path,
+) -> Result<BTreeMap<Name, Arc<str>>, Vec<Issue>> {
+    let secrets = consumers.iter().filter_map(|(name, consumer)| {
+        let secret = consumer.password.clone()?;
+        Some((name.clone(), secret))
+    });
+    let (secrets, base): (Vec<_>, _) = (secrets.collect(), base.to_owned());
+    let reading = tokio::task::spawn_blocking(move || {
+        let read = |(name, secret): (Name, Secret)| {
+            let text = secret.read(&base);
+            (name, text)
+        };
+        secrets.into_iter().map(read).collect::<Vec<_>>()
+    });
+    let read = reading.await.map_err(|error| {
+        let problem = format!("cannot read the passwords: {error}");
+        vec![Issue::new("consumers", problem)]
+    })?;
+    let (mut passwords, mut issues) = (BTreeMap::new(), Vec::new());
+    let mut owners: HashMap<Arc<str>, Name> = HashMap::new();
+    for (name, text) in read {
+        let checked = text.and_then(|text| {
+            let text: Arc<str> = text.into();
+            match owners.insert(text.clone(), name.clone()) {
+                Some(owner) => Err(format!("also that of consumer \"{owner}\"")),
+                None => Ok(text),
+            }
+        });
+        match checked {
+            Ok(text) => drop(passwords.insert(name, text)),
+            Err(problem) => {
+                issues.push(Issue::new(format!("consumers.{name}.password"), problem));
+            }
+        }
+    }
+    if issues.is_empty() {
+        Ok(passwords)
+    } else {
+        Err(issues)
+    }
+}
+
 /// The consumers of the next configuration.
 struct Next {
     /// Where they go.
     shared: Arc<Shared>,
     /// The consumers.
     consumers: BTreeMap<Name, Consumer>,
+    /// The passwords that are known.
+    passwords: BTreeMap<Name, Arc<str>>,
     /// The periods of those that start to count from another moment.
     periods: HashMap<Name, Period>,
 }
@@ -329,13 +408,20 @@ impl Staged for Next {
     fn commit(self: Box<Self>) {
         let now = SystemTime::now();
         let running = self.shared.index.load_full();
-        let mut next = Index::default();
+        let (mut next, mut known) = (Index::default(), Vec::new());
         for (name, consumer) in &self.consumers {
             let account = match running.by_name.get(name) {
                 Some(account) => account.clone(),
                 None => Arc::new(Account::new(name.clone(), self.shared.ledger.clone())),
             };
-            account.update(consumer, self.periods.get(name).copied(), now);
+            let password = self.passwords.get(name).cloned();
+            let period = self.periods.get(name).copied();
+            account.update(consumer, password.clone(), period, now);
+            known.extend(password.map(|password| Known {
+                account: account.clone(),
+                password,
+                uuid: consumer.uuid,
+            }));
             for key in &consumer.api_keys {
                 next.by_key.insert(*key.bytes(), account.clone());
             }
@@ -346,6 +432,7 @@ impl Staged for Next {
                 account.close();
             }
         }
+        next.known = Arc::new(known);
         self.shared.index.store(Arc::new(next));
     }
 }
@@ -411,7 +498,7 @@ mod tests {
     /// has them.
     #[tokio::test]
     async fn lets_consumers_in() {
-        let accounts = Accounts::new();
+        let accounts = Accounts::new("");
         let alice = format!(
             "[consumers.alice]\npassword_hash = \"{}\"\napi_keys = [\"{TEST_KEY}\"]\n",
             hash("secret")
@@ -452,11 +539,64 @@ mod tests {
         );
     }
 
+    /// Passwords can be known themselves, wherever they are kept: they let consumers in as those
+    /// with a hash do, and everybody who asks learns them. Those that are missing or the same are
+    /// refused.
+    #[tokio::test]
+    async fn knows_passwords() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bob"), "b-secret\n").unwrap();
+        let accounts = Accounts::new(dir.path());
+        let uuid = "0b31381d-6324-4d53-ad4f-8cda48b30811";
+        let text = format!(
+            "[consumers.alice]\npassword = \"a-secret\"\nuuid = \"{uuid}\"\n\
+             [consumers.bob]\npassword = {{ file = \"bob\" }}\n\
+             [consumers.carol]\npassword_hash = \"{}\"\n",
+            hash("secret")
+        );
+        apply(&accounts, &text).await;
+        let known = accounts.known();
+        let told = known.iter().map(|known| {
+            let uuid = known.uuid.map(|uuid| uuid.to_string());
+            (known.account.name().as_str(), &*known.password, uuid)
+        });
+        assert_eq!(
+            told.collect::<Vec<_>>(),
+            [
+                ("alice", "a-secret", Some(uuid.to_owned())),
+                ("bob", "b-secret", None)
+            ]
+        );
+        assert!(Arc::ptr_eq(&known, &accounts.known()));
+        for (user, password) in [("alice", "a-secret"), ("bob", "b-secret")] {
+            let signed_in = accounts.sign_in(user, password.as_bytes(), HERE).await;
+            assert_eq!(name(signed_in), Ok(user.to_owned()));
+            let wrong = accounts.sign_in(user, b"secret", HERE).await;
+            assert_eq!(name(wrong), Err(Refusal::WrongPassword));
+        }
+
+        let text = "[consumers.alice]\npassword = \"b-secret\"\n\
+                    [consumers.bob]\npassword = { file = \"bob\" }\n\
+                    [consumers.carol]\npassword = { file = \"carol\" }\n";
+        let config = Config::from_toml(&format!("version = 1\n{text}")).unwrap();
+        let Err(issues) = accounts.prepare(&config).await else {
+            panic!("no issues");
+        };
+        let told: Vec<String> = issues.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            told[0],
+            "consumers.bob.password: also that of consumer \"alice\""
+        );
+        assert!(told[1].starts_with("consumers.carol.password: cannot read "));
+        // Nothing has changed.
+        assert_eq!(accounts.known().len(), 2);
+    }
+
     /// Consumers that are turned off or have expired are not let in, whatever they show, and
     /// their sessions end; those that stay keep theirs.
     #[tokio::test]
     async fn ends_sessions_of_consumers_that_leave() {
-        let accounts = Accounts::new();
+        let accounts = Accounts::new("");
         let consumer = |name: &str, more: &str| {
             format!(
                 "[consumers.{name}]\npassword_hash = \"{}\"\n{more}\n",
@@ -509,7 +649,7 @@ mod tests {
     /// those that are open.
     #[tokio::test]
     async fn keeps_consumers_to_their_limits() {
-        let accounts = Accounts::new();
+        let accounts = Accounts::new("");
         apply(
             &accounts,
             "[consumers.a]\nlimits = { connections = 2 }\nquota = { traffic = \"1000B\" }\n",
@@ -555,7 +695,7 @@ mod tests {
     /// but consumers whose password has been right before still come in.
     #[tokio::test]
     async fn stops_guesses() {
-        let accounts = Accounts::new();
+        let accounts = Accounts::new("");
         let text = ["alice", "bob"].map(|name| {
             format!(
                 "[consumers.{name}]\npassword_hash = \"{}\"\n",
@@ -589,7 +729,7 @@ mod tests {
     /// The accounts are looked at while they are in use, and forgotten with the last clone.
     #[tokio::test(start_paused = true)]
     async fn looks_at_the_accounts() {
-        let accounts = Accounts::new();
+        let accounts = Accounts::new("");
         apply(
             &accounts,
             "[consumers.a]\nquota = { traffic = \"10B\", per = \"day\" }\n",
@@ -736,7 +876,7 @@ mod tests {
         let quota = |per: &str| {
             format!("[consumers.a]\nquota = {{ traffic = \"1000B\", per = \"{per}\" }}\n")
         };
-        let accounts = Accounts::with_store(store.clone());
+        let accounts = Accounts::with_store("", store.clone());
         apply(&accounts, &quota("total")).await;
         let account = accounts.find("a").unwrap();
         let session = account.open(&web()).unwrap();
@@ -758,7 +898,7 @@ mod tests {
         // What was not saved is lost.
         assert_eq!(session.count(Direction::Down, 1), Pass::On);
         assert_eq!(account.used(), 601);
-        let accounts = Accounts::with_store(store.clone());
+        let accounts = Accounts::with_store("", store.clone());
         apply(&accounts, &quota("total")).await;
         let account = accounts.find("a").unwrap();
         assert_eq!(account.used(), 600);
@@ -782,7 +922,7 @@ mod tests {
         assert_eq!(account.used(), 0);
         assert_eq!(session.count(Direction::Down, 5), Pass::On);
         accounts.save().await;
-        let accounts = Accounts::with_store(store.clone());
+        let accounts = Accounts::with_store("", store.clone());
         apply(&accounts, &quota("total")).await;
         assert_eq!(accounts.find("a").unwrap().used(), 5);
     }
@@ -792,7 +932,7 @@ mod tests {
     #[tokio::test]
     async fn remembers_consumers_that_come_back() {
         let store = Memory::default();
-        let accounts = Accounts::with_store(store.clone());
+        let accounts = Accounts::with_store("", store.clone());
         apply(&accounts, "[consumers.a]\n").await;
         let gone = accounts.find("a").unwrap();
         gone.counter(&web()).add(Direction::Up, 3);
@@ -818,7 +958,7 @@ mod tests {
     async fn goes_on_without_the_store() {
         let store = Memory::default();
         store.set_state(true, false);
-        let accounts = Accounts::with_store(store.clone());
+        let accounts = Accounts::with_store("", store.clone());
         apply(&accounts, "[consumers.a]\n").await;
         let account = accounts.find("a").unwrap();
         let counter = account.counter(&web());
@@ -844,7 +984,7 @@ mod tests {
     /// The report tells how each consumer is doing.
     #[tokio::test]
     async fn reports_the_consumers() {
-        let accounts = Accounts::new();
+        let accounts = Accounts::new("");
         let text = r#"
             [consumers.fine]
             limits = { connections = 2 }
@@ -898,7 +1038,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn saves_every_minute() {
         let store = Memory::default();
-        let accounts = Accounts::with_store(store.clone());
+        let accounts = Accounts::with_store("", store.clone());
         let counter = accounts.strangers(&web());
         tokio::spawn(accounts.run());
         for minute in 1..=2 {

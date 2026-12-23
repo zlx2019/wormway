@@ -116,7 +116,7 @@ async fn start(memory: &Memory, app: SocketAddr, tcp: SocketAddr, udp: SocketAdd
         api_keys = ["{KEY}"]
         "#
     );
-    let accounts = Accounts::with_store(memory.clone());
+    let accounts = Accounts::with_store("", memory.clone());
     start_counting(&text, Certificates::new(Path::new(".")), accounts, None).await
 }
 
