@@ -169,6 +169,11 @@ async fn passes_connections_on() {
     }
 
     let client = Arc::new(place.sign_in("alice").await);
+    // More streams than a visitor of the web server may have, which have nothing to say yet.
+    let mut silent = Vec::new();
+    for _ in 0..200 {
+        silent.push(client.open(b"\x44").await);
+    }
     let much: Arc<[u8]> = (0..1_000_000).map(|at| (at % 251) as u8).collect();
     let mut exchanges = JoinSet::new();
     for _ in 0..20 {
@@ -496,6 +501,19 @@ async fn drains() {
         .change(protocol, &format!("{protocol}\nmax_connections = 9"))
         .await;
     let changed = Instant::now();
+    // Visitors hear that there is no use in asking here any longer.
+    let asks = || {
+        Request::get("https://site.test/")
+            .body(())
+            .expect("a request")
+    };
+    let told = async {
+        // One that is sent in the same moment gets no answer.
+        let ask = || tokio::time::timeout(MOMENT, idle.send(asks(), Bytes::new()));
+        while !matches!(ask().await, Ok(Err(_))) {}
+    };
+    let told = tokio::time::timeout(Duration::from_secs(1), told).await;
+    told.expect("in time");
     place.sign_in("alice").await;
     datagrams
         .ask(1, &mirror.to_string(), mirror, b"hello")

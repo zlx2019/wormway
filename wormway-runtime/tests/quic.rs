@@ -368,7 +368,7 @@ async fn says_farewell() {
 }
 
 /// Once many clients are about to connect that may not be where they say, others have to show that
-/// they are.
+/// they are. Those that have connected do not count.
 #[tokio::test]
 async fn asks_a_crowd_for_proof() {
     /// As many as get in without.
@@ -378,6 +378,9 @@ async fn asks_a_crowd_for_proof() {
     const KINDS: [(u8, bool); 2] = [(0xc0, false), (0xf0, true)];
 
     let (_server, address) = start("127.0.0.1:0", "").await;
+    for _ in 0..CROWD {
+        drop(soon(connect(address, "")).await.unwrap());
+    }
     let (mut clients, mut buffer) = (Vec::new(), [0; 2000]);
     for number in 0..=CROWD {
         let [begins, goes_on] = soon(beginning()).await;

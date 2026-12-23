@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::{Buf, Bytes};
 use h3::client::SendRequest;
 use h3::error::StreamError;
-use http::{Request, Response};
+use http::{HeaderMap, Request, Response};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, ConnectionError, Endpoint};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -57,6 +57,17 @@ impl Visitor {
         request: Request<()>,
         body: Bytes,
     ) -> Result<(Response<()>, Vec<u8>), StreamError> {
+        let answered = self.send_for_trailers(request, body).await;
+        answered.map(|(response, answer, _)| (response, answer))
+    }
+
+    /// Sends `request` with this `body`, and returns the answer with its own, and with what comes
+    /// behind that.
+    pub async fn send_for_trailers(
+        &self,
+        request: Request<()>,
+        body: Bytes,
+    ) -> Result<(Response<()>, Vec<u8>, Option<HeaderMap>), StreamError> {
         let exchange = async {
             let mut stream = self.requests.clone().send_request(request).await?;
             if !body.is_empty() {
@@ -68,7 +79,7 @@ impl Visitor {
             while let Some(mut data) = stream.recv_data().await? {
                 answer.extend_from_slice(&data.copy_to_bytes(data.remaining()));
             }
-            Ok((response, answer))
+            Ok((response, answer, stream.recv_trailers().await?))
         };
         tokio::time::timeout(LIMIT, exchange)
             .await
@@ -118,7 +129,8 @@ impl Visitor {
     /// Opens a stream that starts with `bytes`.
     #[allow(dead_code, reason = "not every test asks for something")]
     pub async fn open(&self, bytes: &[u8]) -> Stream {
-        let (send, receive) = self.connection.open_bi().await.expect("a stream");
+        let opened = tokio::time::timeout(LIMIT, self.connection.open_bi()).await;
+        let (send, receive) = opened.expect("in time").expect("a stream");
         let mut stream = Stream::new(send, receive);
         stream.write_all(bytes).await.expect("send");
         stream

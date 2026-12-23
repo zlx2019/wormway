@@ -21,7 +21,7 @@ use axum::routing::get;
 use bytes::Bytes;
 use http::Request;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::RootCertStore;
 use wormway_protocols::trojan::hash;
@@ -341,6 +341,48 @@ async fn answers_visitors_over_quic() {
             (&"127.0.0.1".into(), &port.into())
         );
     }
+}
+
+/// Starts an upstream for HTTP/2 without TLS that answers every request with `body`, and with a
+/// trailer behind that.
+async fn with_trailers() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("local address");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let connection = h2::server::handshake(stream).await;
+                let mut connection = connection.expect("handshake");
+                while let Some(Ok((_, mut respond))) = connection.accept().await {
+                    let response = http::Response::new(());
+                    let mut send = respond.send_response(response, false).expect("send");
+                    send.send_data("body".into(), false).expect("send");
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("grpc-status", "0".parse().expect("a value"));
+                    send.send_trailers(trailers).expect("send");
+                }
+            });
+        }
+    });
+    address
+}
+
+/// What comes behind the body of an answer gets to visitors over QUIC as well, as clients of gRPC
+/// need it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_trailers_over_quic() {
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let place = Place::new(dir.path(), &file).await;
+    let (first, _) = place.text.split_once("targets = ").expect("targets");
+    let upstream = with_trailers().await;
+    let text = format!("{first}targets = [\"{upstream}\"]\nprotocol = \"h2c\"\n");
+    place.server.apply(parse(&text)).await.expect("apply");
+    let visitor = place.visit().await;
+    let answered = visitor.send_for_trailers(request("GET", "/"), Bytes::new());
+    let (response, body, trailers) = answered.await.expect("an answer");
+    assert_eq!((response.status().as_u16(), &body[..]), (200, &b"body"[..]));
+    assert_eq!(trailers.expect("trailers")["grpc-status"], "0");
 }
 
 /// Visitors over QUIC notice nothing when the web server changes, and get answers without any pages

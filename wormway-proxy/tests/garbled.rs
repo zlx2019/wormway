@@ -283,6 +283,8 @@ async fn puts_up_with_any_client_over_quic() {
             // A header is the first that an answer has.
             let answer = say(Stream::new(send, receive), &request).await;
             answered += usize::from(answer.starts_with(&[1]));
+            // Few web servers send frames that mean nothing.
+            assert!(!answer.windows(6).any(|part| part == b"grease"));
         }
     }
     assert!(answered > 50, "{answered}");
