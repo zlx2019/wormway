@@ -1,5 +1,6 @@
 //! Authentication of routes: the credentials of consumers in API keys, JWTs and Basic
-//! authentication, checked against the consumers and the JWT settings of the configuration.
+//! authentication, checked against the consumers and the JWT settings of the configuration, the
+//! certificates that listeners checked, and the word of an authentication service.
 //!
 //! bcrypt takes milliseconds of CPU on purpose, so Basic passwords are checked on the blocking
 //! pool, at most one per CPU core at once, and credentials that it accepted are taken for five
@@ -13,18 +14,22 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
 use http::header::AUTHORIZATION;
 use http::{HeaderName, HeaderValue};
 use jsonwebtoken::errors::{ErrorKind, Result as JwtResult};
 use jsonwebtoken::{Algorithm, AlgorithmFamily, DecodingKey, Validation};
-use pingora::http::RequestHeader;
+use pingora::Error;
+use pingora::http::{CasedHeaderName, RequestHeader, ResponseHeader};
 use quick_cache::sync::Cache;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use wormway_core::config::{Config, Issue, Jwt, JwtAlgorithm, Name, RouteAuth};
 
+use crate::forward_auth::ForwardAuth;
 use crate::headers::random;
+use crate::template::Facts;
 
 /// How long Basic credentials that bcrypt accepted are taken without checking them again.
 const ACCEPTED_FOR: Duration = Duration::from_secs(5 * 60);
@@ -282,12 +287,16 @@ impl JwtCheck {
             Some(Value::Number(number)) if number.is_i64() || number.is_u64() => number.to_string(),
             _ => return Err("token without its consumer claim"),
         };
-        // The consumer goes to the upstream in a header.
-        if consumer.is_empty() || HeaderValue::from_str(&consumer).is_err() {
+        if !fits_header(&consumer) {
             return Err("token with a consumer that cannot be a header value");
         }
         Ok(consumer)
     }
+}
+
+/// Whether `consumer` can go to the upstream in a header, and says something there.
+fn fits_header(consumer: &str) -> bool {
+    !consumer.is_empty() && HeaderValue::from_bytes(consumer.as_bytes()).is_ok()
 }
 
 /// Returns the algorithm of jsonwebtoken that `algorithm` names.
@@ -361,6 +370,28 @@ fn refusal(kind: &ErrorKind) -> &'static str {
     }
 }
 
+/// What lets a request pass, and what goes with it.
+#[derive(Default)]
+pub(crate) struct Grant {
+    /// The consumer that the request comes from. Only an authentication service may leave it
+    /// out.
+    pub(crate) consumer: Option<String>,
+    /// Headers of the authentication service for the upstream of the route.
+    pub(crate) headers: Vec<(CasedHeaderName, HeaderValue)>,
+    /// Cookies of the authentication service for the client.
+    pub(crate) cookies: Vec<HeaderValue>,
+}
+
+/// Why a request may not pass.
+pub(crate) enum Refusal {
+    /// It shows no credentials that the route takes, or wrong ones, with why.
+    Credentials(&'static str),
+    /// The authentication service has this answer for the client.
+    Answered(Box<(ResponseHeader, Bytes)>),
+    /// The authentication service gave no verdict.
+    Unanswered(Box<Error>),
+}
+
 /// The authentication of a route, ready to check requests.
 pub(crate) struct Authentication {
     /// The consumers and the JWT settings of the configuration.
@@ -371,19 +402,26 @@ pub(crate) struct Authentication {
     jwt: Option<Arc<JwtCheck>>,
     /// Whether the route takes Basic authentication.
     basic: bool,
+    /// Whether the route takes the certificates of clients.
+    certificate: bool,
+    /// The service that decides on requests without credentials, if there is one.
+    pub(crate) forward: Option<ForwardAuth>,
     /// The consumers that may pass, unless all may.
     allowed: Option<HashSet<String>>,
-    /// The `WWW-Authenticate` values of 401 answers: one for each way the route takes.
+    /// The `WWW-Authenticate` values of 401 answers: one for each way the route takes that
+    /// HTTP knows a challenge for, which it does not for certificates.
     pub(crate) challenges: Vec<HeaderValue>,
 }
 
 impl Authentication {
-    /// Compiles `auth`, the authentication of route `name`, with `consumers`. The route passed
-    /// validation, so this fails only if the validation rules miss a case.
+    /// Compiles `auth`, the authentication of route `name`, with `consumers` and `forward`, the
+    /// authentication service it names. The route passed validation, so this fails only if the
+    /// validation rules miss a case.
     pub(crate) fn new(
         name: &Name,
         auth: &RouteAuth,
         consumers: &Arc<Consumers>,
+        forward: Option<ForwardAuth>,
     ) -> Result<Self, Issue> {
         let at = |field: &str| format!("routes.{name}.auth{field}");
         let jwt = match &auth.jwt {
@@ -423,38 +461,73 @@ impl Authentication {
             api_key,
             jwt,
             basic: auth.basic(),
+            certificate: auth.certificate(),
+            forward,
             allowed: (!auth.consumers.is_empty()).then(|| auth.consumers.iter().cloned().collect()),
             challenges,
         })
     }
 
-    /// Checks the credentials of `request`: of the ways that the route takes, the first that
-    /// the request carries decides, in this order: an API key, a JWT, then Basic
-    /// authentication. Returns the consumer, or why the request has none.
-    pub(crate) async fn check(&self, request: &RequestHeader) -> Result<String, &'static str> {
+    /// Checks `request`, about which Wormway knows `facts`: of the ways that the route takes,
+    /// the first that the request carries decides, in this order: an API key, a JWT, Basic
+    /// authentication, then a certificate. The authentication service decides on requests
+    /// without any.
+    pub(crate) async fn check(
+        &self,
+        request: &RequestHeader,
+        facts: &Facts<'_>,
+    ) -> Result<Grant, Refusal> {
+        let consumer = match self.credentials(request, facts).await {
+            Some(consumer) => consumer.map_err(Refusal::Credentials)?,
+            None => {
+                return match &self.forward {
+                    Some(service) => service.ask(request, facts).await,
+                    None => Err(Refusal::Credentials("no credentials")),
+                };
+            }
+        };
+        Ok(Grant {
+            consumer: Some(consumer),
+            ..Grant::default()
+        })
+    }
+
+    /// Returns the consumer of the credentials that `request` carries, or why they do not
+    /// count; `None` without credentials that the route takes.
+    async fn credentials(
+        &self,
+        request: &RequestHeader,
+        facts: &Facts<'_>,
+    ) -> Option<Result<String, &'static str>> {
         if let Some(header) = &self.api_key
             && let Some(key) = request.headers.get(header)
         {
-            return self.consumers.api_key(key.as_bytes());
+            return Some(self.consumers.api_key(key.as_bytes()));
         }
         if let Some(jwt) = &self.jwt
             && let Some(token) = authorization(request, "Bearer")
         {
-            return jwt.consumer(token);
+            return Some(jwt.consumer(token));
         }
         if self.basic
             && let Some(credentials) = authorization(request, "Basic")
         {
-            return self.consumers.basic(credentials).await;
+            return Some(self.consumers.basic(credentials).await);
         }
-        Err("no credentials")
+        let identity = facts.identity.filter(|_| self.certificate)?;
+        Some(if fits_header(&identity.name) {
+            Ok(identity.name.clone())
+        } else {
+            Err("certificate without a name that can be a header value")
+        })
     }
 
-    /// Whether `consumer` may use the route.
-    pub(crate) fn allows(&self, consumer: &str) -> bool {
+    /// Whether `consumer`, or a request that the authentication service lets pass without one,
+    /// may use the route.
+    pub(crate) fn allows(&self, consumer: Option<&str>) -> bool {
         self.allowed
             .as_ref()
-            .is_none_or(|allowed| allowed.contains(consumer))
+            .is_none_or(|allowed| consumer.is_some_and(|consumer| allowed.contains(consumer)))
     }
 }
 
@@ -473,8 +546,11 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use jsonwebtoken::{EncodingKey, Header};
     use serde_json::json;
+    use wormway_tls::ClientIdentity;
 
     use super::*;
+    use crate::client::Client;
+    use crate::headers::RequestId;
 
     /// The SHA-256 of `test`.
     const TEST_KEY: &str =
@@ -499,7 +575,7 @@ mod tests {
     fn authentication(text: &str, consumers: &Arc<Consumers>) -> Authentication {
         let config = parse(text);
         let auth = config.routes["api"].auth.as_ref().unwrap();
-        Authentication::new(&"api".parse().unwrap(), auth, consumers).unwrap()
+        Authentication::new(&"api".parse().unwrap(), auth, consumers, None).unwrap()
     }
 
     /// Checks a request with `headers` against `auth`.
@@ -511,7 +587,29 @@ mod tests {
         for (name, value) in headers {
             request.append_header(name.to_string(), *value).unwrap();
         }
-        auth.check(&request).await
+        check_request(auth, &request, None).await
+    }
+
+    /// Checks `request`, sent by a client with the certificate of `identity`, against `auth`.
+    async fn check_request(
+        auth: &Authentication,
+        request: &RequestHeader,
+        identity: Option<&ClientIdentity>,
+    ) -> Result<String, &'static str> {
+        let facts = Facts {
+            client: &Client::default(),
+            identity,
+            tls: true,
+            id: &RequestId::new(),
+            consumer: None,
+            cookies: &[],
+            regexes: &[],
+        };
+        match auth.check(request, &facts).await {
+            Ok(grant) => Ok(grant.consumer.unwrap()),
+            Err(Refusal::Credentials(reason)) => Err(reason),
+            Err(_) => panic!("no authentication service was asked"),
+        }
     }
 
     /// The `Authorization` value of Basic credentials `user` and `password`.
@@ -741,6 +839,7 @@ mod tests {
             Err("token without its consumer claim")
         );
         assert_eq!(check(&with("sub", json!(42))), Ok("42".to_owned()));
+        assert_eq!(check(&with("sub", json!("张三"))), Ok("张三".to_owned()));
         for consumer in ["", "a\nb"] {
             let claims = with("sub", json!(consumer));
             let refused = Err("token with a consumer that cannot be a header value");
@@ -856,16 +955,64 @@ mod tests {
                 "Basic realm=\"wormway\", charset=\"UTF-8\"",
             ]
         );
-        assert!(all.allows("alice") && all.allows("auth0|42"));
-        assert!(!all.allows("bob") && !all.allows("Alice"));
+        assert!(all.allows(Some("alice")) && all.allows(Some("auth0|42")));
+        assert!(!all.allows(Some("bob")) && !all.allows(Some("Alice")) && !all.allows(None));
 
         let open = authentication(&format!("{route}auth = {{ api_key = true }}\n"), &consumers);
-        assert!(open.allows("anyone"));
+        assert!(open.allows(Some("anyone")) && open.allows(None));
         let challenges: Vec<&str> = open
             .challenges
             .iter()
             .map(|challenge| challenge.to_str().unwrap())
             .collect();
         assert_eq!(challenges, ["ApiKey header=\"X-API-Key\""]);
+    }
+
+    /// Certificates count on the routes that take them, once the request carries nothing else,
+    /// by the name in them; there is no challenge that asks for one.
+    #[tokio::test]
+    async fn takes_client_certificates() {
+        let consumers = consumers(
+            &format!("[consumers.alice]\napi_keys = [\"{TEST_KEY}\"]\n"),
+            Path::new("."),
+        )
+        .await;
+        let route = "[routes.api]\nrespond = { status = 204 }\n";
+        // Validation of the listeners needs none here.
+        let auth = authentication(
+            &format!("{route}auth = {{ certificate = true, api_key = true }}\n"),
+            &consumers,
+        );
+        let identity = |name: &str| ClientIdentity {
+            certificate: Vec::new(),
+            subject: String::new(),
+            name: name.to_owned(),
+            serial: String::new(),
+            fingerprint: String::new(),
+        };
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        let bob = identity("bob");
+        let ok = |name: &str| Ok(name.to_owned());
+        assert_eq!(check_request(&auth, &request, Some(&bob)).await, ok("bob"));
+        let unnamed = check_request(&auth, &request, Some(&identity(""))).await;
+        let refused = "certificate without a name that can be a header value";
+        assert_eq!(unnamed, Err(refused));
+        let none = check_request(&auth, &request, None).await;
+        assert_eq!(none, Err("no credentials"));
+        request.insert_header("X-API-Key", "test").unwrap();
+        assert_eq!(
+            check_request(&auth, &request, Some(&bob)).await,
+            ok("alice")
+        );
+
+        let keys = authentication(&format!("{route}auth = {{ api_key = true }}\n"), &consumers);
+        let request = RequestHeader::build("GET", b"/", None).unwrap();
+        let ignored = check_request(&keys, &request, Some(&bob)).await;
+        assert_eq!(ignored, Err("no credentials"));
+        let certificates = authentication(
+            &format!("{route}auth = {{ certificate = true }}\n"),
+            &consumers,
+        );
+        assert!(certificates.challenges.is_empty());
     }
 }

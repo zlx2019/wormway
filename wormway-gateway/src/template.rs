@@ -4,11 +4,14 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use http::HeaderValue;
 use pingora::http::RequestHeader;
 use regex::bytes::Captures;
-use wormway_core::config::{Part, Placeholder, Rewrite, Template, TextRegex};
+use wormway_core::config::{CertField, Part, Placeholder, Rewrite, Template, TextRegex};
 use wormway_core::routing::{encode_path, normalize_path, raw_param, rewrite_path};
+use wormway_tls::ClientIdentity;
 
 use crate::client::Client;
 use crate::headers::RequestId;
@@ -19,12 +22,16 @@ use crate::request;
 pub(crate) struct Facts<'a> {
     /// Who sent it.
     pub(crate) client: &'a Client,
+    /// The certificate that the client showed the listener, if any.
+    pub(crate) identity: Option<&'a ClientIdentity>,
     /// Whether the listener has TLS.
     pub(crate) tls: bool,
     /// Its ID.
     pub(crate) id: &'a RequestId,
     /// The consumer that the authentication of the route found.
     pub(crate) consumer: Option<&'a str>,
+    /// Cookies that the authentication service of the route set, for the client.
+    pub(crate) cookies: &'a [HeaderValue],
     /// The regular expressions among the path conditions of its route.
     pub(crate) regexes: &'a [TextRegex],
 }
@@ -100,6 +107,19 @@ impl Facts<'_> {
             Placeholder::ClientIp => Some(self.client.ip?.to_string().into_bytes().into()),
             Placeholder::RequestId => text(self.id.as_str()),
             Placeholder::Consumer => text(self.consumer?),
+            Placeholder::ClientCert(field) => {
+                let identity = self.identity?;
+                match field {
+                    CertField::Whole => {
+                        let encoded = BASE64.encode(&identity.certificate);
+                        Some(format!(":{encoded}:").into_bytes().into())
+                    }
+                    CertField::Subject => text(&identity.subject),
+                    CertField::Name => text(&identity.name),
+                    CertField::Serial => text(&identity.serial),
+                    CertField::Fingerprint => text(&identity.fingerprint),
+                }
+            }
             Placeholder::Header(name) => {
                 Some(request.headers.get(name.as_str())?.as_bytes().into())
             }
@@ -229,11 +249,20 @@ mod tests {
             ip: Some("192.0.2.1".parse().unwrap()),
             ..Client::default()
         };
+        let identity = ClientIdentity {
+            certificate: b"certificate".to_vec(),
+            subject: "CN=laptop, O=Acme Inc".to_owned(),
+            name: "laptop".to_owned(),
+            serial: "0abc".to_owned(),
+            fingerprint: "00ff".to_owned(),
+        };
         test(&Facts {
             client: &client,
+            identity: Some(&identity),
             tls: true,
             id: &RequestId::new(),
             consumer: Some("alice"),
+            cookies: &[],
             regexes: &regexes,
         })
     }
@@ -260,6 +289,15 @@ mod tests {
             ("{header.x-tenant}|{header.X-None}", "acme inc|"),
             ("{cookie.session}{cookie.none}", "xyz"),
             ("{query.y}|{query.z}", "a%20b|"),
+            ("{client_cert}", ":Y2VydGlmaWNhdGU=:"),
+            (
+                "{client_cert.subject}|{client_cert.name}",
+                "CN=laptop, O=Acme Inc|laptop",
+            ),
+            (
+                "{client_cert.serial}|{client_cert.fingerprint}",
+                "0abc|00ff",
+            ),
             ("{{host} {}", "{host} {}"),
         ] {
             assert_eq!(fill(template, target, &[]), expected, "{template}");

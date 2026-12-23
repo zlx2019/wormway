@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustls::crypto::CryptoProvider;
+use rustls::server::danger::ClientCertVerifier;
 use tracing::{info, warn};
-use wormway_core::config::{Certificate, Config, Issue, Name};
+use wormway_core::config::{Certificate, Config, Issue, ListenerTls, Name};
 use wormway_runtime::{BoxFuture, Engine, Staged};
 use x509_parser::time::ASN1Time;
 
-use crate::load::{Loaded, load};
+use crate::client_auth::verifier;
+use crate::load::{Loaded, load, load_authorities};
 use crate::provider;
 use crate::publish::{ConfigCertificates, Published};
 use crate::resolve::TlsSnapshot;
@@ -43,16 +45,27 @@ impl Engine for Loader {
         Box::pin(async move {
             let base = self.base.clone();
             let settings = config.certificates.clone();
+            let listeners = ConfigCertificates::tls_listeners(&config.listeners);
             // Reading files and parsing keys block, so they run on the blocking pool.
-            let files =
-                tokio::task::spawn_blocking(move || load_all(&provider(), &base, &settings))
-                    .await
-                    .map_err(|error| {
-                        vec![Issue::new(
-                            "certificates",
-                            format!("loading stopped: {error}"),
-                        )]
-                    })??;
+            let loaded = tokio::task::spawn_blocking(move || {
+                let files = load_all(&provider(), &base, &settings);
+                let verifiers = load_verifiers(&base, &listeners);
+                (files, verifiers, listeners)
+            });
+            let (files, verifiers, listeners) = loaded.await.map_err(|error| {
+                vec![Issue::new(
+                    "certificates",
+                    format!("loading stopped: {error}"),
+                )]
+            })?;
+            let (files, verifiers) = match (files, verifiers) {
+                (Ok(files), Ok(verifiers)) => (files, verifiers),
+                (files, verifiers) => {
+                    let mut issues = files.err().unwrap_or_default();
+                    issues.extend(verifiers.err().unwrap_or_default());
+                    return Err(issues);
+                }
+            };
             let acme = config
                 .certificates
                 .iter()
@@ -62,7 +75,8 @@ impl Engine for Loader {
             let next = ConfigCertificates {
                 files,
                 acme,
-                listeners: ConfigCertificates::tls_listeners(&config.listeners),
+                listeners,
+                verifiers,
             };
             let staged: Box<dyn Staged> = Box::new(Publish {
                 target: self.published.clone(),
@@ -96,6 +110,37 @@ fn load_all(
     }
     if issues.is_empty() {
         Ok(loaded)
+    } else {
+        Err(issues)
+    }
+}
+
+/// Reads the authorities that the client certificates of `listeners` must come from, for those
+/// that ask for them, relative to `base`; the problems of all of them come back together.
+fn load_verifiers(
+    base: &Path,
+    listeners: &BTreeMap<Name, ListenerTls>,
+) -> Result<BTreeMap<Name, Arc<dyn ClientCertVerifier>>, Vec<Issue>> {
+    let mut verifiers = BTreeMap::new();
+    let mut issues = Vec::new();
+    for (name, tls) in listeners {
+        let Some(client_auth) = &tls.client_auth else {
+            continue;
+        };
+        let loaded = load_authorities(&base.join(&client_auth.ca))
+            .and_then(|authorities| verifier(&authorities, client_auth.optional()));
+        match loaded {
+            Ok(verifier) => {
+                verifiers.insert(name.clone(), verifier);
+            }
+            Err(problem) => {
+                let at = format!("listeners.{name}.tls.client_auth.ca");
+                issues.push(Issue::new(at, problem));
+            }
+        }
+    }
+    if issues.is_empty() {
+        Ok(verifiers)
     } else {
         Err(issues)
     }

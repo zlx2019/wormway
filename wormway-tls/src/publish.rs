@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::ArcSwap;
+use rustls::server::danger::ClientCertVerifier;
 use wormway_core::config::{Listener, ListenerTls, Name};
 
 use crate::load::Loaded;
@@ -19,6 +20,8 @@ pub(crate) struct ConfigCertificates {
     pub(crate) acme: BTreeSet<Name>,
     /// The TLS settings of each TLS listener.
     pub(crate) listeners: BTreeMap<Name, ListenerTls>,
+    /// The checks of client certificates of the listeners that ask for them.
+    pub(crate) verifiers: BTreeMap<Name, Arc<dyn ClientCertVerifier>>,
 }
 
 impl ConfigCertificates {
@@ -87,7 +90,11 @@ impl Published {
                 certificates.insert(name.clone(), issued.clone());
             }
         }
-        let next = TlsSnapshot::new(certificates, &sources.config.listeners);
+        let next = TlsSnapshot::new(
+            certificates,
+            &sources.config.listeners,
+            sources.config.verifiers.clone(),
+        );
         self.snapshot.swap(Arc::new(next))
     }
 }
@@ -126,6 +133,7 @@ mod tests {
                 .map(|(name, _)| name.clone())
                 .collect(),
             listeners: ConfigCertificates::tls_listeners(&config.listeners),
+            verifiers: BTreeMap::new(),
         })
     }
 

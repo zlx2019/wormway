@@ -25,6 +25,10 @@ const MANAGED_HEADERS: [&str; 8] = [
     "upgrade",
 ];
 
+/// Why routes may not change those headers.
+const MANAGED_PROBLEM: &str =
+    "cannot be changed: it frames the message or belongs to the connection";
+
 /// Returns every rule violation in `config`.
 pub(super) fn errors(config: &Config) -> Vec<Issue> {
     let mut issues = Vec::new();
@@ -217,6 +221,14 @@ fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
                 "only for listeners without TLS, which agree on HTTP/2 during the handshake",
             ));
         }
+        if let Some(client_auth) = &tls.client_auth
+            && client_auth.ca.as_os_str().is_empty()
+        {
+            issues.push(Issue::new(
+                format!("listeners.{name}.tls.client_auth.ca"),
+                "must not be empty",
+            ));
+        }
         if tls.certificates.is_empty() {
             issues.push(Issue::new(
                 format!("listeners.{name}.tls.certificates"),
@@ -295,36 +307,90 @@ fn check_routes(config: &Config, issues: &mut Vec<Issue>) {
 }
 
 /// The authentication of the route takes credentials in at least one way, names existing JWT
-/// settings, and lets through consumers that can authenticate: without JWTs, only those of the
-/// configuration can.
+/// settings and an existing authentication service, asks for certificates that its listeners
+/// ask for, and lets through consumers that can authenticate: without others, only those of
+/// the configuration can.
 fn check_auth(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Issue>) {
     let Some(auth) = &route.auth else {
         return;
     };
     let at = format!("routes.{name}.auth");
-    if !auth.basic() && auth.api_key_header().is_none() && auth.jwt.is_none() {
+    if !auth.basic() && auth.api_key_header().is_none() && !auth.has_outside_consumers() {
         issues.push(Issue::new(
             &at,
-            "set at least one of basic, api_key and jwt",
+            "set at least one of basic, api_key, jwt, certificate and forward",
         ));
     }
-    match &auth.jwt {
-        Some(jwt) if !config.jwt.contains_key(jwt) => issues.push(Issue::new(
+    if let Some(jwt) = &auth.jwt
+        && !config.jwt.contains_key(jwt)
+    {
+        issues.push(Issue::new(
             format!("{at}.jwt"),
             format!("unknown jwt \"{jwt}\""),
-        )),
-        Some(_) => {}
-        None => {
-            for (i, consumer) in auth.consumers.iter().enumerate() {
-                if !config.consumers.contains_key(consumer.as_str()) {
-                    issues.push(Issue::new(
-                        format!("{at}.consumers[{i}]"),
-                        format!("unknown consumer \"{consumer}\""),
-                    ));
-                }
+        ));
+    }
+    if auth.certificate() {
+        let on_route =
+            |listener: &Name| route.listeners.is_empty() || route.listeners.contains(listener);
+        for (listener, settings) in &config.listeners {
+            let asks = settings
+                .tls
+                .as_ref()
+                .is_some_and(|tls| tls.client_auth.is_some());
+            if on_route(listener) && !asks {
+                issues.push(Issue::new(
+                    format!("{at}.certificate"),
+                    format!("listener \"{listener}\" does not ask for certificates: set its tls.client_auth, or leave it out of listeners"),
+                ));
             }
         }
     }
+    if let Some(forward) = &auth.forward {
+        let at = format!("{at}.forward");
+        if !config.upstreams.contains_key(&forward.upstream) {
+            issues.push(Issue::new(
+                format!("{at}.upstream"),
+                format!("unknown upstream \"{}\"", forward.upstream),
+            ));
+        }
+        if !is_request_path(&forward.path) {
+            issues.push(Issue::new(
+                format!("{at}.path"),
+                "must start with \"/\" and hold only visible ASCII characters other than \"#\"",
+            ));
+        }
+        if !auth.consumers.is_empty() && forward.consumer_header.is_none() {
+            issues.push(Issue::new(
+                format!("{at}.consumer_header"),
+                "needed by consumers: without it, the service tells no consumer that may pass",
+            ));
+        }
+        for (i, header) in forward.copy_headers.iter().enumerate() {
+            if is_managed(header) {
+                issues.push(Issue::new(
+                    format!("{at}.copy_headers[{i}]"),
+                    MANAGED_PROBLEM,
+                ));
+            }
+        }
+    }
+    if !auth.has_outside_consumers() {
+        for (i, consumer) in auth.consumers.iter().enumerate() {
+            if !config.consumers.contains_key(consumer.as_str()) {
+                issues.push(Issue::new(
+                    format!("{at}.consumers[{i}]"),
+                    format!("unknown consumer \"{consumer}\""),
+                ));
+            }
+        }
+    }
+}
+
+/// Whether header `name` frames a message or belongs to one connection.
+fn is_managed(name: &HeaderName) -> bool {
+    MANAGED_HEADERS
+        .iter()
+        .any(|managed| name.as_str().eq_ignore_ascii_case(managed))
 }
 
 /// The limits of the route let some requests through, and the body size limit comes with an
@@ -618,20 +684,15 @@ fn check_timeouts<const N: usize>(
 /// The rules leave alone the headers that frame the message or belong to the connection, and
 /// the placeholders in their values are sound.
 fn check_header_rules(at: &str, rules: &HeaderRules, route: &Route, issues: &mut Vec<Issue>) {
-    let managed = |name: &HeaderName| {
-        MANAGED_HEADERS
-            .iter()
-            .any(|managed| name.as_str().eq_ignore_ascii_case(managed))
-    };
-    let problem = "cannot be changed: it frames the message or belongs to the connection";
+    let problem = MANAGED_PROBLEM;
     for (i, name) in rules.remove.iter().enumerate() {
-        if managed(name) {
+        if is_managed(name) {
             issues.push(Issue::new(format!("{at}.remove[{i}]"), problem));
         }
     }
     for (name, replace) in &rules.replace {
         let at = format!("{at}.replace.{name}");
-        if managed(name) {
+        if is_managed(name) {
             issues.push(Issue::new(&at, problem));
         }
         let with = parse_template(replace.with.as_str());
@@ -646,7 +707,7 @@ fn check_header_rules(at: &str, rules: &HeaderRules, route: &Route, issues: &mut
     for (field, values) in [("set", &rules.set), ("add", &rules.add)] {
         for (name, value) in values {
             let at = format!("{at}.{field}.{name}");
-            if managed(name) {
+            if is_managed(name) {
                 issues.push(Issue::new(&at, problem));
             }
             check_template(&at, parse_template(value.as_str()), route, None, issues);
@@ -1739,8 +1800,62 @@ mod tests {
         assert_eq!(issues[0].message, "unknown jwt \"other\"");
         assert_eq!(
             issues[1].message,
-            "set at least one of basic, api_key and jwt"
+            "set at least one of basic, api_key, jwt, certificate and forward"
         );
         assert_eq!(issues[2].message, "unknown consumer \"bob\"");
+    }
+
+    /// Client certificates count only where every listener of the route asks for them, and an
+    /// authentication service is an upstream asked for a path; consumers may come from both.
+    #[test]
+    fn checks_outside_authentication() {
+        let config = parse(
+            r#"
+            version = 1
+            [listeners.web]
+            listen = ["127.0.0.1:80"]
+            protocol = "http"
+            [listeners.mutual]
+            listen = ["127.0.0.1:443"]
+            protocol = "http"
+            tls = { certificates = ["site"], client_auth = { ca = "clients.pem" } }
+            [listeners.nowhere]
+            listen = ["127.0.0.1:444"]
+            protocol = "http"
+            tls = { certificates = ["site"], client_auth = { ca = "" } }
+            [certificates.site]
+            cert = "a.crt"
+            key = "a.key"
+            [routes.everywhere]
+            respond = { status = 204 }
+            auth = { certificate = true }
+            [routes.fine]
+            listeners = ["mutual"]
+            respond = { status = 204 }
+            auth = { certificate = true, consumers = ["anyone"] }
+            [routes.sso]
+            respond = { status = 204 }
+            auth = { forward = { upstream = "login", path = "/auth", copy_headers = ["Remote-User"], consumer_header = "Remote-User" }, consumers = ["anyone"] }
+            [routes.odd]
+            respond = { status = 204 }
+            auth = { forward = { upstream = "none", path = "auth", copy_headers = ["Connection"] } }
+            [routes.unnamed]
+            respond = { status = 204 }
+            auth = { forward = { upstream = "login", path = "/auth" }, consumers = ["alice"] }
+            [upstreams.login]
+            targets = ["127.0.0.1:9091"]
+            "#,
+        );
+        assert_eq!(
+            paths(&errors(&config)),
+            [
+                "listeners.nowhere.tls.client_auth.ca",
+                "routes.everywhere.auth.certificate",
+                "routes.odd.auth.forward.upstream",
+                "routes.odd.auth.forward.path",
+                "routes.odd.auth.forward.copy_headers[0]",
+                "routes.unnamed.auth.forward.consumer_header",
+            ]
+        );
     }
 }

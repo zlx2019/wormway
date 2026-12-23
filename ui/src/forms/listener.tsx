@@ -73,6 +73,24 @@ export function ListenerForm() {
           ]}
           implied="default"
         />
+        <Section
+          path="tls.client_auth"
+          title={t("listeners.clientAuth")}
+          hint={t("listeners.clientAuthHint")}
+          initial={{ ca: "" }}
+        >
+          <TextSetting
+            path="tls.client_auth.ca"
+            label={t("listeners.clientCa")}
+            hint={t("listeners.clientCaHint")}
+            placeholder="certs/clients.pem"
+          />
+          <SwitchSetting
+            path="tls.client_auth.optional"
+            label={t("listeners.clientOptional")}
+            hint={t("listeners.clientOptionalHint")}
+          />
+        </Section>
       </Section>
       <Group title={t("listeners.proxies")} hint={t("listeners.proxiesHint")}>
         <LinesSetting

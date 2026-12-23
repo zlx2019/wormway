@@ -265,9 +265,23 @@ export const en = {
     jwtHint:
       "Tokens come in Authorization: Bearer and are checked with these settings.",
     noJwt: "No JWT",
+    certificate: "Client certificate",
+    certificateHint:
+      "The certificate that the client shows the listener, which has to ask for one. Its common name is the consumer.",
+    forward: "Authentication service",
+    forwardHint:
+      "Asks a service such as Authelia, Authentik or oauth2-proxy about every request without such credentials.",
+    forwardPath: "Path of the service",
+    forwardPathHint:
+      "What the service is asked for. A status of 2xx lets the request pass; any other answer goes to the client.",
+    copyHeaders: "Headers for the upstream",
+    copyHeadersHint:
+      "Headers of its answer to pass on, one per line. What clients send under these names is removed.",
+    consumerHeader: "Header with the consumer",
+    consumerHeaderHint: "Without it, requests pass without a consumer.",
     consumers: "Allowed consumers",
     consumersHint:
-      "One per line; every consumer when empty. With JWTs, names that tokens carry count too.",
+      "One per line; every consumer when empty. Names from tokens, client certificates and the authentication service count too.",
     rateLimit: "Rate limit",
     rateLimitHint: "More requests than this per period get 429.",
     requests: "Requests",
@@ -385,6 +399,14 @@ export const en = {
     unknownSniHint: "For host names that no certificate covers.",
     sniDefault: "Present the first certificate",
     sniReject: "Refuse the handshake",
+    clientAuth: "Client certificates",
+    clientAuthHint:
+      "Asks clients for a certificate too (mutual TLS); every connection takes a full handshake then.",
+    clientCa: "Certificate authorities",
+    clientCaHint:
+      "PEM file with the authorities that client certificates must come from, relative to the configuration file.",
+    clientOptional: "Let clients without a certificate in",
+    clientOptionalHint: "Routes can still ask for one under authentication.",
     keepalive: "Keep-alive time limit",
     keepaliveHint:
       "How long an idle connection stays open; 0s closes it after each request.",

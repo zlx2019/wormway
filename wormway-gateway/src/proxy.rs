@@ -1,6 +1,7 @@
 //! The Pingora application of an HTTP listener: finds the route of each request, then forwards
 //! the request to the upstream of the route or answers it, with the changes the route asks for.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
@@ -18,9 +19,10 @@ use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorSource, ErrorType, HTTPStatus, RetryType};
 use wormway_core::config::{HashKey, Name, RateLimitKey};
 use wormway_core::routing::{self, Request};
-use wormway_tls::Challenges;
+use wormway_tls::{Challenges, ClientIdentity};
 
 use crate::access_log::{AccessLog, Record};
+use crate::auth::{Authentication, Refusal};
 use crate::client::{Client, Clients};
 use crate::compress;
 use crate::errors::{self, Page};
@@ -66,6 +68,8 @@ pub(crate) struct RequestContext {
     started: Instant,
     /// Who sent the request.
     client: Client,
+    /// The certificate that the client showed the listener, if any.
+    identity: Option<Arc<ClientIdentity>>,
     /// When the first target was picked.
     upstream_started: Option<Instant>,
     /// When the attempt at the current target started, for the passive health checks.
@@ -102,9 +106,11 @@ pub(crate) struct RequestContext {
     /// Bytes of the request body read so far, while the route limits its size.
     body_bytes: u64,
     /// Why the limits or the authentication of the route turned the request away, if they did.
-    turned_away: Option<&'static str>,
+    turned_away: Option<Cow<'static, str>>,
     /// The consumer that the authentication of the route found.
     consumer: Option<String>,
+    /// Cookies that the authentication service of the route set, for the client.
+    cookies: Vec<HeaderValue>,
     /// The error page to send in place of the content of the upstream.
     replacement: Option<Bytes>,
     /// Whether the error of the upstream gives way to an error page that `fail_to_proxy` sends.
@@ -159,9 +165,11 @@ impl Proxy {
     fn facts<'a>(&self, ctx: &'a RequestContext) -> Facts<'a> {
         Facts {
             client: &ctx.client,
+            identity: ctx.identity.as_deref(),
             tls: self.tls,
             id: &ctx.request_id,
             consumer: ctx.consumer.as_deref(),
+            cookies: &ctx.cookies,
             regexes: ctx.route.as_ref().map_or(&[], |route| &route.regexes),
         }
     }
@@ -176,6 +184,7 @@ impl ProxyHttp for Proxy {
         RequestContext {
             started: Instant::now(),
             client: Client::default(),
+            identity: None,
             upstream_started: None,
             attempt_started: None,
             upstream_duration: None,
@@ -195,6 +204,7 @@ impl ProxyHttp for Proxy {
             body_bytes: 0,
             turned_away: None,
             consumer: None,
+            cookies: Vec::new(),
             replacement: None,
             intercepted: false,
         }
@@ -216,6 +226,7 @@ impl ProxyHttp for Proxy {
         }
         let request = session.req_header();
         ctx.client = self.clients.identify(peer(session), request);
+        ctx.identity = identity(session);
         if request.method == Method::GET
             && let Some(token) = request.uri.path().strip_prefix(CHALLENGE_PATH)
         {
@@ -256,18 +267,8 @@ impl ProxyHttp for Proxy {
             self.answer_error(session, ctx, 404, Vec::new()).await?;
             return Ok(true);
         };
-        if let Some(rejection) = admit(session, ctx, &route).await {
-            ctx.turned_away = Some(rejection.reason());
-            tracing::debug!(
-                listener = %self.listener,
-                route = %route.name,
-                request_id = %ctx.request_id.as_str(),
-                "request turned away: {}",
-                rejection.reason()
-            );
-            let headers = rejection_headers(&rejection, &route);
-            self.answer_error(session, ctx, rejection.status(), headers)
-                .await?;
+        if let Some(rejection) = self.admit(session, ctx, &route).await {
+            self.turn_away(session, ctx, &route, rejection).await?;
             return Ok(true);
         }
         match &route.handler {
@@ -310,11 +311,9 @@ impl ProxyHttp for Proxy {
         if let (Some(limit), Some(chunk)) = (limit, body.as_ref()) {
             ctx.body_bytes = ctx.body_bytes.saturating_add(chunk.len() as u64);
             if ctx.body_bytes > limit {
-                ctx.turned_away = Some(Rejection::TooLarge.reason());
-                return Err(Error::explain(
-                    HTTPStatus(413),
-                    Rejection::TooLarge.reason(),
-                ));
+                let reason = Rejection::TooLarge.reason();
+                ctx.turned_away = Some(reason.clone());
+                return Err(Error::explain(HTTPStatus(413), reason.into_owned()));
             }
         }
         Ok(())
@@ -585,6 +584,15 @@ impl ProxyHttp for Proxy {
             return Ok(());
         };
         let (request, facts) = (session.req_header(), self.facts(ctx));
+        if let Some(service) = route.auth.as_ref().and_then(|auth| auth.forward.as_ref()) {
+            // Once more, as a client can name them in `Connection` to have them left out.
+            for name in service.reserved() {
+                upstream_request.remove_header(name.name());
+                for value in request.headers.get_all(name.name()) {
+                    upstream_request.append_header(name, value.clone())?;
+                }
+            }
+        }
         if let Some(rewrite) = &route.rewrite {
             upstream_request.set_raw_path(&rewrite.target(request, &facts))?;
         }
@@ -622,7 +630,7 @@ impl ProxyHttp for Proxy {
         }
         route
             .response_headers
-            .apply(response, session.req_header(), &self.facts(ctx))
+            .finish(response, session.req_header(), &self.facts(ctx))
     }
 
     /// Sends the error page that takes the place of the content of the upstream, once that has
@@ -642,6 +650,113 @@ impl ProxyHttp for Proxy {
 }
 
 impl Proxy {
+    /// Checks the access rules, the limits and the authentication of `route` for the request, in
+    /// this order: the address of the client, the requests in progress, the length of the body,
+    /// the rate unless it counts by consumer, the credentials, the consumers that the route lets
+    /// through, and the rate by consumer. Returns why the request is turned away, if it is.
+    async fn admit(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        route: &CompiledRoute,
+    ) -> Option<Rejection> {
+        if !route.access.is_open() && !ctx.client.ip.is_some_and(|ip| route.access.admits(ip)) {
+            return Some(Rejection::Refused);
+        }
+        if let Some(limit) = route.concurrency_limit {
+            ctx.admitted = Inflight::within(&route.inflight, limit);
+            if ctx.admitted.is_none() {
+                return Some(Rejection::Busy);
+            }
+        }
+        if let Some(limit) = route.max_body_size
+            && request::content_length(session.req_header()).is_some_and(|length| length > limit)
+        {
+            return Some(Rejection::TooLarge);
+        }
+        let by_consumer = route
+            .rate_limit
+            .as_ref()
+            .is_some_and(|limiter| *limiter.key() == RateLimitKey::Consumer);
+        if !by_consumer && let Some(rejection) = limit_rate(session, &ctx.client, route, None) {
+            return Some(rejection);
+        }
+        if let Some(auth) = &route.auth
+            && let Err(rejection) = self.authenticate(session, ctx, auth).await
+        {
+            return Some(rejection);
+        }
+        if by_consumer {
+            return limit_rate(session, &ctx.client, route, ctx.consumer.as_deref());
+        }
+        None
+    }
+
+    /// Checks the request against `auth`, the authentication of its route, and notes its
+    /// consumer. The headers that only the authentication service may set hold what it says from
+    /// then on, whatever the client sent.
+    async fn authenticate(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        auth: &Authentication,
+    ) -> Result<(), Rejection> {
+        if let Some(service) = &auth.forward {
+            let request = session.req_header_mut();
+            for name in service.reserved() {
+                request.remove_header(name.name());
+            }
+        }
+        let grant = auth
+            .check(session.req_header(), &self.facts(ctx))
+            .await
+            .map_err(|refusal| Rejection::from_auth(refusal, auth))?;
+        ctx.consumer = grant.consumer;
+        ctx.cookies = grant.cookies;
+        let request = session.req_header_mut();
+        for (name, value) in grant.headers {
+            request
+                .append_header(&name, value)
+                .map_err(Rejection::Unanswered)?;
+        }
+        if auth.allows(ctx.consumer.as_deref()) {
+            Ok(())
+        } else {
+            Err(Rejection::Forbidden)
+        }
+    }
+
+    /// Answers a request that `route` turns away, and notes why.
+    async fn turn_away(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        route: &CompiledRoute,
+        rejection: Rejection,
+    ) -> pingora::Result<()> {
+        let (status, reason) = (rejection.status(), rejection.reason());
+        let request_id = ctx.request_id.as_str();
+        if matches!(rejection, Rejection::Unanswered(_)) {
+            tracing::warn!(
+                listener = %self.listener, route = %route.name, status, request_id = %request_id,
+                "request failed: {reason}"
+            );
+        } else {
+            tracing::debug!(
+                listener = %self.listener, route = %route.name, status, request_id = %request_id,
+                "request turned away: {reason}"
+            );
+        }
+        ctx.turned_away = Some(reason);
+        if let Rejection::Answered(answer) = rejection {
+            let (mut response, content) = *answer;
+            self.finish_answer(session, ctx, &mut response)?;
+            return errors::send(session, response, content).await;
+        }
+        let headers = rejection_headers(&rejection, route);
+        self.answer_error(session, ctx, status, headers).await
+    }
+
     /// Answers the request with `status`, an error, and `headers`: with the page that its route
     /// or the listener sets for the status, or a plain one. The header changes of the route
     /// apply, such as the CORS headers that let browsers read the answer, except on routes with
@@ -662,15 +777,26 @@ impl Proxy {
         for (name, value) in headers {
             response.append_header(name, value)?;
         }
-        if let Some(route) = &ctx.route
-            && !matches!(route.handler, Handler::Files(_))
-        {
-            let facts = self.facts(ctx);
-            route
-                .response_headers
-                .apply(&mut response, session.req_header(), &facts)?;
-        }
+        self.finish_answer(session, ctx, &mut response)?;
         errors::send(session, response, body).await
+    }
+
+    /// Completes `response`, an answer that Wormway gives in place of what the route is for: with
+    /// the cookies of its authentication service and its header changes, except on routes with
+    /// files, whose changes are for the files.
+    fn finish_answer(
+        &self,
+        session: &Session,
+        ctx: &RequestContext,
+        response: &mut ResponseHeader,
+    ) -> pingora::Result<()> {
+        match &ctx.route {
+            Some(route) if !matches!(route.handler, Handler::Files(_)) => {
+                let (request, facts) = (session.req_header(), self.facts(ctx));
+                route.response_headers.finish(response, request, &facts)
+            }
+            _ => headers::add_cookies(response, &ctx.cookies),
+        }
     }
 
     /// Returns the error page for `status`: that of the route of the request, or else that of
@@ -763,7 +889,7 @@ impl Proxy {
         let route = OrDash(ctx.route.as_ref().map(|route| route.name.as_str()));
         let request_id = ctx.request_id.as_str();
         // Such as a body that grew past the limit while it came in: a mistake of the client.
-        if let Some(reason) = ctx.turned_away {
+        if let Some(reason) = &ctx.turned_away {
             tracing::debug!(
                 listener = %self.listener, route = %route, status, request_id = %request_id,
                 "request turned away: {reason}"
@@ -843,10 +969,10 @@ impl Proxy {
             user_agent: header("user-agent"),
             referer: header("referer"),
             tls,
-            error: ctx
-                .turned_away
-                .map(str::to_owned)
-                .or_else(|| error.map(describe)),
+            error: match &ctx.turned_away {
+                Some(reason) => Some(reason.clone().into_owned()),
+                None => error.map(describe),
+            },
         }
     }
 }
@@ -891,7 +1017,7 @@ async fn redirect(
     let mut response = ResponseHeader::build(target.status, Some(3))?;
     response.insert_header("Location", location)?;
     response.insert_header("Content-Length", "0")?;
-    response_headers.apply(&mut response, session.req_header(), facts)?;
+    response_headers.finish(&mut response, session.req_header(), facts)?;
     session
         .write_response_header(Box::new(response), true)
         .await
@@ -916,7 +1042,7 @@ async fn respond(
     if !body.is_empty() {
         response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
     }
-    response_headers.apply(&mut response, request, facts)?;
+    response_headers.finish(&mut response, request, facts)?;
     let send_body = !bodiless && !body.is_empty() && request.method != Method::HEAD;
     session
         .write_response_header(Box::new(response), !send_body)
@@ -940,8 +1066,15 @@ enum Rejection {
     /// The request shows no credentials of a consumer in a way the route takes, or wrong ones:
     /// 401, with why.
     Unauthenticated(&'static str),
+    /// The client shows no certificate of a consumer, with why, and HTTP has no challenge that
+    /// asks for one: 403.
+    Uncertified(&'static str),
     /// The consumer of the request may not use the route: 403.
     Forbidden,
+    /// The authentication service of the route has this answer for the client.
+    Answered(Box<(ResponseHeader, Bytes)>),
+    /// The authentication service gave no verdict: 502, or 504 when it ran out of time.
+    Unanswered(Box<Error>),
 }
 
 impl Rejection {
@@ -952,68 +1085,37 @@ impl Rejection {
             Self::TooLarge => 413,
             Self::Limited(_) => 429,
             Self::Unauthenticated(_) => 401,
-            Self::Refused | Self::Forbidden => 403,
+            Self::Refused | Self::Uncertified(_) | Self::Forbidden => 403,
+            Self::Answered(answer) => answer.0.status.as_u16(),
+            Self::Unanswered(error) => error_status(error),
         }
     }
 
     /// Returns the reason, for the logs.
-    fn reason(&self) -> &'static str {
-        match self {
+    fn reason(&self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::Refused => "address not allowed",
             Self::Busy => "concurrency limit reached",
             Self::TooLarge => "request body larger than max_body_size",
             Self::Limited(_) => "rate limit reached",
-            Self::Unauthenticated(reason) => reason,
+            Self::Unauthenticated(reason) | Self::Uncertified(reason) => reason,
             Self::Forbidden => "consumer not allowed",
-        }
+            Self::Answered(_) => "answered by the authentication service",
+            Self::Unanswered(error) => {
+                return format!("authentication service: {}", describe(error)).into();
+            }
+        })
     }
-}
 
-/// Checks the access rules, the limits and the authentication of `route` for the request, in this
-/// order: the address of the client, the requests in progress, the length of the body, the rate unless it counts by consumer, the
-/// credentials, the consumers that the route lets through, and the rate by consumer. Returns
-/// why the request is turned away, if it is.
-async fn admit(
-    session: &Session,
-    ctx: &mut RequestContext,
-    route: &CompiledRoute,
-) -> Option<Rejection> {
-    if !route.access.is_open() && !ctx.client.ip.is_some_and(|ip| route.access.admits(ip)) {
-        return Some(Rejection::Refused);
-    }
-    if let Some(limit) = route.concurrency_limit {
-        ctx.admitted = Inflight::within(&route.inflight, limit);
-        if ctx.admitted.is_none() {
-            return Some(Rejection::Busy);
+    /// Turns `refusal`, by the authentication `auth`, into a rejection.
+    fn from_auth(refusal: Refusal, auth: &Authentication) -> Self {
+        match refusal {
+            Refusal::Credentials(reason) if auth.challenges.is_empty() => Self::Uncertified(reason),
+            Refusal::Credentials(reason) => Self::Unauthenticated(reason),
+            Refusal::Answered(answer) => Self::Answered(answer),
+            Refusal::Unanswered(error) => Self::Unanswered(error),
         }
     }
-    if let Some(limit) = route.max_body_size
-        && request::content_length(session.req_header()).is_some_and(|length| length > limit)
-    {
-        return Some(Rejection::TooLarge);
-    }
-    let by_consumer = route
-        .rate_limit
-        .as_ref()
-        .is_some_and(|limiter| *limiter.key() == RateLimitKey::Consumer);
-    if !by_consumer && let Some(rejection) = limit_rate(session, &ctx.client, route, None) {
-        return Some(rejection);
-    }
-    if let Some(auth) = &route.auth {
-        let consumer = match auth.check(session.req_header()).await {
-            Ok(consumer) => consumer,
-            Err(reason) => return Some(Rejection::Unauthenticated(reason)),
-        };
-        let allowed = auth.allows(&consumer);
-        ctx.consumer = Some(consumer);
-        if !allowed {
-            return Some(Rejection::Forbidden);
-        }
-    }
-    if by_consumer {
-        return limit_rate(session, &ctx.client, route, ctx.consumer.as_deref());
-    }
-    None
 }
 
 /// Counts the request of `client` against the rate limit of `route`, if it has one, with
@@ -1052,9 +1154,7 @@ fn rejection_headers(
             .flat_map(|auth| &auth.challenges)
             .map(|challenge| ("WWW-Authenticate", challenge.clone()))
             .collect(),
-        Rejection::Refused | Rejection::Busy | Rejection::TooLarge | Rejection::Forbidden => {
-            Vec::new()
-        }
+        _ => Vec::new(),
     }
 }
 
@@ -1104,7 +1204,7 @@ fn rate_key<'a>(
 
 /// Returns the status of the answer to a request that failed with `e`, or 0 when the client is
 /// gone: Pingora's choice, except 504 for upstream timeouts.
-fn error_status(e: &Error) -> u16 {
+pub(crate) fn error_status(e: &Error) -> u16 {
     match (e.etype(), e.esource()) {
         (HTTPStatus(code), _) => *code,
         (
@@ -1152,7 +1252,7 @@ async fn answer_challenge(session: &mut Session, answer: String) -> pingora::Res
 /// Returns the result of an attempt at a target that ended with `error`, if any, for the
 /// metrics: `timeout` or `error` when the target failed, as 504 or 502 answer it, otherwise
 /// `ok`.
-fn attempt_result(error: Option<&Error>) -> &'static str {
+pub(crate) fn attempt_result(error: Option<&Error>) -> &'static str {
     match error {
         Some(e) if *e.esource() == ErrorSource::Upstream && error_status(e) == 504 => "timeout",
         Some(e) if *e.esource() == ErrorSource::Upstream => "error",
@@ -1233,6 +1333,12 @@ fn stable_hash(key: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     key.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Returns who the client is by the certificate that it showed the listener, if it showed one.
+fn identity(session: &Session) -> Option<Arc<ClientIdentity>> {
+    let tls = session.digest()?.ssl_digest.as_ref()?;
+    tls.extension.get::<Arc<ClientIdentity>>().cloned()
 }
 
 /// Returns the address that the connection of a request comes from: that of the client, or of a

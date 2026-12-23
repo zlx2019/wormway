@@ -238,6 +238,27 @@
       },
       "type": "object"
     },
+    "ClientAuth": {
+      "additionalProperties": false,
+      "description": "The certificates that a listener asks of clients. Every connection takes a full handshake\nthen, so that a client whose authority was removed does not come back on an old session.",
+      "properties": {
+        "ca": {
+          "description": "PEM file with the certificate authorities that client certificates must come from,\nrelative to the configuration file. It is read again on every change and on SIGHUP.",
+          "type": "string"
+        },
+        "optional": {
+          "description": "Let clients without a certificate in as well; those with one that does not pass are\nstill refused. Routes can ask for one with `auth = { certificate = true }`. Default:\n`false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ca"
+      ],
+      "type": "object"
+    },
     "ConfigSettings": {
       "additionalProperties": false,
       "description": "Where the dynamic settings come from.",
@@ -362,6 +383,42 @@
       },
       "required": [
         "root"
+      ],
+      "type": "object"
+    },
+    "ForwardAuth": {
+      "additionalProperties": false,
+      "description": "An authentication service that decides on requests. Wormway asks it with a GET request for\n`path` that carries the headers of the request, cookies included, and tells its method and\ntarget in `X-Forwarded-Method` and `X-Forwarded-Uri`, next to the other `X-Forwarded-*`\nheaders. A status from 200 to 299 lets the request pass; any other answer, such as a redirect\nto a login page, goes to the client as it is. Cookies that the service sets reach the client\neither way. When the service does not answer, the request gets 502 or 504.",
+      "properties": {
+        "consumer_header": {
+          "description": "The header of its answer that names the consumer, such as `Remote-User`. Without it,\nrequests pass without a consumer.",
+          "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "copy_headers": {
+          "description": "Headers of its answer to pass on to the upstream of the route, such as `Remote-User`.\nThose that clients send are removed.",
+          "items": {
+            "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "The path to ask for, with a query if needed, such as `\"/api/authz/forward-auth\"`.",
+          "type": "string"
+        },
+        "upstream": {
+          "description": "The upstream of the service.",
+          "pattern": "^[a-z0-9_-]{1,64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "upstream",
+        "path"
       ],
       "type": "object"
     },
@@ -818,6 +875,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "client_auth": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ClientAuth"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ask clients for a certificate too (mutual TLS), such as `{ ca = \"certs/clients.pem\" }`.\nWithout it, clients are not asked."
         },
         "unknown_sni": {
           "anyOf": [
@@ -1310,7 +1378,7 @@
     },
     "RouteAuth": {
       "additionalProperties": false,
-      "description": "The authentication of a route. Requests must show the credentials of a consumer in one of\nthe ways that are on, looked for in this order: an API key, a JWT, then Basic\nauthentication; the first that a request carries decides. Requests without credentials, or\nwith wrong ones, get 401; consumers that `consumers` leaves out get 403. The upstream learns\nthe consumer from header `X-Consumer`, which Wormway removes from every request that arrives\nwith one.",
+      "description": "The authentication of a route. Requests must show the credentials of a consumer in one of\nthe ways that are on, looked for in this order: an API key, a JWT, Basic authentication, then\na client certificate; the first that a request carries decides, and `forward` decides on\nthose that carry none. Requests without credentials, or with wrong ones, get 401; consumers\nthat `consumers` leaves out get 403. The upstream learns the consumer from header\n`X-Consumer`, which Wormway removes from every request that arrives with one.",
       "properties": {
         "api_key": {
           "anyOf": [
@@ -1330,12 +1398,30 @@
             "null"
           ]
         },
+        "certificate": {
+          "description": "The certificate that the client showed the listener, which must have `client_auth`. Its\nconsumer is the common name of its subject, or else its first alternative name, which\nneed not name a consumer of the configuration. Default: `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "consumers": {
-          "description": "The consumers that may pass: names of consumers, or claim values of JWTs. Without it,\nevery consumer.",
+          "description": "The consumers that may pass: names of consumers, claim values of JWTs, names of client\ncertificates, or what the authentication service tells. Without it, every consumer.",
           "items": {
             "type": "string"
           },
           "type": "array"
+        },
+        "forward": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ForwardAuth"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "An authentication service, such as Authelia, Authentik or oauth2-proxy, that is asked\nabout every request."
         },
         "jwt": {
           "description": "A JWT in `Authorization: Bearer`, checked with these JWT settings. Its consumer is the\nvalue of their `consumer_claim`, which need not name a consumer of the configuration.",

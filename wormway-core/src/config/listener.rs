@@ -3,6 +3,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +81,33 @@ pub struct ListenerTls {
     /// Default: `"default"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_sni: Option<UnknownSni>,
+    /// Ask clients for a certificate too (mutual TLS), such as `{ ca = "certs/clients.pem" }`.
+    /// Without it, clients are not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_auth: Option<ClientAuth>,
+}
+
+/// The certificates that a listener asks of clients. Every connection takes a full handshake
+/// then, so that a client whose authority was removed does not come back on an old session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ClientAuth {
+    /// PEM file with the certificate authorities that client certificates must come from,
+    /// relative to the configuration file. It is read again on every change and on SIGHUP.
+    pub ca: PathBuf,
+    /// Let clients without a certificate in as well; those with one that does not pass are
+    /// still refused. Routes can ask for one with `auth = { certificate = true }`. Default:
+    /// `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional: Option<bool>,
+}
+
+impl ClientAuth {
+    /// Whether clients without a certificate are let in.
+    pub fn optional(&self) -> bool {
+        self.optional.unwrap_or(false)
+    }
 }
 
 impl ListenerTls {

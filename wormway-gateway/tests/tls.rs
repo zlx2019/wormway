@@ -1,6 +1,6 @@
 //! Integration tests of listeners with TLS: the certificate picked by the host name the client
-//! sends, unknown names, HTTP/2 and HTTP/1.1 agreed on through ALPN, h2c, and replaced
-//! certificate files.
+//! sends, unknown names, HTTP/2 and HTTP/1.1 agreed on through ALPN, h2c, replaced certificate
+//! files, and the certificates of clients.
 
 mod common;
 
@@ -10,10 +10,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType, IsCa, KeyPair,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -71,6 +73,31 @@ impl Pki {
             .expect("protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
+        connector(config, alpn)
+    }
+
+    /// Writes the certificate of this authority to `file` in `dir`, for listeners that ask
+    /// clients for certificates of it.
+    fn write_ca(&self, dir: &TempDir, file: &str) {
+        std::fs::write(dir.path().join(file), self.ca.pem()).expect("write the authority");
+    }
+
+    /// A client that shows a certificate of this authority for common name `name`, takes any
+    /// certificate of the server and offers `alpn`.
+    fn client_named(&self, name: &str, alpn: &[&[u8]]) -> TlsConnector {
+        let key = KeyPair::generate().expect("key");
+        let mut params = CertificateParams::default();
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, name);
+        let cert = params.signed_by(&key, &*self.ca).expect("certificate");
+        let key = PrivatePkcs8KeyDer::from(key.serialize_der()).into();
+        let config = ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny(provider())))
+            .with_client_auth_cert(vec![cert.der().clone()], key)
+            .expect("client certificate");
         connector(config, alpn)
     }
 }
@@ -455,4 +482,111 @@ async fn presents_the_certificates_of_each_listener() {
     assert_eq!(presented(secure, Some("b.test")).await, Some(a));
     assert_eq!(presented(other, Some("b.test")).await, Some(b));
     assert_eq!(presented(other, Some("a.test")).await, None);
+}
+
+/// Starts an upstream that answers with what the listener told about the certificate of the
+/// client.
+async fn identity_upstream() -> SocketAddr {
+    serve(
+        axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+            let header = |name| {
+                let value = headers.get(name);
+                value.and_then(|value| value.to_str().ok()).unwrap_or("-")
+            };
+            format!("{} {}", header("x-consumer"), header("x-subject"))
+        }),
+    )
+    .await
+}
+
+/// Sends `GET path` to `secure` with `client`, and returns the status and the body, or `None` if
+/// the listener refuses the client. With TLS 1.3 the client learns that after its side of the
+/// handshake.
+async fn try_get(client: &TlsConnector, secure: SocketAddr, path: &str) -> Option<(u16, String)> {
+    let mut stream = connect(client, secure, Some("a.test")).await.ok()?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.ok()?;
+    let response = String::from_utf8(response).expect("UTF-8");
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    let status = head.split(' ').nth(1)?.parse().ok()?;
+    Some((status, body.to_owned()))
+}
+
+/// A listener that asks for certificates serves only clients that show one of its authorities,
+/// tells the upstream who they are, and goes by a replaced file of authorities from the next
+/// connection on, without sessions that would come back past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asks_clients_for_certificates() {
+    let (pki, other) = (Pki::new(), Pki::new());
+    pki.issue("a", &["a.test"]);
+    pki.write_ca(&pki.dir, "clients.pem");
+    let tls = r#"{ certificates = ["a"], client_auth = { ca = "clients.pem" } }"#;
+    let text = config(tls, &["a"], identity_upstream().await).replace(
+        "upstream = \"app\"\n",
+        "upstream = \"app\"\nauth = { certificate = true }\n\
+         request_headers = { set = { \"X-Subject\" = \"{client_cert.subject}\" } }\n",
+    );
+    let server = start(&text, pki.dir.path()).await;
+    let secure = addr(&server, "secure").await;
+
+    let alice = pki.client_named("alice", &[b"http/1.1"]);
+    let stranger = other.client_named("alice", &[b"http/1.1"]);
+    let seen = Some((200, "alice CN=alice".to_owned()));
+    assert_eq!(try_get(&alice, secure, "/").await, seen);
+    assert_eq!(try_get(&alice, secure, "/").await, seen);
+    assert_eq!(try_get(&stranger, secure, "/").await, None);
+    let nobody = pki.client(&[b"http/1.1"]);
+    assert_eq!(try_get(&nobody, secure, "/").await, None);
+    let stream = connect(&pki.client_named("bob", &[b"h2"]), secure, Some("a.test")).await;
+    let (status, body) = get_http2(stream.expect("handshake"), "https", "/")
+        .await
+        .expect("HTTP/2");
+    assert_eq!((status, body.as_str()), (200, "bob CN=bob"));
+
+    other.write_ca(&pki.dir, "clients.pem");
+    server.apply(parse(&text)).await.expect("apply");
+    assert_eq!(try_get(&alice, secure, "/").await, None);
+    assert_eq!(try_get(&stranger, secure, "/").await, seen);
+
+    std::fs::write(pki.dir.path().join("clients.pem"), "nothing").expect("write");
+    match server.apply(parse(&text)).await {
+        Err(ApplyError::Config(ConfigError::Invalid(issues))) => {
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            assert_eq!(issues[0].path, "listeners.secure.tls.client_auth.ca");
+        }
+        other => panic!("expected unusable authorities, got {other:?}"),
+    }
+    assert_eq!(try_get(&stranger, secure, "/").await, seen);
+}
+
+/// With optional certificates, routes decide who needs one: those without get 403 there, as do
+/// clients whose name the route leaves out. Certificates of others are refused all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lets_routes_ask_for_certificates() {
+    let (pki, other) = (Pki::new(), Pki::new());
+    pki.issue("a", &["a.test"]);
+    pki.write_ca(&pki.dir, "clients.pem");
+    let tls = r#"{ certificates = ["a"], client_auth = { ca = "clients.pem", optional = true } }"#;
+    let text = config(tls, &["a"], identity_upstream().await)
+        + "[routes.private]\nmatch = { paths = [\"/private\"] }\nupstream = \"app\"\n\
+           auth = { certificate = true, consumers = [\"alice\"] }\n";
+    let server = start(&text, pki.dir.path()).await;
+    let secure = addr(&server, "secure").await;
+
+    let nobody = pki.client(&[b"http/1.1"]);
+    let alice = pki.client_named("alice", &[b"http/1.1"]);
+    let bob = pki.client_named("bob", &[b"http/1.1"]);
+    let open = Some((200, "- -".to_owned()));
+    assert_eq!(try_get(&nobody, secure, "/").await, open);
+    assert_eq!(try_get(&bob, secure, "/").await, open);
+    let status = |answer: Option<(u16, String)>| answer.map(|(status, _)| status);
+    let private = "/private";
+    assert_eq!(status(try_get(&nobody, secure, private).await), Some(403));
+    assert_eq!(status(try_get(&bob, secure, private).await), Some(403));
+    let seen = Some((200, "alice -".to_owned()));
+    assert_eq!(try_get(&alice, secure, private).await, seen);
+    let stranger = other.client_named("alice", &[b"http/1.1"]);
+    assert_eq!(try_get(&stranger, secure, "/").await, None);
 }

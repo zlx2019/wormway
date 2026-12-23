@@ -15,7 +15,7 @@ use crate::errors::{self, ErrorPages};
 use crate::files;
 use crate::health::UpstreamHealth;
 use crate::probe::Prober;
-use crate::route::{CompiledRoute, Loaded};
+use crate::route::{CompiledRoute, Loaded, Shared};
 use crate::stats::Window;
 use crate::upstream::{self, CompiledUpstream, Connect, UpstreamRuntime};
 use crate::upstream_tls::PeerTls;
@@ -81,7 +81,7 @@ impl GatewaySnapshot {
     /// health checks did not change, and the traffic windows of the routes and upstreams that
     /// keep their names. The TLS files of upstreams and the keys of the JWT settings are read
     /// again, relative to the configuration file of `certificates`; `prober` makes the probes of
-    /// the health checks.
+    /// the health checks, and what connects them asks the authentication services of routes.
     async fn compile(
         &self,
         config: &Config,
@@ -142,8 +142,23 @@ impl GatewaySnapshot {
                 Default::default()
             }
         };
+        let shared = Shared {
+            upstreams: &upstreams,
+            consumers: &consumers,
+            fetcher: prober.fetcher(),
+        };
         let mut routes = Vec::new();
         for (name, route) in &config.routes {
+            // Created now, so that a problem with it turns the configuration down.
+            let asks = route
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.forward.is_some());
+            if asks && let Err(problem) = shared.fetcher.connector().await {
+                let at = format!("routes.{name}.auth.forward");
+                issues.push(Issue::new(at, problem));
+                continue;
+            }
             let files = match files.remove(name).transpose() {
                 Ok(files) => files,
                 Err(issue) => {
@@ -161,9 +176,7 @@ impl GatewaySnapshot {
                 .copied()
                 .filter(|listener| on_listener(route, listener))
                 .collect();
-            let compiled = CompiledRoute::new(
-                name, route, &listeners, &upstreams, &consumers, running, loaded,
-            );
+            let compiled = CompiledRoute::new(name, route, &listeners, &shared, running, loaded);
             match compiled {
                 Ok(compiled) => routes.push((route, Arc::new(compiled))),
                 Err(issue) => issues.push(issue),
@@ -226,7 +239,7 @@ impl GatewaySnapshot {
                     .health_check
                     .as_ref()
                     .is_some_and(|check| check.kind == HealthCheckKind::Http);
-                if http && let Err(problem) = prober.connector().await {
+                if http && let Err(problem) = prober.fetcher().connector().await {
                     let at = format!("upstreams.{name}.health_check");
                     return Err(vec![Issue::new(at, problem)]);
                 }

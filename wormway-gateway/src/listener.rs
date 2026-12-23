@@ -8,9 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use async_trait::async_trait;
 use pingora::apps::{HttpServerApp, HttpServerOptions, ServerApp};
+use pingora::listeners::TlsAccept;
 use pingora::listeners::tls::Acceptor;
 use pingora::protocols::l4::stream::{L4BufferSettings, Stream as L4Stream};
+use pingora::protocols::tls::TlsRef;
+use pingora::protocols::tls::server::handshake_with_callback;
 use pingora::protocols::{GetSocketDigest, SocketDigest, Stream};
 use pingora::proxy::{HttpProxy, http_proxy};
 use pingora::server::configuration::ServerConf;
@@ -18,7 +22,7 @@ use tokio::io::AsyncReadExt;
 use tracing::debug;
 use wormway_core::config::{Listener, Name};
 use wormway_runtime::{BoxError, BoxFuture, Connection, Service, ServiceFactory, Shutdown};
-use wormway_tls::Certificates;
+use wormway_tls::{Certificates, ClientIdentity};
 
 use crate::access_log::AccessLog;
 use crate::client::Clients;
@@ -69,9 +73,9 @@ impl ServiceFactory for HttpListeners {
     /// Builds a Pingora proxy with the HTTP settings of the listener, and its TLS settings if it
     /// has TLS.
     fn create(&self, name: &Name, listener: &Listener) -> Result<Arc<dyn Service>, BoxError> {
-        let tls = match listener.tls {
-            Some(_) => {
-                let config = self.certificates.server_config(name, &ALPN)?;
+        let tls = match &listener.tls {
+            Some(settings) => {
+                let config = self.certificates.server_config(name, settings, &ALPN)?;
                 Some(Acceptor::from_server_config(config))
             }
             None => None,
@@ -173,7 +177,8 @@ impl Service for HttpService {
                 Some(acceptor) => {
                     // Boxed: the handshake needs several KiB, which this future would otherwise
                     // hold for as long as the connection lasts.
-                    let handshake = Box::pin(acceptor.tls_handshake(stream));
+                    let handshake =
+                        Box::pin(handshake_with_callback(acceptor, stream, &ReadIdentity));
                     match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
                         Ok(Ok(tls)) => Box::new(tls),
                         Ok(Err(error)) => {
@@ -197,6 +202,28 @@ impl Service for HttpService {
     /// proxy stays closed afterwards, which is why every listener has its own.
     fn drain(&self) -> BoxFuture<'_> {
         self.proxy.http_cleanup()
+    }
+}
+
+/// Reads the certificate of a client once its handshake is complete, so that the requests of the
+/// connection find an `Arc<ClientIdentity>` in its TLS digest.
+struct ReadIdentity;
+
+#[async_trait]
+impl TlsAccept for ReadIdentity {
+    /// Returns the identity in the certificate that the client showed, if it showed one.
+    async fn handshake_complete_callback(
+        &self,
+        tls: &TlsRef,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        match ClientIdentity::read(tls.peer_certificate_der()?) {
+            Ok(identity) => Some(Arc::new(Arc::new(identity))),
+            Err(error) => {
+                // Not expected: the listener has checked the certificate.
+                debug!("cannot read the certificate of a client: {error}");
+                None
+            }
+        }
     }
 }
 

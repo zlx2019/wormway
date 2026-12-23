@@ -79,6 +79,18 @@ impl HeaderEdits {
         self.set.len() + self.add.len()
     }
 
+    /// Completes `response`, the answer to `request`: adds the cookies that the authentication
+    /// service of the route set, then makes the changes.
+    pub(crate) fn finish(
+        &self,
+        response: &mut ResponseHeader,
+        request: &RequestHeader,
+        facts: &Facts<'_>,
+    ) -> pingora::Result<()> {
+        add_cookies(response, facts.cookies)?;
+        self.apply(response, request, facts)
+    }
+
     /// Makes the changes to `headers`: removes, then replaces, then sets, then adds. Values with
     /// placeholders are filled in for `request`, the request as the client sent it.
     pub(crate) fn apply(
@@ -132,6 +144,17 @@ impl HeaderEdits {
         }
         Ok(())
     }
+}
+
+/// Adds `cookies`, those that the authentication service of the route set, to `response`.
+pub(crate) fn add_cookies(
+    response: &mut ResponseHeader,
+    cookies: &[HeaderValue],
+) -> pingora::Result<()> {
+    for cookie in cookies {
+        response.append_header(http::header::SET_COOKIE, cookie.clone())?;
+    }
+    Ok(())
 }
 
 /// Parses a header name of the configuration.
@@ -285,7 +308,7 @@ pub(crate) fn set_forwarded(
         }
     }
     match consumer {
-        Some(consumer) => request.insert_header(&X_CONSUMER, consumer)?,
+        Some(consumer) => request.insert_header(&X_CONSUMER, consumer.as_bytes())?,
         None => {
             request.remove_header(X_CONSUMER.name());
         }
@@ -412,9 +435,11 @@ mod tests {
         request.insert_header("Host", "example.com").unwrap();
         let facts = Facts {
             client: &Client::default(),
+            identity: None,
             tls: true,
             id: &RequestId::new(),
             consumer: Some("alice"),
+            cookies: &[],
             regexes: &[],
         };
         HeaderEdits::new(rules)

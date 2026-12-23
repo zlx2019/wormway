@@ -73,8 +73,11 @@ listen = ["0.0.0.0:8443"]
 protocol = "http"
 # The host name the client sends picks the certificate; unknown_sni: "default" presents the
 # first certificate to other names, "reject" fails their handshake. HTTP/2 is agreed on during
-# the handshake.
-tls = { certificates = ["example"], unknown_sni = "default" }
+# the handshake. client_auth asks clients for a certificate of the authorities in ca as well
+# (mutual TLS); optional lets those without one in, so that auth = { certificate = true } asks for
+# one on some routes only. {client_cert.subject}, .name, .serial and .fingerprint tell upstreams
+# about it, and {client_cert} is the certificate itself.
+tls = { certificates = ["example"], unknown_sni = "default", client_auth = { ca = "certs/clients.pem", optional = true } }
 
 # Requests go to the matching route with the highest priority; among equal ones, the most
 # specific: exact host, then wildcard host, then any host; then exact path, then regex, then the
@@ -118,11 +121,27 @@ max_body_size = "10MiB"                  # B, KiB, MiB or GiB; larger bodies get
 auth = { api_key = true, jwt = "main", basic = true, consumers = ["alice", "billing"] }
 access = { allow = ["192.168.0.0/16", "10.0.0.0/8"] }        # other client addresses get 403
 
+# With auth = { certificate = true }, on listeners with client_auth, the certificate of the client
+# counts too, after Basic authentication, and the common name in it is the consumer. An
+# authentication service, such as Authelia, Authentik or oauth2-proxy, decides on requests
+# without any of these: it gets a GET request with their headers, and their method and target in
+# X-Forwarded-Method and X-Forwarded-Uri. A status of 2xx lets them pass, with copy_headers of
+# its answer for the upstream; other answers, such as a redirect to a login page, go to the
+# client. Headers in copy_headers and consumer_header are removed from what clients send.
+[routes.wiki]
+match = { hosts = ["wiki.example.com"] }
+upstream = "app"
+auth = { forward = { upstream = "authelia", path = "/api/authz/forward-auth", copy_headers = ["Remote-User", "Remote-Groups"], consumer_header = "Remote-User" } }
+
+[upstreams.authelia]
+targets = ["127.0.0.1:9091"]
+
 # Redirects, new paths, header values and the bodies of fixed responses take placeholders for what
 # the request holds: {scheme}, {host}, {uri} (path and query), {path}, {query}, {method},
-# {client_ip}, {request_id}, {consumer}, {header.NAME}, {cookie.NAME}, {query.NAME}, and {1} or
-# {path.NAME} for a group of the regular expression that the path matched. {{host} is the text
-# "{host}". The query of the request goes after the one of a new path, unless that ends with "?".
+# {client_ip}, {request_id}, {consumer}, {client_cert.FIELD}, {header.NAME}, {cookie.NAME},
+# {query.NAME}, and {1} or {path.NAME} for a group of the regular expression that the path
+# matched. {{host} is the text "{host}". The query of the request goes after the one of a new
+# path, unless that ends with "?".
 [routes.article]
 match = { paths = [{ regex = "^/(?<kind>article|page)/([0-9]+)$" }] }
 upstream = "app"

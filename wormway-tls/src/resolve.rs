@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use wormway_core::config::{ListenerTls, Name, UnknownSni};
@@ -19,15 +20,18 @@ pub(crate) struct TlsSnapshot {
     pub(crate) certificates: BTreeMap<Name, Arc<Loaded>>,
     /// Index of each TLS listener.
     listeners: HashMap<Name, SniIndex>,
+    /// The checks of client certificates of the listeners that ask for them.
+    verifiers: BTreeMap<Name, Arc<dyn ClientCertVerifier>>,
 }
 
 impl TlsSnapshot {
     /// Indexes `certificates` for every TLS listener, whose TLS settings `listeners` holds by
-    /// name. Certificates that a listener names but that are missing, those that ACME has not
-    /// issued yet, are left out.
+    /// name, next to `verifiers`, the checks of client certificates. Certificates that a
+    /// listener names but that are missing, those that ACME has not issued yet, are left out.
     pub(crate) fn new(
         certificates: BTreeMap<Name, Arc<Loaded>>,
         listeners: &BTreeMap<Name, ListenerTls>,
+        verifiers: BTreeMap<Name, Arc<dyn ClientCertVerifier>>,
     ) -> Self {
         let listeners = listeners
             .iter()
@@ -43,7 +47,13 @@ impl TlsSnapshot {
         Self {
             certificates,
             listeners,
+            verifiers,
         }
+    }
+
+    /// Returns the check of the client certificates of `listener`, if it asks for them.
+    pub(crate) fn verifier(&self, listener: &str) -> Option<Arc<dyn ClientCertVerifier>> {
+        self.verifiers.get(listener).cloned()
     }
 
     /// Returns the certificate that `listener` presents for host name `sni`, or to a client
@@ -184,7 +194,7 @@ mod tests {
             })
             .collect();
         let listeners = ConfigCertificates::tls_listeners(&config.listeners);
-        TlsSnapshot::new(certificates, &listeners)
+        TlsSnapshot::new(certificates, &listeners, BTreeMap::new())
     }
 
     /// Name of the certificate that `listener` presents for `sni`.

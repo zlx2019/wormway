@@ -27,6 +27,7 @@ use self::lookup::{Body, Found, Reply};
 pub(crate) use self::mime::content_type;
 use self::request::Ask;
 use crate::compress;
+use crate::headers::add_cookies;
 use crate::route::CompiledRoute;
 use crate::template::Facts;
 
@@ -272,7 +273,7 @@ async fn redirect(
     response.insert_header("Content-Length", "0")?;
     route
         .response_headers
-        .apply(&mut response, session.req_header(), facts)?;
+        .finish(&mut response, session.req_header(), facts)?;
     session
         .write_response_header(Box::new(response), true)
         .await
@@ -309,7 +310,9 @@ async fn send(
     if takes_route_headers(reply.status) {
         route
             .response_headers
-            .apply(&mut response, session.req_header(), facts)?;
+            .finish(&mut response, session.req_header(), facts)?;
+    } else {
+        add_cookies(&mut response, facts.cookies)?;
     }
     let empty = matches!(reply.body, Body::Empty);
     session

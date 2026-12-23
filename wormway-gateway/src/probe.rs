@@ -3,48 +3,35 @@
 
 use std::io;
 use std::net::IpAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use pingora::ErrorType;
-use pingora::connectors::http::Connector;
 use pingora::http::RequestHeader;
 use pingora::lb::Backend;
 use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
 use tokio::net::{TcpStream, UnixStream};
 use wormway_core::config::{HealthCheck, HealthCheckKind};
 
-use crate::listener::panic_message;
+use crate::fetch::Fetcher;
 use crate::upstream::{Connect, TargetHost};
 
 /// `User-Agent` of the requests of the probes.
 const USER_AGENT: &str = "wormway-health-check";
+/// Sets the connections of the probes apart from those kept for other requests, so that every
+/// probe makes its own.
+const GROUP_KEY: u64 = 0x7072_6f62_6573;
 
 /// Makes the probes of every upstream.
 #[derive(Default)]
 pub(crate) struct Prober {
-    /// Connects the HTTP probes. Created on first use, since it reads the certificate
-    /// authorities of the system; it keeps no connection, as every probe makes its own.
-    connector: OnceLock<Arc<Connector>>,
+    /// Connects the HTTP probes.
+    fetcher: Arc<Fetcher>,
 }
 
 impl Prober {
-    /// Returns the connector of the HTTP probes, created on a blocking thread on first use.
-    /// Pingora panics when it cannot read the certificate authorities of the system; that
-    /// comes back as an error.
-    pub(crate) async fn connector(&self) -> Result<Arc<Connector>, String> {
-        if let Some(connector) = self.connector.get() {
-            return Ok(connector.clone());
-        }
-        let created = tokio::task::spawn_blocking(|| Arc::new(Connector::new(None)))
-            .await
-            .map_err(|error| {
-                let reason = match error.try_into_panic() {
-                    Ok(panic) => panic_message(&*panic).to_owned(),
-                    Err(error) => error.to_string(),
-                };
-                format!("cannot set up the connections of the health checks: {reason}")
-            })?;
-        Ok(self.connector.get_or_init(|| created).clone())
+    /// Returns what connects the HTTP probes.
+    pub(crate) fn fetcher(&self) -> &Arc<Fetcher> {
+        &self.fetcher
     }
 
     /// Probes `target`, reached through `connect`, as `check` asks. The error says why the
@@ -74,8 +61,9 @@ impl Prober {
         connect: &Connect,
         target: &Backend,
     ) -> Result<(), String> {
-        let connector = self.connector().await?;
+        let connector = self.fetcher.connector().await?;
         let mut peer = connect.peer(target).map_err(|error| describe(&error))?;
+        peer.group_key ^= GROUP_KEY;
         // One stream per HTTP/2 connection keeps the connection out of the pool, so it closes
         // with the probe, as HTTP/1.1 connections that are not handed back do.
         peer.options.max_h2_streams = 1;

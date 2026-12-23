@@ -40,6 +40,7 @@ export function RouteForm() {
   const { t } = useTranslation()
   const listeners = useNames("listeners")
   const jwt = useNames("jwt")
+  const upstreams = useNames("upstreams")
   return (
     <FieldGroup>
       <NamesSetting
@@ -142,6 +143,42 @@ export function RouteForm() {
           options={jwt.map((name) => ({ value: name, label: name }))}
           fallback={t("routes.noJwt")}
         />
+        <SwitchSetting
+          path="auth.certificate"
+          label={t("routes.certificate")}
+          hint={t("routes.certificateHint")}
+        />
+        <Section
+          path="auth.forward"
+          title={t("routes.forward")}
+          hint={t("routes.forwardHint")}
+          initial={{ upstream: upstreams[0] ?? "", path: "/" }}
+        >
+          <SelectSetting
+            path="auth.forward.upstream"
+            label={t("routes.upstream")}
+            options={upstreams.map((name) => ({ value: name, label: name }))}
+            fallback={t("form.choose")}
+          />
+          <TextSetting
+            path="auth.forward.path"
+            label={t("routes.forwardPath")}
+            hint={t("routes.forwardPathHint")}
+            placeholder="/api/authz/forward-auth"
+          />
+          <LinesSetting
+            path="auth.forward.copy_headers"
+            label={t("routes.copyHeaders")}
+            hint={t("routes.copyHeadersHint")}
+            placeholder={"Remote-User\nRemote-Groups"}
+          />
+          <TextSetting
+            path="auth.forward.consumer_header"
+            label={t("routes.consumerHeader")}
+            hint={t("routes.consumerHeaderHint")}
+            placeholder="Remote-User"
+          />
+        </Section>
         <LinesSetting
           path="auth.consumers"
           label={t("routes.consumers")}

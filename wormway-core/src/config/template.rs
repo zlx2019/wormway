@@ -14,6 +14,10 @@ use super::http::is_token;
 /// - `{path}`: the path as routes compare it, with `%XX` where a URL needs it;
 /// - `{query}`: the query, as sent, without the `?`;
 /// - `{method}`, `{client_ip}`, `{request_id}`, `{consumer}`;
+/// - `{client_cert.subject}`, `{client_cert.name}`, `{client_cert.serial}` and
+///   `{client_cert.fingerprint}`: the distinguished name, the consumer name, the serial number
+///   and the SHA-256 of the certificate that the client showed, the last two in hex; and
+///   `{client_cert}` the certificate itself, as the `Client-Cert` header of RFC 9440 holds it;
 /// - `{header.X-Name}`, `{cookie.name}`, `{query.name}`: a header, a cookie or a parameter of the
 ///   query, as sent;
 /// - `{1}` to `{99}` and `{path.name}`: a group, by number or by name, of the regular expression
@@ -54,6 +58,8 @@ pub enum Placeholder {
     RequestId,
     /// The consumer that the authentication of the route found.
     Consumer,
+    /// Something about the certificate that the client showed.
+    ClientCert(CertField),
     /// The first value of a header.
     Header(HeaderName),
     /// The value of a cookie.
@@ -64,6 +70,21 @@ pub enum Placeholder {
     Group(usize),
     /// A named group of the regular expression of the path.
     PathGroup(String),
+}
+
+/// What a placeholder tells about the certificate of a client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertField {
+    /// The certificate, in base64 between colons.
+    Whole,
+    /// The distinguished name of its subject.
+    Subject,
+    /// The name of the consumer that it stands for.
+    Name,
+    /// Its serial number, in hex.
+    Serial,
+    /// Its SHA-256, in hex.
+    Fingerprint,
 }
 
 impl Template {
@@ -162,6 +183,11 @@ impl Placeholder {
             "client_ip" => Self::ClientIp,
             "request_id" => Self::RequestId,
             "consumer" => Self::Consumer,
+            "client_cert" => Self::ClientCert(CertField::Whole),
+            "client_cert.subject" => Self::ClientCert(CertField::Subject),
+            "client_cert.name" => Self::ClientCert(CertField::Name),
+            "client_cert.serial" => Self::ClientCert(CertField::Serial),
+            "client_cert.fingerprint" => Self::ClientCert(CertField::Fingerprint),
             _ => {
                 if name.len() <= 2
                     && let Ok(group) = name.parse()
@@ -194,6 +220,13 @@ impl fmt::Display for Placeholder {
             Self::ClientIp => f.write_str("{client_ip}"),
             Self::RequestId => f.write_str("{request_id}"),
             Self::Consumer => f.write_str("{consumer}"),
+            Self::ClientCert(field) => f.write_str(match field {
+                CertField::Whole => "{client_cert}",
+                CertField::Subject => "{client_cert.subject}",
+                CertField::Name => "{client_cert.name}",
+                CertField::Serial => "{client_cert.serial}",
+                CertField::Fingerprint => "{client_cert.fingerprint}",
+            }),
             Self::Header(name) => write!(f, "{{header.{name}}}"),
             Self::Cookie(name) => write!(f, "{{cookie.{name}}}"),
             Self::Param(name) => write!(f, "{{query.{name}}}"),
@@ -206,7 +239,7 @@ impl fmt::Display for Placeholder {
 /// Error for a placeholder that does not exist.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "has an unknown placeholder {{{0}}}, expected {{scheme}}, {{host}}, {{uri}}, {{path}}, {{query}}, {{method}}, {{client_ip}}, {{request_id}}, {{consumer}}, {{header.NAME}}, {{cookie.NAME}}, {{query.NAME}}, {{path.GROUP}} or the number of a group, or {{{{{0}}} for the text itself"
+    "has an unknown placeholder {{{0}}}, expected {{scheme}}, {{host}}, {{uri}}, {{path}}, {{query}}, {{method}}, {{client_ip}}, {{request_id}}, {{consumer}}, {{client_cert}}, {{client_cert.FIELD}}, {{header.NAME}}, {{cookie.NAME}}, {{query.NAME}}, {{path.GROUP}} or the number of a group, or {{{{{0}}} for the text itself"
 )]
 pub struct UnknownPlaceholder(pub String);
 
@@ -248,6 +281,11 @@ mod tests {
             "{client_ip}",
             "{request_id}",
             "{consumer}",
+            "{client_cert}",
+            "{client_cert.subject}",
+            "{client_cert.name}",
+            "{client_cert.serial}",
+            "{client_cert.fingerprint}",
             "{header.X-Tenant}",
             "{cookie.session}",
             "{query.page}",
@@ -301,6 +339,7 @@ mod tests {
             "query.",
             "path.",
             "env.HOME",
+            "client_cert.issuer",
             "Host",
         ] {
             let result = format!("a{{{name}}}").parse::<Template>();

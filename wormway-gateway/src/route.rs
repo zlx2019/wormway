@@ -16,7 +16,9 @@ use wormway_core::net::AccessList;
 
 use crate::auth::{Authentication, Consumers};
 use crate::errors::ErrorPages;
+use crate::fetch::Fetcher;
 use crate::files::FileServer;
+use crate::forward_auth::ForwardAuth;
 use crate::headers::HeaderEdits;
 use crate::limit::RateLimiter;
 use crate::request;
@@ -68,6 +70,16 @@ pub(crate) struct CompiledRoute {
     metrics: Box<[RequestMetrics]>,
 }
 
+/// What the routes of a configuration share.
+pub(crate) struct Shared<'a> {
+    /// Its upstreams.
+    pub(crate) upstreams: &'a BTreeMap<Name, Arc<CompiledUpstream>>,
+    /// Its consumers and JWT settings.
+    pub(crate) consumers: &'a Arc<Consumers>,
+    /// What sends the questions to authentication services.
+    pub(crate) fetcher: &'a Arc<Fetcher>,
+}
+
 /// What a route needs from the file system.
 #[derive(Default)]
 pub(crate) struct Loaded {
@@ -92,23 +104,24 @@ pub(crate) enum Handler {
 }
 
 impl CompiledRoute {
-    /// Compiles route `name` of `listeners`, with its upstream from `upstreams`, its
-    /// authentication with `consumers` and what was `loaded` for it from the file system. It keeps the traffic and the requests in progress of `running`, the route of the same
-    /// name in effect, and its rate limit if the settings are the same. The route passed
-    /// validation, so this fails only if the validation rules miss a case.
+    /// Compiles route `name` of `listeners`, with what it takes of what the routes share and
+    /// what was `loaded` for it from the file system. It keeps the traffic and the requests in
+    /// progress of `running`, the route of the same name in effect, and its rate limit if the
+    /// settings are the same. The route passed validation, so this fails only if the validation
+    /// rules miss a case.
     pub(crate) fn new(
         name: &Name,
         route: &Route,
         listeners: &[&Name],
-        upstreams: &BTreeMap<Name, Arc<CompiledUpstream>>,
-        consumers: &Arc<Consumers>,
+        shared: &Shared<'_>,
         running: Option<&CompiledRoute>,
         loaded: Loaded,
     ) -> Result<Self, Issue> {
         let at = |field: &str| format!("routes.{name}{field}");
         let find = |upstream: &Name, field: &str| {
             let problem = || Issue::new(at(field), format!("unknown upstream \"{upstream}\""));
-            upstreams.get(upstream).cloned().ok_or_else(problem)
+            let found = shared.upstreams.get(upstream);
+            found.cloned().ok_or_else(problem)
         };
         let handler = match route.action() {
             Some(Action::Upstream(upstream)) => Handler::Upstream(find(upstream, ".upstream")?),
@@ -154,11 +167,20 @@ impl CompiledRoute {
                 .cloned()
                 .unwrap_or_else(|| Arc::new(RateLimiter::new(settings)))
         });
-        let auth = route
-            .auth
-            .as_ref()
-            .map(|auth| Authentication::new(name, auth, consumers))
-            .transpose()?;
+        let auth = match &route.auth {
+            Some(auth) => {
+                let service = match &auth.forward {
+                    Some(settings) => {
+                        let upstream = find(&settings.upstream, ".auth.forward.upstream")?;
+                        let service = ForwardAuth::new(settings, upstream, shared.fetcher.clone());
+                        Some(service.map_err(|problem| Issue::new(at(".auth.forward"), problem))?)
+                    }
+                    None => None,
+                };
+                Some(Authentication::new(name, auth, shared.consumers, service)?)
+            }
+            None => None,
+        };
         Ok(Self {
             name: name.clone(),
             handler,
@@ -336,9 +358,11 @@ mod tests {
         }
         let facts = Facts {
             client: &Client::default(),
+            identity: None,
             tls: false,
             id: &RequestId::new(),
             consumer: None,
+            cookies: &[],
             regexes: &[],
         };
         let target = RedirectTarget::new(&redirect).unwrap();

@@ -6,12 +6,14 @@
 //! (SNI). Replaced certificate files take effect for new handshakes when the configuration is
 //! applied again, without touching the listeners or their connections. Certificates that the
 //! configuration gets through ACME are installed as they are issued, and the [`Challenges`]
-//! hold the answers to the HTTP-01 challenges meanwhile.
+//! hold the answers to the HTTP-01 challenges meanwhile. Listeners can ask clients for
+//! certificates as well, whose [`ClientIdentity`] tells who they are.
 //!
 //! Signatures and key exchange use aws-lc-rs, with post-quantum key exchange first, whatever
 //! the process-wide default of rustls is.
 
 mod challenge;
+mod client_auth;
 mod engine;
 mod load;
 mod publish;
@@ -25,12 +27,14 @@ use std::time::{Duration, UNIX_EPOCH};
 use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
-use rustls::server::ServerSessionMemoryCache;
-use wormway_core::config::{Issue, Name};
+use rustls::server::{NoServerSessionStorage, ServerSessionMemoryCache};
+use wormway_core::config::{Issue, ListenerTls, Name};
 use wormway_runtime::{CertificateReport, Services, TlsReport};
 use x509_parser::extensions::ParsedExtension;
 
 pub use crate::challenge::Challenges;
+pub use crate::client_auth::ClientIdentity;
+use crate::client_auth::ListenerVerifier;
 use crate::engine::Loader;
 pub use crate::load::{CertificateInfo, ClientCertificate};
 use crate::load::{Loaded, parse_issued};
@@ -77,23 +81,39 @@ impl Certificates {
     }
 
     /// Builds the rustls settings of TLS listener `listener`, which offers the application
-    /// protocols `alpn`, such as `h2` and `http/1.1`, in order of preference. Every handshake
-    /// takes its certificate from the ones in effect when it starts.
+    /// protocols `alpn`, such as `h2` and `http/1.1`, in order of preference, and asks clients
+    /// for certificates if `settings`, its TLS settings, say so. Every handshake takes its
+    /// certificate, and the authorities for that of the client, from the ones in effect when it
+    /// starts.
     pub fn server_config(
         &self,
         listener: &Name,
+        settings: &ListenerTls,
         alpn: &[&[u8]],
     ) -> Result<Arc<ServerConfig>, rustls::Error> {
         let resolver = ListenerResolver::new(listener.clone(), self.published.clone());
-        let mut config = ServerConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(resolver));
+        let builder = ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()?;
+        let builder = match &settings.client_auth {
+            Some(_) => {
+                let verifier = ListenerVerifier::new(listener.clone(), self.published.clone());
+                builder.with_client_cert_verifier(Arc::new(verifier))
+            }
+            None => builder.with_no_client_auth(),
+        };
+        let mut config = builder.with_cert_resolver(Arc::new(resolver));
         config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
-        // Resumption: stateless tickets for TLS 1.3 and 1.2, and a cache for TLS 1.2 session
-        // IDs. Both belong to this listener and start over when it is rebuilt.
-        config.session_storage = ServerSessionMemoryCache::new(SESSION_CACHE_SIZE);
-        config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()?;
+        if settings.client_auth.is_some() {
+            // A resumed session does not show the certificate again: a client would stay in
+            // after its authority is gone.
+            config.session_storage = Arc::new(NoServerSessionStorage {});
+            config.send_tls13_tickets = 0;
+        } else {
+            // Resumption: stateless tickets for TLS 1.3 and 1.2, and a cache for TLS 1.2 session
+            // IDs. Both belong to this listener and start over when it is rebuilt.
+            config.session_storage = ServerSessionMemoryCache::new(SESSION_CACHE_SIZE);
+            config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()?;
+        }
         Ok(Arc::new(config))
     }
 

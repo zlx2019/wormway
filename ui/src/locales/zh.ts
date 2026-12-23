@@ -249,9 +249,23 @@ export const zh: Messages = {
     jwt: "JWT",
     jwtHint: "token 放在 Authorization: Bearer 里，按这套 JWT 设置校验。",
     noJwt: "不用 JWT",
+    certificate: "客户端证书",
+    certificateHint:
+      "客户端向监听器出示的证书，监听器需开启客户端证书。证书的通用名（CN）就是调用方。",
+    forward: "授权服务",
+    forwardHint:
+      "没有上述凭据的请求，逐个询问 Authelia、Authentik、oauth2-proxy 这类服务。",
+    forwardPath: "授权服务的路径",
+    forwardPathHint:
+      "询问时请求的路径。返回 2xx 放行；其他回答原样发给客户端，如跳转到登录页。",
+    copyHeaders: "传给上游的头",
+    copyHeadersHint:
+      "授权服务回答里要传给上游的头，每行一个。客户端自己发来的同名头会被删除。",
+    consumerHeader: "带调用方名称的头",
+    consumerHeaderHint: "不填时，请求放行但没有调用方名称。",
     consumers: "允许的调用方",
     consumersHint:
-      "每行一个；留空为所有调用方。开启 JWT 时，token 里带的名称也算。",
+      "每行一个；留空为所有调用方。token、客户端证书和授权服务给出的名称也算。",
     rateLimit: "限流",
     rateLimitHint: "每个周期内超过这个数的请求返回 429。",
     requests: "请求数",
@@ -362,6 +376,13 @@ export const zh: Messages = {
     unknownSniHint: "客户端发来的主机名没有任何证书覆盖时怎么办。",
     sniDefault: "使用第一张证书",
     sniReject: "拒绝握手",
+    clientAuth: "客户端证书",
+    clientAuthHint:
+      "同时要求客户端出示证书（双向 TLS）；开启后每个连接都做完整握手。",
+    clientCa: "证书颁发机构",
+    clientCaHint: "PEM 文件，客户端证书必须由其中的机构签发；相对于配置文件。",
+    clientOptional: "没有证书的客户端也放行",
+    clientOptionalHint: "路由仍可在鉴权里要求证书。",
     keepalive: "Keep-alive 超时",
     keepaliveHint: "空闲连接保持多久；0s 表示每个请求后关闭。",
     keepaliveRequests: "每个连接的请求数",

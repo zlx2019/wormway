@@ -280,11 +280,11 @@ impl JwtAlgorithm {
 }
 
 /// The authentication of a route. Requests must show the credentials of a consumer in one of
-/// the ways that are on, looked for in this order: an API key, a JWT, then Basic
-/// authentication; the first that a request carries decides. Requests without credentials, or
-/// with wrong ones, get 401; consumers that `consumers` leaves out get 403. The upstream learns
-/// the consumer from header `X-Consumer`, which Wormway removes from every request that arrives
-/// with one.
+/// the ways that are on, looked for in this order: an API key, a JWT, Basic authentication, then
+/// a client certificate; the first that a request carries decides, and `forward` decides on
+/// those that carry none. Requests without credentials, or with wrong ones, get 401; consumers
+/// that `consumers` leaves out get 403. The upstream learns the consumer from header
+/// `X-Consumer`, which Wormway removes from every request that arrives with one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -300,8 +300,17 @@ pub struct RouteAuth {
     /// value of their `consumer_claim`, which need not name a consumer of the configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt: Option<Name>,
-    /// The consumers that may pass: names of consumers, or claim values of JWTs. Without it,
-    /// every consumer.
+    /// The certificate that the client showed the listener, which must have `client_auth`. Its
+    /// consumer is the common name of its subject, or else its first alternative name, which
+    /// need not name a consumer of the configuration. Default: `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<bool>,
+    /// An authentication service, such as Authelia, Authentik or oauth2-proxy, that is asked
+    /// about every request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<ForwardAuth>,
+    /// The consumers that may pass: names of consumers, claim values of JWTs, names of client
+    /// certificates, or what the authentication service tells. Without it, every consumer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub consumers: Vec<String>,
 }
@@ -312,6 +321,16 @@ impl RouteAuth {
         self.basic.unwrap_or(false)
     }
 
+    /// Whether client certificates count.
+    pub fn certificate(&self) -> bool {
+        self.certificate.unwrap_or(false)
+    }
+
+    /// Whether consumers may come from elsewhere than the configuration.
+    pub fn has_outside_consumers(&self) -> bool {
+        self.jwt.is_some() || self.certificate() || self.forward.is_some()
+    }
+
     /// Returns the header that API keys come in, if they are on.
     pub fn api_key_header(&self) -> Option<&str> {
         match &self.api_key {
@@ -320,6 +339,30 @@ impl RouteAuth {
             Some(ApiKeyAuth::On(false)) | None => None,
         }
     }
+}
+
+/// An authentication service that decides on requests. Wormway asks it with a GET request for
+/// `path` that carries the headers of the request, cookies included, and tells its method and
+/// target in `X-Forwarded-Method` and `X-Forwarded-Uri`, next to the other `X-Forwarded-*`
+/// headers. A status from 200 to 299 lets the request pass; any other answer, such as a redirect
+/// to a login page, goes to the client as it is. Cookies that the service sets reach the client
+/// either way. When the service does not answer, the request gets 502 or 504.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ForwardAuth {
+    /// The upstream of the service.
+    pub upstream: Name,
+    /// The path to ask for, with a query if needed, such as `"/api/authz/forward-auth"`.
+    pub path: String,
+    /// Headers of its answer to pass on to the upstream of the route, such as `Remote-User`.
+    /// Those that clients send are removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_headers: Vec<HeaderName>,
+    /// The header of its answer that names the consumer, such as `Remote-User`. Without it,
+    /// requests pass without a consumer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer_header: Option<HeaderName>,
 }
 
 /// Whether a route takes API keys, and from which header.
