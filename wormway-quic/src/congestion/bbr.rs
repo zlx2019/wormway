@@ -243,6 +243,11 @@ impl Bbr {
         })
     }
 
+    /// Whether it sends little for a moment, whatever there is room for.
+    pub(super) fn is_quiet(&self) -> bool {
+        matches!(self.phase, Phase::Quiet { .. })
+    }
+
     /// Returns how much may always be on its way, in packets of `mtu` bytes: enough for the other side
     /// to answer at once.
     pub(super) fn least(mtu: u64) -> u64 {

@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use quinn::Connection;
 use quinn::congestion::{Controller, ControllerFactory};
+use tokio::sync::Notify;
 
 use self::bbr::Bbr;
 use self::brutal::Brutal;
@@ -19,6 +21,10 @@ use self::pace::Pace;
 
 /// How long a round trip takes as long as nobody knows.
 const FIRST_RTT: Duration = Duration::from_millis(100);
+/// How many bytes a connection keeps until they have arrived, at least.
+pub(crate) const LEAST_KEPT: u64 = 1 << 20;
+/// The same, at most.
+const MOST_KEPT: u64 = 32 << 20;
 
 /// How fast a connection sends. It finds that out itself, until it is told. Every connection needs
 /// one of its own, as the congestion control of its transport settings.
@@ -26,8 +32,10 @@ const FIRST_RTT: Duration = Duration::from_millis(100);
 pub struct Speed {
     /// The bytes per second that it was told, or zero.
     fixed: AtomicU64,
-    /// How many bytes may be on their way at once.
+    /// How many bytes may be on their way at once to get this fast, more or less.
     room: AtomicU64,
+    /// Tells that this has changed.
+    changed: Notify,
 }
 
 impl Speed {
@@ -42,10 +50,20 @@ impl Speed {
         self.fixed.load(Ordering::Relaxed)
     }
 
-    /// Returns how many bytes may be on their way at once to get this fast, as far as is known. To
-    /// keep more than twice as many for the connection helps nobody.
-    pub fn room(&self) -> u64 {
-        self.room.load(Ordering::Relaxed)
+    /// Has `connection`, which sends at this speed, keep as many bytes until they have arrived as it
+    /// takes to get there, whatever becomes of the way that they take. It never ends.
+    pub async fn make_room(&self, connection: &Connection) {
+        let mut kept = LEAST_KEPT;
+        loop {
+            // As much as TCP does: enough to go on with while the first half of it is on its way.
+            let room = 2 * self.room.load(Ordering::Relaxed);
+            let room = room.clamp(LEAST_KEPT, MOST_KEPT);
+            if room != kept {
+                connection.set_send_window(room);
+                kept = room;
+            }
+            self.changed.notified().await;
+        }
     }
 }
 
@@ -60,6 +78,7 @@ impl ControllerFactory for Speed {
             is_paced: false,
             bbr: Bbr::new(),
             brutal: Brutal::new(now),
+            room: 0,
         })
     }
 }
@@ -81,6 +100,21 @@ struct Sender {
     bbr: Bbr,
     /// Makes up for what gets lost, if it is told.
     brutal: Brutal,
+    /// How many bytes there was last said to be room for.
+    room: u64,
+}
+
+impl Sender {
+    /// Says that so many bytes may be on their way at once, if that makes a difference. There are
+    /// fewer for a moment every now and then, to find something out, which makes none.
+    fn say(&mut self, room: u64) {
+        let is_less = room < self.room / 2 && !self.bbr.is_quiet();
+        if room > self.room + self.room / 4 || is_less {
+            self.room = room;
+            self.speed.room.store(room, Ordering::Relaxed);
+            self.speed.changed.notify_one();
+        }
+    }
 }
 
 impl Controller for Sender {
@@ -115,7 +149,7 @@ impl Controller for Sender {
             (0, _) | (_, None) => self.bbr.window(self.mtu),
             (_, Some(speed)) => (speed * self.rtt.as_secs_f64()) as u64,
         };
-        self.speed.room.store(room, Ordering::Relaxed);
+        self.say(room);
         self.is_paced = speed.is_some();
         let speed = speed.unwrap_or_default();
         let line = (self.rtt, self.mtu);

@@ -12,7 +12,7 @@ mod visitors;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::{ServerConfig, TransportConfig, VarInt};
+use quinn::{ServerConfig, VarInt};
 use tokio::time::timeout;
 use tokio_rustls::rustls;
 use wormway_core::config::{ByteSize, Hysteria2Settings};
@@ -32,24 +32,14 @@ const PROTOCOL: &str = "Hysteria2";
 pub(crate) const ALPN: [&[u8]; 1] = [b"h3"];
 /// How long a client may take until its connection stands.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a connection lasts without a sign of its client, which sends one every now and then for
-/// as long as it needs the connection.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a connection is closed with when nothing is wrong, as HTTP/3 has it.
 const NO_ERROR: VarInt = VarInt::from_u32(0x100);
 
 /// How many streams a visitor of the web server may have open at a time, and a consumer.
 const STREAMS: (u32, u32) = (128, 1024);
-/// The same for those that go one way only, of which HTTP/3 needs a few.
-const ONE_WAY_STREAMS: u32 = 16;
-/// How many bytes a stream may be ahead of whoever reads it.
-const STREAM_WINDOW: u32 = 8 << 20;
-/// The same for all streams of a connection, before somebody has signed in on it, and then.
+/// How many bytes all streams of a connection may be ahead of whoever reads them, before somebody
+/// has signed in on it, and then.
 const WINDOW: (u32, u32) = (1 << 20, 20 << 20);
-/// How many bytes are kept for a client until they have arrived, at least and at most.
-const SEND_WINDOW: (u64, u64) = (1 << 20, 32 << 20);
-/// Room for the datagrams that wait for whoever takes them, and for those that wait to leave.
-const DATAGRAMS: (usize, usize) = (1 << 20, 512 << 10);
 
 /// What a listener that speaks Hysteria 2 has to know for all of its clients.
 pub(crate) struct Settings {
@@ -83,10 +73,15 @@ impl Settings {
         self.server.clone()
     }
 
-    /// Returns how to let a client in that gets everything at `speed`.
+    /// Returns how to let a client in that gets everything at `speed`. Until it has signed in, its
+    /// connection has the limits of a web server.
     fn for_client(&self, speed: Arc<Speed>) -> Arc<ServerConfig> {
+        let mut transport = wormway_quic::transport(speed);
+        transport
+            .max_concurrent_bidi_streams(STREAMS.0.into())
+            .receive_window(WINDOW.0.into());
         let mut server = self.server();
-        server.transport_config(Arc::new(transport(speed)));
+        server.transport_config(Arc::new(transport));
         Arc::new(server)
     }
 
@@ -107,23 +102,6 @@ impl Settings {
             receives: (!self.finds_out).then_some(self.max_receive),
         }
     }
-}
-
-/// Returns the limits of a connection whose client gets everything at `speed`. Until it has signed
-/// in, they are those of a web server.
-fn transport(speed: Arc<Speed>) -> TransportConfig {
-    let mut transport = TransportConfig::default();
-    transport
-        .max_idle_timeout(IDLE_TIMEOUT.try_into().ok())
-        .max_concurrent_bidi_streams(STREAMS.0.into())
-        .max_concurrent_uni_streams(ONE_WAY_STREAMS.into())
-        .stream_receive_window(STREAM_WINDOW.into())
-        .receive_window(WINDOW.0.into())
-        .send_window(SEND_WINDOW.0)
-        .datagram_receive_buffer_size(Some(DATAGRAMS.0))
-        .datagram_send_buffer_size(DATAGRAMS.1)
-        .congestion_controller_factory(speed);
-    transport
 }
 
 /// Serves the client of `service` that wants to connect until it is gone, or until the listener has

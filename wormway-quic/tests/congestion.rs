@@ -59,6 +59,30 @@ async fn send(down: Line, control: Factory, before: Duration, time: Duration) ->
     measured.of(down.limit.map_or(down.speed, |(speed, _)| speed))
 }
 
+/// A connection keeps as much until it has arrived as a fast line with long round trips takes, which
+/// is more than it begins with.
+#[tokio::test(start_paused = true)]
+async fn makes_room_for_fast_lines() {
+    fastrand::seed(7);
+    let down = line(320.0, 100, 1.0, 0.0);
+    for (makes_room, expected) in [(true, 0.85..1.0), (false, 0.2..0.3)] {
+        let speed = Arc::new(Speed::default());
+        let pair = Pair::connect(down, back(down), speed.clone()).await;
+        pair.server.set_send_window(1 << 20);
+        pair.flood();
+        let mut stream = pair.client.accept_uni().await.expect("a stream");
+        let measuring = async {
+            pair.measure(&mut stream, 4 * SECOND).await.expect("more");
+            pair.measure(&mut stream, 8 * SECOND).await.expect("more")
+        };
+        let measured = tokio::select! {
+            () = speed.make_room(&pair.server), if makes_room => return,
+            measured = measuring => measured.of(down.speed),
+        };
+        assert!(expected.contains(&measured.speed), "{measured:?}");
+    }
+}
+
 /// Lines are used for nearly all that they can carry, and nothing waits in front of them for long,
 /// however much room there is for that.
 #[tokio::test(start_paused = true)]

@@ -9,7 +9,7 @@ use bytes::{Buf, BytesMut};
 use quinn::Connection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, timeout};
+use tokio::time::timeout;
 use wormway_accounts::{Account, Known};
 use wormway_outbound::Destination;
 use wormway_protocols::hysteria2::{Answer, Request};
@@ -17,7 +17,7 @@ use wormway_quic::{Speed, Stream};
 use wormway_runtime::Shutdown;
 
 use super::sessions::Sessions;
-use super::{NO_ERROR, PROTOCOL, SEND_WINDOW, STREAMS, WINDOW};
+use super::{NO_ERROR, PROTOCOL, STREAMS, WINDOW};
 use crate::association::drained;
 use crate::passage::{Client, Passage};
 use crate::refusal::Refusal;
@@ -28,8 +28,6 @@ use crate::tunnel::Tunnel;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Room for the first bytes of a stream, which mostly have some for the destination behind them.
 const ROOM: usize = 4096;
-/// How often the bytes that are kept for a client are counted anew.
-const LOOK_EVERY: Duration = Duration::from_millis(100);
 
 /// A consumer that has signed in.
 #[derive(Clone)]
@@ -103,11 +101,10 @@ impl User {
         if self.service.udp {
             datagrams.spawn(Sessions::new(self.clone(), shutdown.clone()).run());
         }
+        let connection = self.connection.clone();
+        let mut room = pin!(speed.make_room(&connection));
         let mut drains = pin!(drained(Some(shutdown)));
         let mut is_draining = false;
-        let mut looks = tokio::time::interval(LOOK_EVERY);
-        looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut kept = SEND_WINDOW.0;
         loop {
             tokio::select! {
                 () = gone.cancelled() => break,
@@ -123,16 +120,8 @@ impl User {
                 Some(_) = streams.join_next() => {}
                 // It ends once the connection does, or once nothing is left.
                 Some(_) = datagrams.join_next() => {}
+                () = &mut room => {}
                 () = &mut drains, if !is_draining => is_draining = true,
-                _ = looks.tick(), if !streams.is_empty() => {
-                    // As much as TCP does: enough to go on with while the first half of it is on
-                    // its way.
-                    let room = (2 * speed.room()).clamp(SEND_WINDOW.0, SEND_WINDOW.1);
-                    if room != kept {
-                        self.connection.set_send_window(room);
-                        kept = room;
-                    }
-                }
             }
             if is_draining && streams.is_empty() && datagrams.is_empty() {
                 break;
