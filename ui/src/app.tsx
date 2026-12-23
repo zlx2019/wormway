@@ -20,6 +20,8 @@ import {
   jwt,
   ListenersPage,
   listeners,
+  OutboundsPage,
+  outbounds,
   RoutesPage,
   RulesPage,
   routes,
@@ -66,6 +68,7 @@ export function App() {
             <Route path={`consumers/${NEW}`} element={<ConsumerPage />} />
             <Route path="consumers/:name" element={<ConsumerPage />} />
             {entityRoutes(rules, <RulesPage />)}
+            {entityRoutes(outbounds, <OutboundsPage />)}
             <Route path={`jwt/${NEW}`} element={<EntityEditor kind={jwt} />} />
             <Route path="jwt/:name" element={<EntityEditor kind={jwt} />} />
             <Route path="config" element={<ConfigPage />} />

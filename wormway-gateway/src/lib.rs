@@ -8,7 +8,7 @@
 //! all listeners, the report of the health of the upstreams, and the report of the traffic of the
 //! last minute, by route and by upstream. Every request takes the snapshot in effect when it
 //! starts and keeps it until it ends; a connection that is passed on keeps its route and its
-//! upstream. Listeners with TLS present the certificates of [`Certificates`], and HTTP listeners
+//! upstream. Upstreams may be reached through the [`Outbounds`]. Listeners with TLS present the certificates of [`Certificates`], and HTTP listeners
 //! agree on HTTP/2 or HTTP/1.1 during the handshake; routes with authentication let the
 //! consumers of [`Accounts`] in. With an [`AccessLog`], every request and
 //! every connection that is passed on gets a line in it. They and their attempts at targets are
@@ -46,6 +46,7 @@ use arc_swap::ArcSwap;
 use pingora::server::configuration::ServerConf;
 use wormway_accounts::Accounts;
 use wormway_core::config::Protocol;
+use wormway_outbound::Outbounds;
 use wormway_runtime::{AccessLog, Services};
 use wormway_tls::Certificates;
 
@@ -61,6 +62,8 @@ pub struct Gateway {
     conf: ServerConf,
     /// Certificates of the listeners with TLS.
     certificates: Certificates,
+    /// The outbounds that upstreams name.
+    outbounds: Outbounds,
     /// Where the line of each request and connection goes, if the access log is on.
     access_log: Option<AccessLog>,
 }
@@ -68,8 +71,15 @@ pub struct Gateway {
 impl Gateway {
     /// Creates a gateway for a data plane with `threads` worker threads, whose listeners with
     /// TLS present `certificates` and whose routes with authentication let the consumers of
-    /// `accounts` in. The number of threads sizes the pools of idle upstream connections.
-    pub fn new(threads: usize, certificates: Certificates, accounts: Accounts) -> Self {
+    /// `accounts` in. Upstreams are reached through `outbounds`, whose engine has to be there
+    /// before that of the gateway. The number of threads sizes the pools of idle upstream
+    /// connections.
+    pub fn new(
+        threads: usize,
+        certificates: Certificates,
+        accounts: Accounts,
+        outbounds: Outbounds,
+    ) -> Self {
         let conf = ServerConf {
             threads: threads.max(1),
             ..ServerConf::default()
@@ -78,6 +88,7 @@ impl Gateway {
             snapshot: Arc::new(ArcSwap::from_pointee(GatewaySnapshot::new(accounts))),
             conf,
             certificates,
+            outbounds,
             access_log: None,
         }
     }
@@ -99,10 +110,15 @@ impl Gateway {
 
     /// Registers the gateway with `services`: the service factories of its protocols, the engine
     /// of its routes and upstreams, and the reports of the health of the upstreams and of the
-    /// traffic. The engines of the certificates and of the accounts are registered on their own,
-    /// see [`Certificates::register`] and [`Accounts::register`].
+    /// traffic. The engines of the certificates, of the accounts and of the outbounds are
+    /// registered on their own, see [`Certificates::register`], [`Accounts::register`] and
+    /// [`Outbounds::register`].
     pub fn register(self, services: &mut Services) {
-        let routing = Routing::new(self.snapshot.clone(), self.certificates.clone());
+        let routing = Routing::new(
+            self.snapshot.clone(),
+            self.certificates.clone(),
+            self.outbounds,
+        );
         let report = Report(self.snapshot.clone());
         let traffic = stats::Report(self.snapshot.clone());
         telemetry::describe();

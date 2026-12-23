@@ -30,7 +30,7 @@ use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::server::{NoServerSessionStorage, ServerSessionMemoryCache};
-use wormway_core::config::{Issue, ListenerTls, Name};
+use wormway_core::config::{Issue, ListenerTls, Name, UpstreamTls};
 use wormway_runtime::{CertificateReport, Services, TlsReport};
 use x509_parser::extensions::ParsedExtension;
 
@@ -131,17 +131,33 @@ impl Certificates {
         load::load_authorities(&self.base.join(path)).map_err(|problem| Issue::new(at, problem))
     }
 
-    /// Reads the client certificate in the PEM files at `cert` and `key`, relative to the
-    /// directory of the configuration file, and checks that the key belongs to it. Problems
-    /// come with paths under `at`, such as `<at>.cert`. It reads files, so call it on the
-    /// blocking pool.
-    pub fn read_client_certificate(
+    /// Reads the files of `tls`, the settings at `at` for connections to servers, relative to the
+    /// directory of the configuration file, and checks that the key belongs to the client
+    /// certificate. All problems are returned, with paths under `at`, such as `<at>.ca`. It
+    /// reads files, so call it on the blocking pool.
+    pub fn read_client_settings(
         &self,
-        cert: &Path,
-        key: &Path,
+        tls: &UpstreamTls,
         at: &str,
-    ) -> Result<ClientCertificate, Issue> {
-        load::load_client_certificate(&provider(), &self.base.join(cert), &self.base.join(key), at)
+    ) -> Result<ClientSettings, Vec<Issue>> {
+        let authorities = tls.ca.as_ref();
+        let authorities = authorities.map(|ca| self.read_authorities(ca, &format!("{at}.ca")));
+        let certificate = tls.cert.as_ref().zip(tls.key.as_ref()).map(|(cert, key)| {
+            let (cert, key) = (self.base.join(cert), self.base.join(key));
+            load::load_client_certificate(&provider(), &cert, &key, at)
+        });
+        match (authorities.transpose(), certificate.transpose()) {
+            (Ok(authorities), Ok(certificate)) => Ok(ClientSettings {
+                authorities,
+                certificate,
+                unchecked: !tls.verify(),
+                alpn: Vec::new(),
+            }),
+            (authorities, certificate) => {
+                let problems = [authorities.err(), certificate.err()];
+                Err(problems.into_iter().flatten().collect())
+            }
+        }
     }
 
     /// Returns the details of the certificates in effect, by name.

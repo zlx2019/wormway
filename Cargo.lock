@@ -4817,6 +4817,7 @@ dependencies = [
  "wormway-core",
  "wormway-dns",
  "wormway-gateway",
+ "wormway-outbound",
  "wormway-proxy",
  "wormway-runtime",
  "wormway-tls",
@@ -4858,7 +4859,9 @@ dependencies = [
  "tracing",
  "wormway-accounts",
  "wormway-core",
+ "wormway-dns",
  "wormway-gateway",
+ "wormway-outbound",
  "wormway-runtime",
  "wormway-tls",
 ]
@@ -4948,6 +4951,28 @@ dependencies = [
  "tracing",
  "wormway-accounts",
  "wormway-core",
+ "wormway-dns",
+ "wormway-outbound",
+ "wormway-proxy",
+ "wormway-runtime",
+ "wormway-tls",
+]
+
+[[package]]
+name = "wormway-outbound"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
+ "nix",
+ "rcgen",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "wormway-core",
+ "wormway-dns",
  "wormway-runtime",
  "wormway-tls",
 ]
@@ -4978,6 +5003,7 @@ dependencies = [
  "wormway-accounts",
  "wormway-core",
  "wormway-dns",
+ "wormway-outbound",
  "wormway-runtime",
  "wormway-tls",
 ]

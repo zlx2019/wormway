@@ -28,12 +28,12 @@ use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use wormway_accounts::Account;
+use wormway_outbound::{Destination, Host};
 use wormway_runtime::{Shutdown, Stream};
 
 use self::forward::{Answer, Server};
 use self::stream::WriteTimeout;
 use self::tasks::Tasks;
-use crate::destination::{Destination, Host};
 use crate::passage::{Client, Passage, Wish};
 use crate::refusal::Refusal;
 use crate::service::ProxyService;

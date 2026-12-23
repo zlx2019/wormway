@@ -17,6 +17,7 @@ const pages = [
   { to: "/certificates", title: "nav.certificates", end: false, also: [] },
   { to: "/consumers", title: "nav.consumers", end: false, also: ["/jwt"] },
   { to: "/rules", title: "nav.rules", end: false, also: [] },
+  { to: "/outbounds", title: "nav.outbounds", end: false, also: [] },
   { to: "/config", title: "nav.config", end: false, also: [] },
   { to: "/versions", title: "nav.versions", end: false, also: [] },
 ] as const

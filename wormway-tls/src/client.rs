@@ -12,7 +12,7 @@ use crate::load::ClientCertificate;
 use crate::provider;
 
 /// What the connections to a server check, and what they show it.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct ClientSettings {
     /// Authorities that the certificate of the server must come from, in place of those that the
     /// system trusts.
@@ -29,7 +29,7 @@ pub struct ClientSettings {
 /// Builds the rustls settings that `settings` ask for. Connections that share them can resume
 /// each other's sessions. The first call that needs the authorities of the system reads them
 /// from files, so call it on the blocking pool.
-pub fn client_config(settings: ClientSettings) -> Result<Arc<ClientConfig>, String> {
+pub fn client_config(settings: &ClientSettings) -> Result<Arc<ClientConfig>, String> {
     let provider = provider();
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -40,28 +40,28 @@ pub fn client_config(settings: ClientSettings) -> Result<Arc<ClientConfig>, Stri
             .dangerous()
             .with_custom_certificate_verifier(verifier)
     } else {
-        let authorities = match settings.authorities {
+        let authorities = match &settings.authorities {
             Some(certificates) => Arc::new(store(certificates)?),
             None => system_authorities()?,
         };
         builder.with_root_certificates(authorities)
     };
-    let mut config = match settings.certificate {
-        Some(certificate) => builder
-            .with_client_auth_cert(certificate.chain, certificate.key)
+    let mut config = match &settings.certificate {
+        Some(ClientCertificate { chain, key }) => builder
+            .with_client_auth_cert(chain.clone(), key.clone_key())
             .map_err(|error| format!("unusable client certificate: {error}"))?,
         None => builder.with_no_client_auth(),
     };
-    config.alpn_protocols = settings.alpn;
+    config.alpn_protocols.clone_from(&settings.alpn);
     Ok(Arc::new(config))
 }
 
 /// Trusts `certificates` as authorities.
-fn store(certificates: Vec<CertificateDer<'static>>) -> Result<RootCertStore, String> {
+fn store(certificates: &[CertificateDer<'static>]) -> Result<RootCertStore, String> {
     let mut store = RootCertStore::empty();
     for certificate in certificates {
         store
-            .add(certificate)
+            .add(certificate.clone())
             .map_err(|error| format!("unusable certificate authority: {error}"))?;
     }
     Ok(store)
@@ -194,7 +194,7 @@ mod tests {
         let (site, authority) = server("site.test");
         let (other, other_authority) = server("other.test");
         let trusting = |certificate: &CertificateDer<'static>| {
-            client_config(ClientSettings {
+            client_config(&ClientSettings {
                 authorities: Some(vec![certificate.clone()]),
                 alpn: vec![b"h2".to_vec()],
                 ..ClientSettings::default()
@@ -206,7 +206,7 @@ mod tests {
         handshake(trusting(&other_authority), site.clone()).expect_err("another authority");
         handshake(trusting(&other_authority), other.clone()).expect_err("another name");
 
-        let unchecked = client_config(ClientSettings {
+        let unchecked = client_config(&ClientSettings {
             unchecked: true,
             ..ClientSettings::default()
         })
@@ -218,7 +218,7 @@ mod tests {
     /// Authorities that are no certificates are refused.
     #[test]
     fn refuses_broken_authorities() {
-        let broken = client_config(ClientSettings {
+        let broken = client_config(&ClientSettings {
             authorities: Some(vec![CertificateDer::from(b"no certificate".to_vec())]),
             ..ClientSettings::default()
         });

@@ -12,6 +12,7 @@ export const en = {
     certificates: "Certificates",
     consumers: "Consumers",
     rules: "Proxy rules",
+    outbounds: "Outbounds",
     config: "Configuration",
     versions: "Versions",
   },
@@ -388,6 +389,9 @@ export const en = {
     bind: "Connect from",
     bindHint:
       "Addresses of this machine, one per line, used in turn; the system chooses when empty.",
+    outbound: "Outbound",
+    outboundHint:
+      "How to get to the targets. Another proxy may lead into their network, and looks up their host names then.",
     timeouts: "Time limits",
     connect: "Connect",
     read: "Read",
@@ -415,8 +419,8 @@ export const en = {
     tls: "TLS",
     tlsHint: "Connects to the targets over TLS.",
     sni: "Server name",
-    sniHint: "The host name of the target by default.",
-    verify: "Check the certificates of the targets",
+    sniHint: "The host name of the server by default.",
+    verify: "Check the certificates of the servers",
     ca: "Certificate authorities",
     caHint:
       "A PEM file that replaces the authorities of the system, relative to the configuration file.",
@@ -636,7 +640,8 @@ export const en = {
       "Where the connections of the proxies go. Of the rules that match, the one with the highest priority decides, then the first by name; without any, connections go straight to their destination.",
     new: "New rule",
     outbound: "Outbound",
-    outboundHint: "What happens to the connections that the rule is for.",
+    outboundHint:
+      "Where the connections go that the rule is for: straight on, nowhere, or through one of the outbounds.",
     direct: "direct: straight to the destination",
     block: "block: refused",
     priority: "Priority",
@@ -666,6 +671,39 @@ export const en = {
     consumersHint: "Those that the connections are from; anyone when none.",
     clientIps: "Client addresses",
     clientIpsHint: "One IP address or network per line; any client when empty.",
+  },
+  outbounds: {
+    title: "Outbounds",
+    description:
+      "Ways out for connections, which proxy rules and upstreams choose: through another proxy, or from certain addresses of this machine.",
+    new: "New outbound",
+    protocol: "Kind",
+    socks5: "Another proxy, with SOCKS5",
+    httpProxy: "Another proxy, with HTTP (CONNECT)",
+    direct: "Straight, from certain addresses",
+    proxyHint:
+      "The other proxy looks names up itself, and decides who gets where: the private networks setting of listeners does not hold for it.",
+    directHint:
+      "Connections go straight to their destination, from the addresses below.",
+    address: "Address",
+    addressHint:
+      "The host name or IP address of the other proxy, with its port.",
+    signIn: "Sign in",
+    signInHint: "For proxies that want a name and a password.",
+    username: "Name",
+    password: "Password",
+    passwordHint:
+      "The configuration only refers to it: an environment variable of Wormway, or a file on its machine.",
+    udp: "Pass datagrams on",
+    udpHint:
+      "They are not encrypted, so with TLS this is off by default. Without it, datagrams that a rule sends here are dropped.",
+    pipelining: "Send everything at once",
+    pipeliningHint:
+      "Saves two round trips for each connection, which counts when the proxy is far away. A few simple proxies cannot take it.",
+    bind: "Connect from",
+    bindHint:
+      "Addresses of this machine, one per line, used in turn. Destinations are reached with the versions of IP among them only. Any when empty.",
+    tlsHint: "Speak TLS with the other proxy.",
   },
   jwt: {
     title: "JWT settings",

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::io;
 
-use wormway_dns::LookupError;
+use wormway_outbound::{ConnectError, Failure};
 
 /// Why a client does not get what it asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,36 +144,26 @@ impl From<wormway_accounts::Refusal> for Refusal {
     }
 }
 
-impl From<LookupError> for Refusal {
-    /// The destination has no address, or nobody knows it.
-    fn from(error: LookupError) -> Self {
-        match error {
-            LookupError::NotFound => Self::new(502, Reply::HostUnreachable, "no such host"),
-            LookupError::Failed(_) => Self {
-                detail: Some(error.to_string()),
-                ..Self::new(
-                    502,
-                    Reply::HostUnreachable,
-                    "the host could not be looked up",
-                )
-            },
-        }
-    }
-}
-
-impl From<io::Error> for Refusal {
-    /// The destination does not take the connection.
-    fn from(error: io::Error) -> Self {
-        let (reply, reason) = match error.kind() {
-            io::ErrorKind::TimedOut => return Self::timed_out(),
-            io::ErrorKind::ConnectionRefused => (Reply::ConnectionRefused, "connection refused"),
-            io::ErrorKind::NetworkUnreachable => (Reply::NetworkUnreachable, "network unreachable"),
-            io::ErrorKind::HostUnreachable => (Reply::HostUnreachable, "host unreachable"),
-            _ => (Reply::Failed, "connecting failed"),
+impl From<ConnectError> for Refusal {
+    /// Clients get to know what it is about their destination, and nothing about the way there.
+    fn from(error: ConnectError) -> Self {
+        let (status, reply, reason) = match error.failure {
+            Failure::NoSuchHost => (502, Reply::HostUnreachable, "no such host"),
+            Failure::NotLookedUp => (
+                502,
+                Reply::HostUnreachable,
+                "the host could not be looked up",
+            ),
+            Failure::Refused => (502, Reply::ConnectionRefused, "connection refused"),
+            Failure::NetworkUnreachable => (502, Reply::NetworkUnreachable, "network unreachable"),
+            Failure::HostUnreachable => (502, Reply::HostUnreachable, "host unreachable"),
+            Failure::TimedOut => (504, Reply::HostUnreachable, "connecting timed out"),
+            Failure::NotAllowed => (403, Reply::NotAllowed, "the next proxy does not allow it"),
+            Failure::Outbound | Failure::Other => (502, Reply::Failed, "connecting failed"),
         };
         Self {
-            detail: Some(error.to_string()),
-            ..Self::new(502, reply, reason)
+            detail: Some(error.detail),
+            ..Self::new(status, reply, reason)
         }
     }
 }
@@ -186,29 +176,24 @@ mod tests {
     /// this side.
     #[test]
     fn tells_failures_apart() {
-        for (kind, status, reply) in [
-            (
-                io::ErrorKind::ConnectionRefused,
-                502,
-                Reply::ConnectionRefused,
-            ),
-            (
-                io::ErrorKind::NetworkUnreachable,
-                502,
-                Reply::NetworkUnreachable,
-            ),
-            (io::ErrorKind::HostUnreachable, 502, Reply::HostUnreachable),
-            (io::ErrorKind::TimedOut, 504, Reply::HostUnreachable),
-            (io::ErrorKind::PermissionDenied, 502, Reply::Failed),
+        for (failure, status, reply) in [
+            (Failure::NoSuchHost, 502, Reply::HostUnreachable),
+            (Failure::NotLookedUp, 502, Reply::HostUnreachable),
+            (Failure::Refused, 502, Reply::ConnectionRefused),
+            (Failure::NetworkUnreachable, 502, Reply::NetworkUnreachable),
+            (Failure::HostUnreachable, 502, Reply::HostUnreachable),
+            (Failure::TimedOut, 504, Reply::HostUnreachable),
+            (Failure::NotAllowed, 403, Reply::NotAllowed),
+            (Failure::Outbound, 502, Reply::Failed),
+            (Failure::Other, 502, Reply::Failed),
         ] {
-            let refusal = Refusal::from(io::Error::from(kind));
-            assert_eq!((refusal.status, refusal.reply), (status, reply), "{kind}");
+            let detail = "10.0.0.53 is down".to_owned();
+            let refusal = Refusal::from(ConnectError { failure, detail });
+            let told = (refusal.status, refusal.reply);
+            assert_eq!(told, (status, reply), "{failure:?}");
+            assert!(!refusal.reason.contains("10.0.0.53"));
+            assert_eq!(refusal.into_error(), "10.0.0.53 is down");
         }
-        let failed = Refusal::from(LookupError::Failed("10.0.0.53 is down".to_owned()));
-        assert_eq!((failed.status, failed.reply), (502, Reply::HostUnreachable));
-        assert!(!failed.reason.contains("10.0.0.53"));
-        assert!(failed.into_error().contains("10.0.0.53"));
-        assert_eq!(Refusal::from(LookupError::NotFound).reason, "no such host");
     }
 
     /// Wrong credentials look the same whatever is wrong with them; consumers that may not come

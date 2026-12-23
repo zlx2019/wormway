@@ -10,6 +10,7 @@ use tokio::runtime::Handle;
 use wormway_accounts::Accounts;
 use wormway_core::config::Config;
 use wormway_dns::Resolver;
+use wormway_outbound::Outbounds;
 use wormway_proxy::Proxy;
 use wormway_runtime::{AccessLog, Server, Services};
 use wormway_tls::Certificates;
@@ -78,7 +79,10 @@ pub async fn start(text: &str, dir: &Path, access_log: Option<AccessLog>) -> Ser
     certificates.register(&mut services);
     let accounts = Accounts::new();
     accounts.register(&mut services);
-    let proxy = Proxy::new(accounts, certificates, Resolver::new(config.dns.clone()));
+    let resolver = Resolver::new(config.dns.clone());
+    let outbounds = Outbounds::new(resolver.clone(), certificates.clone());
+    outbounds.register(&mut services);
+    let proxy = Proxy::new(accounts, certificates, resolver, outbounds);
     match access_log {
         Some(access_log) => proxy.with_access_log(access_log),
         None => proxy,

@@ -3,18 +3,16 @@
 //!
 //! [`Proxy`] serves the listeners with protocol `socks5`, `http_proxy` and `mixed`. A client signs
 //! in as a consumer unless the listener has no `auth`, and asks for a connection to a destination,
-//! or sends a plain HTTP request for a server. The first of the rules that match decides whether
-//! that goes straight to the destination or nowhere. Destinations that are not on the internet
-//! are refused unless the listener has `private_networks`, whatever names stand for them.
+//! or sends a plain HTTP request for a server. The first of the rules that match decides which
+//! outbound that goes through: straight to the destination, to another proxy, or nowhere. What
+//! goes straight out does not get to destinations that are not on the internet unless the
+//! listener has `private_networks`, whatever names stand for them.
 //!
 //! What clients ask for counts towards the limits of their consumer, and each connection and each
 //! request gets a line in the access log.
 
-mod address;
 mod association;
 mod datagrams;
-mod destination;
-mod dial;
 mod guard;
 mod http;
 mod passage;
@@ -31,6 +29,7 @@ use arc_swap::ArcSwapOption;
 use wormway_accounts::Accounts;
 use wormway_core::config::Protocol;
 use wormway_dns::Resolver;
+use wormway_outbound::Outbounds;
 use wormway_runtime::{AccessLog, Services};
 use wormway_tls::Certificates;
 
@@ -42,13 +41,22 @@ use crate::service::{ProxyListeners, Shared};
 pub struct Proxy {
     /// What their listeners share.
     shared: Shared,
+    /// The outbounds that rules name.
+    outbounds: Outbounds,
 }
 
 impl Proxy {
     /// Proxies for the consumers with `accounts`, with the certificates of `certificates` for
-    /// listeners with TLS. `resolver` looks up the names of destinations.
-    pub fn new(accounts: Accounts, certificates: Certificates, resolver: Resolver) -> Self {
+    /// listeners with TLS. What goes straight out has its name looked up by `resolver`; the rest
+    /// goes through `outbounds`, whose engine has to be there before that of the proxies.
+    pub fn new(
+        accounts: Accounts,
+        certificates: Certificates,
+        resolver: Resolver,
+        outbounds: Outbounds,
+    ) -> Self {
         Self {
+            outbounds,
             shared: Shared {
                 accounts,
                 certificates,
@@ -70,7 +78,10 @@ impl Proxy {
     /// Registers the protocols of the proxies and the engine of their rules.
     pub fn register(self, services: &mut Services) {
         telemetry::describe();
-        services.add_engine(Ruling(self.shared.rules.clone()));
+        services.add_engine(Ruling {
+            target: self.shared.rules.clone(),
+            outbounds: self.outbounds,
+        });
         let listeners = ProxyListeners(Arc::new(self.shared));
         for protocol in [Protocol::Socks5, Protocol::HttpProxy, Protocol::Mixed] {
             services.register(protocol, listeners.clone());

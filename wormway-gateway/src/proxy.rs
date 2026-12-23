@@ -998,7 +998,7 @@ impl Proxy {
                 .upstream
                 .as_ref()
                 .map(|upstream| upstream.name().clone()),
-            target: ctx.tried.last().map(|target| endpoint(&target.addr)),
+            target: ctx.tried.last().map(endpoint),
             upstream_duration: ctx.upstream_duration,
             consumer: ctx.consumer.clone(),
             request_id: Some(ctx.request_id.as_str().to_owned()),

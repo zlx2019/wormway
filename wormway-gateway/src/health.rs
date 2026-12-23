@@ -517,7 +517,7 @@ mod tests {
 
     /// The health of an upstream with `settings`, reached without TLS.
     fn health(settings: &Upstream) -> Arc<UpstreamHealth> {
-        let connect = Arc::new(Connect::new(UpstreamProtocol::H1, None, &[]));
+        let connect = Arc::new(Connect::new(UpstreamProtocol::H1, None, &[], None));
         let prober = Arc::new(Prober::default());
         UpstreamHealth::new(&"app".parse().unwrap(), settings, prober, connect).unwrap()
     }

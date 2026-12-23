@@ -21,13 +21,13 @@ use hyper::client::conn::http1::{Builder, SendRequest};
 use hyper_util::rt::TokioIo;
 use wormway_accounts::Account;
 use wormway_core::config::Name;
+use wormway_outbound::{Destination, Host, Outbound};
 
 use super::stream::Metered;
 use super::{Body, MAX_BUFFER, Visit, describe, lock};
-use crate::destination::{Destination, Host};
 use crate::passage::{Passage, Tally};
 use crate::refusal::Refusal;
-use crate::rules::{Outbound, Rules};
+use crate::rules::Rules;
 use crate::tunnel::CONSUMER_GONE;
 
 /// The port of URLs without one.
@@ -52,7 +52,7 @@ pub(super) struct Server {
     rule: Option<Name>,
     /// The outbound that it goes through.
     outbound: Option<Arc<Outbound>>,
-    /// The address of the server.
+    /// The address of the server, or of the proxy that leads there.
     target: Option<SocketAddr>,
     /// Why it was ended from this side, if it was.
     ended: Arc<OnceLock<Refusal>>,

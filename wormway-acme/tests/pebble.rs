@@ -14,7 +14,9 @@ use tokio::time::Instant;
 use wormway_accounts::Accounts;
 use wormway_acme::Acme;
 use wormway_core::config::{Config, Name};
+use wormway_dns::Resolver;
 use wormway_gateway::Gateway;
+use wormway_outbound::Outbounds;
 use wormway_runtime::{Server, Services};
 use wormway_tls::Certificates;
 
@@ -77,7 +79,10 @@ async fn issues_certificates_through_pebble() {
     acme.register(&mut services);
     let accounts = Accounts::new();
     accounts.register(&mut services);
-    Gateway::new(2, certificates.clone(), accounts).register(&mut services);
+    let resolver = Resolver::new(config.dns.clone());
+    let outbounds = Outbounds::new(resolver, certificates.clone());
+    outbounds.register(&mut services);
+    Gateway::new(2, certificates.clone(), accounts, outbounds).register(&mut services);
     let _server = Server::start(Handle::current(), services, config)
         .await
         .expect("server");

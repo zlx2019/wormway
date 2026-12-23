@@ -19,6 +19,7 @@ use wormway_core::config::{AdminSettings, Config, ConfigError, ConfigSource, Dyn
 use wormway_core::time::LogTime;
 use wormway_dns::Resolver;
 use wormway_gateway::Gateway;
+use wormway_outbound::Outbounds;
 use wormway_proxy::Proxy;
 use wormway_runtime::{AccessLog, ApplyError, Server, Services, Snapshot};
 use wormway_tls::Certificates;
@@ -129,7 +130,8 @@ fn data_plane(threads: usize) -> std::io::Result<Runtime> {
 
 /// Service factories and engines of the protocols built into this binary, with the static settings
 /// of `config`: the certificates, ACME, which keeps its accounts and certificates in `store`, the
-/// consumers, the proxies and the gateway, both of which write to `access_log` if set. `threads`
+/// consumers, the outbounds, and the proxies and the gateway, which send connections through them
+/// and write to `access_log` if set. `threads`
 /// is the number of data-plane workers; relative paths are resolved against `config_dir`. Returns
 /// ACME as well, to run it.
 fn services(
@@ -148,8 +150,15 @@ fn services(
     let accounts = Accounts::new();
     accounts.register(&mut services);
     let resolver = Resolver::new(config.dns.clone());
-    let mut proxy = Proxy::new(accounts.clone(), certificates.clone(), resolver);
-    let mut gateway = Gateway::new(threads, certificates, accounts)
+    let outbounds = Outbounds::new(resolver.clone(), certificates.clone());
+    outbounds.register(&mut services);
+    let mut proxy = Proxy::new(
+        accounts.clone(),
+        certificates.clone(),
+        resolver,
+        outbounds.clone(),
+    );
+    let mut gateway = Gateway::new(threads, certificates, accounts, outbounds)
         .with_upstream_keepalive_pool_size(config.server.upstream_keepalive_pool_size);
     if let Some(access_log) = access_log {
         proxy = proxy.with_access_log(access_log.clone());

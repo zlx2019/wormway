@@ -222,7 +222,7 @@ async fn build(settings: &DnsSettings, tls: Option<ClientConfig>) -> Result<Toki
             Some(tls) => tls,
             None => {
                 // Reads the authorities of the system.
-                let read = || client_config(ClientSettings::default());
+                let read = || client_config(&ClientSettings::default());
                 let read = tokio::task::spawn_blocking(read).await;
                 (*read.map_err(|error| error.to_string())??).clone()
             }

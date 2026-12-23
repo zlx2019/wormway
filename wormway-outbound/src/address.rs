@@ -1,21 +1,72 @@
 //! Destinations as SOCKS5 writes them, which others have taken over: a byte for the kind of the
-//! host, the host, and the port.
+//! host, the host, and the port. Datagrams have theirs in front, after three bytes of which the
+//! last one is the number of the fragment.
 
 use std::net::{IpAddr, SocketAddr};
 
 use crate::destination::{Destination, Host};
 
 /// The kind of IPv4 addresses.
-pub(crate) const IPV4: u8 = 1;
+pub const IPV4: u8 = 1;
 /// The kind of names, which have their length in front.
-pub(crate) const NAME: u8 = 3;
+pub const NAME: u8 = 3;
 /// The kind of IPv6 addresses.
-pub(crate) const IPV6: u8 = 4;
+pub const IPV6: u8 = 4;
 /// Room for any IP address with its port.
-pub(crate) const MAX_LEN: usize = 19;
+pub const MAX_LEN: usize = 19;
+/// What comes before the destination of a datagram, all of it 0 for whole ones.
+pub const PREFIX: [u8; 3] = [0; 3];
+
+/// What goes in front of a datagram.
+pub struct Header {
+    /// The bytes, and room for the longest destination.
+    bytes: [u8; PREFIX.len() + 1 + 1 + 255 + 2],
+    /// How many there are.
+    length: usize,
+}
+
+impl Header {
+    /// What goes in front of a datagram for the destination that is `written`, or from there.
+    /// Nothing is that long but what is none.
+    pub fn new(written: &[u8]) -> Option<Self> {
+        let mut header = Self {
+            bytes: [0; _],
+            length: PREFIX.len() + written.len(),
+        };
+        let place = header.bytes.get_mut(PREFIX.len()..header.length)?;
+        place.copy_from_slice(written);
+        Some(header)
+    }
+
+    /// Returns the bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+/// Splits a datagram into the destination in front, as it is written, and what is for that.
+/// Fragments are nobody's, as for most others.
+pub fn split(datagram: &[u8]) -> Option<(&[u8], &[u8])> {
+    let ([_, _, fragment], rest) = datagram.split_first_chunk()?;
+    if *fragment != 0 {
+        return None;
+    }
+    rest.split_at_checked(length(rest)?)
+}
+
+/// Writes `destination`. Names have room, since none has more than 253 bytes.
+pub fn write(destination: &Destination) -> Vec<u8> {
+    let Destination { host, port } = destination;
+    let name = match host {
+        Host::Ip(ip) => return Written::from(SocketAddr::new(*ip, *port)).as_bytes().into(),
+        Host::Name(name) => name.as_str().as_bytes(),
+    };
+    let length = u8::try_from(name.len()).unwrap_or(u8::MAX);
+    [&[NAME, length], name, &port.to_be_bytes()].concat()
+}
 
 /// Returns how long the destination is that `bytes` start with, if there is one.
-pub(crate) fn length(bytes: &[u8]) -> Option<usize> {
+pub fn length(bytes: &[u8]) -> Option<usize> {
     match bytes {
         [IPV4, ..] => Some(1 + 4 + 2),
         [NAME, length, ..] => Some(1 + 1 + usize::from(*length) + 2),
@@ -25,7 +76,7 @@ pub(crate) fn length(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Reads the destination that `written` is, as long as [`length`] says.
-pub(crate) fn read(written: &[u8]) -> Option<Destination> {
+pub fn read(written: &[u8]) -> Option<Destination> {
     let (rest, port) = written.split_last_chunk::<2>()?;
     let (kind, host) = rest.split_first()?;
     let host = match *kind {
@@ -39,7 +90,7 @@ pub(crate) fn read(written: &[u8]) -> Option<Destination> {
 
 /// An IP address with its port, as SOCKS5 writes them.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Written {
+pub struct Written {
     /// The bytes, and room for more.
     bytes: [u8; MAX_LEN],
     /// How many there are.
@@ -69,7 +120,7 @@ impl From<SocketAddr> for Written {
 
 impl Written {
     /// Returns the bytes.
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.length]
     }
 }
@@ -91,8 +142,27 @@ mod tests {
         let named = b"\x03\x09Site.Test\x01\xbb";
         assert_eq!(length(named), Some(named.len()));
         assert_eq!(read(named).unwrap().to_string(), "site.test:443");
+        assert_eq!(write(&read(named).unwrap()), b"\x03\x09site.test\x01\xbb");
         let mapped: SocketAddr = "[::ffff:192.0.2.1]:53".parse().unwrap();
         assert_eq!(Written::from(mapped).as_bytes()[0], IPV4);
+    }
+
+    /// Datagrams are split behind their destination, and what is none is dropped.
+    #[test]
+    fn splits_datagrams() {
+        let to = Written::from("192.0.2.1:53".parse::<SocketAddr>().unwrap());
+        let header = Header::new(to.as_bytes()).unwrap();
+        assert_eq!(header.as_bytes(), b"\0\0\0\x01\xc0\x00\x02\x01\x00\x35");
+        let datagram = [header.as_bytes(), b"payload"].concat();
+        assert_eq!(split(&datagram), Some((to.as_bytes(), &b"payload"[..])));
+        assert_eq!(split(header.as_bytes()), Some((to.as_bytes(), &b""[..])));
+        assert!(Header::new(&[0; 259]).is_some() && Header::new(&[0; 260]).is_none());
+        for broken in [&b""[..], b"\0\0\0", b"\0\0\0\x01\xc0", b"\0\0\0\x09aaaaaaa"] {
+            assert_eq!(split(broken), None, "{broken:?}");
+        }
+        let mut fragment = datagram.clone();
+        fragment[2] = 1;
+        assert_eq!(split(&fragment), None);
     }
 
     /// What is no destination, or none that can be reached, is not taken for one.

@@ -12,6 +12,7 @@ import {
   TextSetting,
   useSetting,
 } from "@/components/draft"
+import { useNames } from "@/components/entity"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   Field,
@@ -29,6 +30,7 @@ import { isObject } from "@/lib/draft"
 export function UpstreamForm() {
   const { t } = useTranslation()
   const balance = useSetting("balance").value
+  const outbounds = useNames("outbounds")
   return (
     <FieldGroup>
       <RowsSetting
@@ -86,6 +88,16 @@ export function UpstreamForm() {
         path="bind"
         label={t("upstreams.bind")}
         hint={t("upstreams.bindHint")}
+      />
+      <SelectSetting
+        path="outbound"
+        label={t("upstreams.outbound")}
+        hint={t("upstreams.outboundHint")}
+        options={[
+          { value: "direct", label: t("rules.direct") },
+          ...outbounds.map((name) => ({ value: name, label: name })),
+        ]}
+        implied="direct"
       />
       <Group title={t("upstreams.timeouts")}>
         <TextSetting
@@ -183,40 +195,44 @@ export function UpstreamForm() {
           placeholder="10s"
         />
       </Section>
-      <Section
-        path="tls"
-        title={t("upstreams.tls")}
-        hint={t("upstreams.tlsHint")}
-        initial={{}}
-      >
-        <TextSetting
-          path="tls.sni"
-          label={t("upstreams.sni")}
-          hint={t("upstreams.sniHint")}
-        />
-        <SwitchSetting
-          path="tls.verify"
-          label={t("upstreams.verify")}
-          fallback={true}
-        />
-        <TextSetting
-          path="tls.ca"
-          label={t("upstreams.ca")}
-          hint={t("upstreams.caHint")}
-          placeholder="certs/ca.pem"
-        />
-        <TextSetting
-          path="tls.cert"
-          label={t("upstreams.clientCert")}
-          placeholder="certs/client.crt"
-        />
-        <TextSetting
-          path="tls.key"
-          label={t("upstreams.clientKey")}
-          placeholder="certs/client.key"
-        />
-      </Section>
+      <TlsSection hint={t("upstreams.tlsHint")} />
     </FieldGroup>
+  )
+}
+
+/** TLS to the servers of an entity, explained by `hint`: the name and the authorities to check
+ * them against, and the certificate for those that ask for one. */
+export function TlsSection({ hint }: { hint: string }) {
+  const { t } = useTranslation()
+  return (
+    <Section path="tls" title={t("upstreams.tls")} hint={hint} initial={{}}>
+      <TextSetting
+        path="tls.sni"
+        label={t("upstreams.sni")}
+        hint={t("upstreams.sniHint")}
+      />
+      <SwitchSetting
+        path="tls.verify"
+        label={t("upstreams.verify")}
+        fallback={true}
+      />
+      <TextSetting
+        path="tls.ca"
+        label={t("upstreams.ca")}
+        hint={t("upstreams.caHint")}
+        placeholder="certs/ca.pem"
+      />
+      <TextSetting
+        path="tls.cert"
+        label={t("upstreams.clientCert")}
+        placeholder="certs/client.crt"
+      />
+      <TextSetting
+        path="tls.key"
+        label={t("upstreams.clientKey")}
+        placeholder="certs/client.key"
+      />
+    </Section>
   )
 }
 

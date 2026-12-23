@@ -241,7 +241,7 @@ mod tests {
 
     /// The first bytes of a client that asks for `host`, or names none if it is an address.
     fn client(host: &'static str) -> Vec<u8> {
-        let config = client_config(ClientSettings {
+        let config = client_config(&ClientSettings {
             unchecked: true,
             ..ClientSettings::default()
         });

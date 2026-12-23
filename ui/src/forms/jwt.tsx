@@ -54,6 +54,8 @@ export function JwtForm() {
           path="secret"
           label={t("jwt.secret")}
           hint={t("jwt.secretHint")}
+          variable="JWT_SECRET"
+          file="secrets/jwt.key"
         />
       ) : (
         <TextSetting

@@ -10,7 +10,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{Duration, HeaderName};
+use super::{Duration, HeaderName, Name};
 
 /// A group of servers that requests are balanced over.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +52,10 @@ pub struct Upstream {
     /// several, or to have more ports than one address has. Default: the system chooses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bind: Vec<IpAddr>,
+    /// Connect to the targets through this entry in `outbounds`, such as another proxy that leads
+    /// into their network, which then looks up the host names of the targets. Default: straight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<Name>,
     /// The protocol spoken with the targets. Default: `"h1"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<UpstreamProtocol>,
@@ -661,7 +665,7 @@ impl schemars::JsonSchema for Target {
     /// Either form; keep the weight bounds in sync with `Target`.
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "A server of an upstream: its address, such as \"10.0.0.1:8080\", \"api.internal:8080\" or \"unix:/run/app.sock\", or a table with more settings. Host names are resolved when the configuration is applied and every 30 seconds after.",
+            "description": "A server of an upstream: its address, such as \"10.0.0.1:8080\", \"api.internal:8080\" or \"unix:/run/app.sock\", or a table with more settings. Host names are resolved when the configuration is applied and every 30 seconds after, or by the proxy that the outbound of the upstream leads to.",
             "anyOf": [
                 { "type": "string" },
                 {

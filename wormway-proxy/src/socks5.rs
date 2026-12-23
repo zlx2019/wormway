@@ -9,11 +9,11 @@ use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Instant, timeout, timeout_at};
 use wormway_accounts::Account;
+use wormway_outbound::address::{self, Written};
+use wormway_outbound::{Destination, Host};
 use wormway_runtime::Stream;
 
-use crate::address::{self, Written};
 use crate::association::Association;
-use crate::destination::{Destination, Host};
 use crate::passage::{Client, Passage, Wish};
 use crate::refusal::{Refusal, Reply};
 use crate::service::{Opened, ProxyService};

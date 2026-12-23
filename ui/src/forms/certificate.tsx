@@ -89,6 +89,8 @@ export function CertificateForm() {
                 path="acme.dns.api_token"
                 label={t("certificates.apiToken")}
                 hint={t("certificates.apiTokenHint")}
+                variable="CLOUDFLARE_API_TOKEN"
+                file="secrets/dns.token"
               />
             </Section>
           )}

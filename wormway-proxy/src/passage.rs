@@ -10,11 +10,11 @@ use std::time::{Duration, Instant, SystemTime};
 use http::Method;
 use wormway_accounts::{Account, Session};
 use wormway_core::config::{Name, Transport};
+use wormway_outbound::{Destination, Host, Outbound};
 use wormway_runtime::{Counted, Direction, Endpoint, Meter, Pass, Record};
 
-use crate::destination::{Destination, Host};
 use crate::refusal::Refusal;
-use crate::rules::{Asked, Outbound};
+use crate::rules::Asked;
 use crate::service::ProxyService;
 
 /// A client of a proxy.
@@ -199,7 +199,7 @@ impl Drop for Passage {
         if self.withdrawn {
             return;
         }
-        let outbound = self.outbound.as_ref().map(|outbound| &outbound.name);
+        let outbound = self.outbound.as_ref().map(|outbound| outbound.name());
         self.service.metrics.record(outbound, self.status);
         let Some(access_log) = &self.service.shared.access_log else {
             return;

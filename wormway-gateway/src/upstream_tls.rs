@@ -13,7 +13,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::TlsConnector;
 use wormway_core::config::{Issue, Name, UpstreamTls};
 use wormway_runtime::Stream;
-use wormway_tls::{Certificates, ClientCertificate, ClientSettings, client_config};
+use wormway_tls::{Certificates, client_config};
 
 use crate::upstream::TargetHost;
 
@@ -49,42 +49,18 @@ impl PeerTls {
         let at = format!("upstreams.{name}.tls");
         let (files, certificates) = (settings.clone(), certificates.clone());
         let read = tokio::task::spawn_blocking(move || {
-            let ca = files
-                .ca
-                .as_ref()
-                .map(|ca| certificates.read_authorities(ca, &format!("{at}.ca")))
-                .transpose();
-            let client = match (&files.cert, &files.key) {
-                (Some(cert), Some(key)) => certificates
-                    .read_client_certificate(cert, key, &at)
-                    .map(Some),
-                _ => Ok(None),
-            };
-            let connector = match (&ca, &client) {
-                (Ok(ca), Ok(client)) if passes_on => {
-                    connector(ca.as_deref(), client.as_ref(), files.verify())
-                        .map(Some)
-                        .map_err(|problem| Issue::new(&at, problem))
-                }
-                _ => Ok(None),
-            };
-            (ca, client, connector)
+            let read = certificates.read_client_settings(&files, &at)?;
+            let config = passes_on.then(|| client_config(&read)).transpose();
+            let config = config.map_err(|problem| vec![Issue::new(&at, problem)])?;
+            Ok::<_, Vec<Issue>>((read, config.map(TlsConnector::from)))
         });
-        let (ca, client, connector) = read.await.map_err(|error| {
+        let (read, connector) = read.await.map_err(|error| {
             vec![Issue::new(
                 format!("upstreams.{name}.tls"),
                 format!("cannot read the files: {error}"),
             )]
-        })?;
-        let problems = [
-            ca.as_ref().err(),
-            client.as_ref().err(),
-            connector.as_ref().err(),
-        ];
-        let issues: Vec<Issue> = problems.into_iter().flatten().cloned().collect();
-        let (Ok(ca), Ok(client), Ok(connector)) = (ca, client, connector) else {
-            return Err(issues);
-        };
+        })??;
+        let (ca, client) = (read.authorities, read.certificate);
         let group_key = group_key(ca.as_deref(), client.as_ref().map(|client| &*client.chain));
         Ok(Self {
             sni: settings.sni.clone(),
@@ -155,26 +131,6 @@ impl PeerTls {
     pub(crate) fn group_key(&self) -> u64 {
         self.group_key
     }
-}
-
-/// Returns what makes the handshakes with targets whose certificates come from `ca`, or from
-/// the authorities of the system, unless they are not to be checked, and shows them `client`.
-/// It may read files, so call it on the blocking pool.
-fn connector(
-    ca: Option<&[CertificateDer<'static>]>,
-    client: Option<&ClientCertificate>,
-    verify: bool,
-) -> Result<TlsConnector, String> {
-    let config = client_config(ClientSettings {
-        authorities: ca.map(<[_]>::to_vec),
-        certificate: client.map(|client| ClientCertificate {
-            chain: client.chain.clone(),
-            key: client.key.clone_key(),
-        }),
-        unchecked: !verify,
-        alpn: Vec::new(),
-    })?;
-    Ok(TlsConnector::from(config))
 }
 
 /// Returns the key that keeps connections made with authorities `ca` and client certificate

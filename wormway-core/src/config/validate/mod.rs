@@ -1,5 +1,6 @@
 //! Rules that span fields. Each check appends to a list, so one run reports every problem.
 
+mod outbounds;
 mod passed_on;
 mod proxies;
 
@@ -11,8 +12,8 @@ use super::upstream::is_host_name;
 use super::{
     AccessLogFormat, AcmeChallenge, ApiKeyHash, Balance, Config, ConfigSource, Duration, Files,
     HashKey, HeaderName, HeaderRules, HealthCheckKind, Issue, LimitKey, Name, PathPattern,
-    Placeholder, Redirect, Rewrite, Route, Target, TargetAddress, Template, TextRegex, Upstream,
-    UpstreamProtocol, ValueCondition,
+    Placeholder, Redirect, Rewrite, Route, Rule, Target, TargetAddress, Template, TextRegex,
+    Upstream, UpstreamProtocol, UpstreamTls, ValueCondition,
 };
 use crate::routing::{is_hidden, normalize_path};
 
@@ -40,6 +41,7 @@ pub(super) fn errors(config: &Config) -> Vec<Issue> {
     check_address_conflicts(config, &mut issues);
     check_routes(config, &mut issues);
     check_upstreams(config, &mut issues);
+    outbounds::check_outbounds(config, &mut issues);
     check_acme(config, &mut issues);
     check_certificates(config, &mut issues);
     check_consumers(config, &mut issues);
@@ -82,6 +84,7 @@ pub(super) fn warnings(config: &Config) -> Vec<Issue> {
         ("listeners", config.listeners.is_empty()),
         ("routes", config.routes.is_empty()),
         ("upstreams", config.upstreams.is_empty()),
+        ("outbounds", config.outbounds.is_empty()),
         ("certificates", config.certificates.is_empty()),
         ("consumers", config.consumers.is_empty()),
         ("jwt", config.jwt.is_empty()),
@@ -872,14 +875,8 @@ fn check_upstreams(config: &Config, issues: &mut Vec<Issue>) {
                 ));
             }
         }
-        for (i, address) in upstream.bind.iter().enumerate() {
-            if address.is_unspecified() || address.is_multicast() {
-                issues.push(Issue::new(
-                    format!("upstreams.{name}.bind[{i}]"),
-                    "must be an address of this machine",
-                ));
-            }
-        }
+        check_bind(&format!("upstreams.{name}"), &upstream.bind, issues);
+        check_upstream_outbound(config, name, upstream, issues);
         check_balancing(name, upstream, issues);
         let timeouts = &upstream.timeouts;
         check_timeouts(
@@ -900,6 +897,45 @@ fn check_upstreams(config: &Config, issues: &mut Vec<Issue>) {
         }
         check_upstream_tls(name, upstream, issues);
         check_health(name, upstream, issues);
+    }
+}
+
+/// The addresses `bind` in the settings at `at` can be some of this machine.
+fn check_bind(at: &str, bind: &[IpAddr], issues: &mut Vec<Issue>) {
+    for (i, address) in bind.iter().enumerate() {
+        if address.is_unspecified() || address.is_multicast() {
+            issues.push(Issue::new(
+                format!("{at}.bind[{i}]"),
+                "must be an address of this machine",
+            ));
+        }
+    }
+}
+
+/// The outbound of upstream `name` is one that leads to its targets, and has a say in where
+/// connections come from alone.
+fn check_upstream_outbound(
+    config: &Config,
+    name: &Name,
+    upstream: &Upstream,
+    issues: &mut Vec<Issue>,
+) {
+    let Some(outbound) = &upstream.outbound else {
+        return;
+    };
+    let at = |field: &str| format!("upstreams.{name}.{field}");
+    let is_unix = |target: &Target| matches!(target.address, TargetAddress::Unix(_));
+    if outbound.as_str() == Rule::BLOCK {
+        issues.push(Issue::new(at("outbound"), "\"block\" leads nowhere"));
+    } else if upstream.targets.iter().any(is_unix) {
+        let problem = "does not lead to targets on Unix sockets";
+        issues.push(Issue::new(at("outbound"), problem));
+    } else {
+        outbounds::check_reference(config, at("outbound"), outbound, false, issues);
+    }
+    if !upstream.bind.is_empty() {
+        let problem = "not with outbound, which has a bind of its own";
+        issues.push(Issue::new(at("bind"), problem));
     }
 }
 
@@ -1018,6 +1054,18 @@ fn check_upstream_tls(name: &Name, upstream: &Upstream, issues: &mut Vec<Issue>)
         return;
     };
     let at = format!("upstreams.{name}.tls");
+    let unnamed = |target: &Target| matches!(target.address, TargetAddress::Unix(_));
+    if tls.sni.is_none() && upstream.targets.iter().any(unnamed) {
+        issues.push(Issue::new(
+            format!("{at}.sni"),
+            "needed by targets on Unix sockets, which have no name to check",
+        ));
+    }
+    check_client_tls(&at, tls, issues);
+}
+
+/// The settings `tls` at `at`, for connections to servers, are complete and used.
+fn check_client_tls(at: &str, tls: &UpstreamTls, issues: &mut Vec<Issue>) {
     if let Some(sni) = &tls.sni
         && !is_host_name(sni)
         && sni.parse::<IpAddr>().is_err()
@@ -1027,13 +1075,6 @@ fn check_upstream_tls(name: &Name, upstream: &Upstream, issues: &mut Vec<Issue>)
             "must be a host name or an IP address",
         ));
     }
-    let unnamed = |target: &Target| matches!(target.address, TargetAddress::Unix(_));
-    if tls.sni.is_none() && upstream.targets.iter().any(unnamed) {
-        issues.push(Issue::new(
-            format!("{at}.sni"),
-            "needed by targets on Unix sockets, which have no name to check",
-        ));
-    }
     if tls.ca.is_some() && !tls.verify() {
         issues.push(Issue::new(
             format!("{at}.ca"),
@@ -1041,7 +1082,7 @@ fn check_upstream_tls(name: &Name, upstream: &Upstream, issues: &mut Vec<Issue>)
         ));
     }
     if tls.cert.is_some() != tls.key.is_some() {
-        issues.push(Issue::new(&at, "set cert and key together"));
+        issues.push(Issue::new(at, "set cert and key together"));
     }
 }
 

@@ -899,6 +899,11 @@ async fn covers_every_table() {
             "no-mail",
             json!({ "match": { "ports": [25, "465-587"] }, "outbound": "block" }),
         ),
+        (
+            "outbounds",
+            "office",
+            json!({ "protocol": "socks5", "address": "10.8.0.1:1080" }),
+        ),
     ];
     for (table, name, entity) in &entities {
         let uri = format!("/api/v1/{table}/{name}");

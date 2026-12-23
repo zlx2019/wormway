@@ -2,19 +2,18 @@
 //! the way the requests of its upstream do.
 
 use std::borrow::Cow;
-use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use pingora::ErrorType;
 use pingora::http::RequestHeader;
 use pingora::lb::Backend;
 use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
-use tokio::net::{TcpStream, UnixStream};
 use wormway_core::config::{HealthCheck, HealthCheckKind};
+use wormway_outbound::{Destination, Host};
 
 use crate::fetch::Fetcher;
-use crate::upstream::{Connect, TargetHost};
+use crate::upstream::{Connect, TargetHost, destination};
 
 /// `User-Agent` of the requests of the probes.
 const USER_AGENT: &str = "wormway-health-check";
@@ -46,7 +45,10 @@ impl Prober {
         let target = probed(check, target);
         let probe = async {
             match check.kind {
-                HealthCheckKind::Tcp => tcp(&target).await,
+                HealthCheckKind::Tcp => match connect.reach(&target).await {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(describe(&error)),
+                },
                 HealthCheckKind::Http => self.http(check, connect, &target).await,
             }
         };
@@ -110,24 +112,16 @@ impl Prober {
 /// Returns what a probe of `target` connects to: the target, at the port of `check` if it has
 /// one.
 fn probed<'a>(check: &HealthCheck, target: &'a Backend) -> Cow<'a, Backend> {
-    let (Some(port), PeerAddr::Inet(address)) = (check.port, &target.addr) else {
+    let Some(port) = check.port else {
         return Cow::Borrowed(target);
     };
     let mut target = target.clone();
-    target.addr = PeerAddr::Inet(SocketAddr::new(address.ip(), port.get()));
+    if let PeerAddr::Inet(address) = &mut target.addr {
+        address.set_port(port.get());
+    } else if let Some(named) = target.ext.get_mut::<Destination>() {
+        named.port = port.get();
+    }
     Cow::Owned(target)
-}
-
-/// Connects to `target` over TCP, or to its Unix socket.
-async fn tcp(target: &Backend) -> Result<(), String> {
-    let connected = match &target.addr {
-        PeerAddr::Inet(address) => TcpStream::connect(address).await.map(drop),
-        PeerAddr::Unix(address) => match address.as_pathname() {
-            Some(path) => UnixStream::connect(path).await.map(drop),
-            None => return Err("a Unix socket without a path".to_owned()),
-        },
-    };
-    connected.map_err(|error| describe_io(&error))
 }
 
 /// Returns the `Host` header of a probe of `target`: the one of `check`, or the configured
@@ -137,13 +131,14 @@ fn host(check: &HealthCheck, connect: &Connect, target: &Backend) -> String {
     if let Some(host) = &check.host {
         return host.clone();
     }
-    let Some(address) = target.addr.as_inet() else {
+    let Some(at) = destination(target) else {
         return connect.sni().unwrap_or("localhost").to_owned();
     };
-    let name = match (connect.sni(), target.ext.get::<TargetHost>()) {
-        (Some(sni), _) => sni.to_owned(),
-        (None, Some(TargetHost(host))) => host.to_string(),
-        (None, None) => address.ip().to_string(),
+    let name = match (connect.sni(), target.ext.get::<TargetHost>(), &at.host) {
+        (Some(sni), ..) => sni.to_owned(),
+        (None, Some(TargetHost(host)), _) => host.to_string(),
+        (None, None, Host::Ip(ip)) => ip.to_string(),
+        (None, None, Host::Name(name)) => name.to_string(),
     };
     // Only IPv6 addresses hold colons, and they go in brackets.
     let name = match name.parse::<IpAddr>() {
@@ -151,10 +146,10 @@ fn host(check: &HealthCheck, connect: &Connect, target: &Backend) -> String {
         _ => name,
     };
     let default_port = if connect.tls() { 443 } else { 80 };
-    if address.port() == default_port {
+    if at.port == default_port {
         name
     } else {
-        format!("{name}:{}", address.port())
+        format!("{name}:{}", at.port)
     }
 }
 
@@ -193,14 +188,6 @@ pub(crate) fn describe(error: &pingora::Error) -> String {
     }
 }
 
-/// Returns what went wrong in `error` in a few words.
-fn describe_io(error: &io::Error) -> String {
-    match error.kind() {
-        io::ErrorKind::Other => error.to_string(),
-        kind => kind.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use wormway_core::config::UpstreamProtocol;
@@ -235,7 +222,7 @@ mod tests {
     /// default one; a configured host wins.
     #[test]
     fn names_the_target_in_the_host_header() {
-        let plain = Connect::new(UpstreamProtocol::H1, None, &[]);
+        let plain = Connect::new(UpstreamProtocol::H1, None, &[], None);
         let http = check(HealthCheckKind::Http);
         assert_eq!(
             host(&http, &plain, &target("10.0.0.1:80", None)),
@@ -272,7 +259,7 @@ mod tests {
         };
         let prober = Prober::default();
         let tcp = check(HealthCheckKind::Tcp);
-        let plain = Connect::new(UpstreamProtocol::H1, None, &[]);
+        let plain = Connect::new(UpstreamProtocol::H1, None, &[], None);
         let passed = prober.probe(&tcp, &plain, &target(&open, None)).await;
         assert_eq!(passed, Ok(()));
         let failed = prober.probe(&tcp, &plain, &target(&closed, None)).await;

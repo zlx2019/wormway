@@ -127,15 +127,40 @@ listen = ["0.0.0.0:1080"]
 protocol = "mixed"
 proxy = { auth = true, consumers = ["alice"], private_networks = false, connect_timeout = "10s", idle_timeout = "10m", udp = true, udp_ports = "40000-40999" }
 
-# Where the connections of the proxies go: outbound is "direct" or "block". Of the rules that
-# match, the one with the highest priority decides, then the first by name; without any,
-# connections go straight to their destination. Every condition set has to hold: domains stand
+# Where the connections of the proxies go: outbound is "direct", "block" or one of [outbounds].
+# Of the rules that match, the one with the highest priority decides, then the first by name;
+# without any, connections go straight to their destination. Every condition set has to hold: domains stand
 # for the names below them too, unless they are exact, ips have names looked up first, and
 # transports are "tcp" for connections and "udp" for datagrams.
 [rules.no-mail]
 priority = 10                            # default 0
 match = { ports = [25, "465-587"], domains = ["example.com", { exact = "mail.example.org" }, { regex = "^smtp[0-9]*\\." }], ips = ["198.51.100.0/24"], transports = ["tcp"], listeners = ["proxy"], consumers = ["alice"], client_ips = ["0.0.0.0/0"] }
 outbound = "block"
+
+[rules.office]
+match = { domains = ["corp.example.com"], ips = ["10.8.0.0/16"] }
+outbound = "office"
+
+# Ways out for connections, for rules and upstreams to name: through another proxy, "socks5" or
+# "http_proxy" (which takes CONNECT), or "direct" from addresses of this machine. Another proxy
+# looks names up itself and decides who gets where, so private_networks of the listener does not
+# hold for it. Datagrams go through SOCKS5 proxies only, and are dropped by outbounds without
+# them; they are not encrypted, so with tls the default of udp is false.
+[outbounds.office]
+protocol = "socks5"
+address = "10.8.0.1:1080"
+# username = "wormway"                   # together with password, which this file only refers to
+# password = { env = "OFFICE_PASSWORD" }
+# tls = {}                               # as tls of upstreams: sni, verify, ca, cert and key
+udp = true                               # default without tls
+pipelining = false                       # default; true: credentials and request go out at once,
+                                         # two round trips less to a proxy that is far away; a few
+                                         # simple proxies cannot take it
+
+[outbounds.second-address]
+protocol = "direct"
+bind = ["192.0.2.10"]                    # addresses to connect from, in turn; destinations are
+                                         # reached with the versions of IP among them only
 
 # Requests go to the matching route with the highest priority; among equal ones, the most
 # specific: exact host, then wildcard host, then any host; then exact path, then regex, then the
@@ -285,7 +310,7 @@ passive = { max_fails = 3, fail_timeout = "10s" }
 # Targets are IP addresses or host names with a port, or Unix sockets, such as
 # "unix:/run/app.sock". Host names are resolved on every change and every 30 seconds after; each of
 # their addresses becomes a target with the settings of the name. A change with a name that does
-# not resolve is rejected. A target takes concurrency_limit requests at once, if set, and a
+# not resolve is rejected. Behind another proxy, see outbound, that one looks names up. A target takes concurrency_limit requests at once, if set, and a
 # backup only those that no other target can take.
 [upstreams.app]
 targets = ["127.0.0.1:3000", { address = "localhost:3001", weight = 2, concurrency_limit = 200 }, { address = "127.0.0.1:3009", backup = true }]
@@ -302,6 +327,8 @@ retry_on_reset = false                   # default; true: also idempotent reques
 retry_on_status = [502, 503]             # default none: also idempotent requests that a target
                                          # answers with one of these
 # bind = ["192.0.2.10", "192.0.2.11"]    # addresses of this machine to connect from, in turn
+# outbound = "office"                    # connect through one of [outbounds], such as a proxy that
+                                         # leads into the network of the targets; not with UDP
 # Probe every target, and new ones before they get requests; kind "tcp" only connects.
 health_check = { kind = "http", path = "/healthz", interval = "5s", timeout = "2s", healthy = 2, unhealthy = 3 }
 # Off unless set: a target whose requests fail max_fails times within fail_timeout gets none for

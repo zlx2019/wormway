@@ -24,6 +24,7 @@ export function RuleForm() {
     isProxy(listeners[name]?.protocol)
   )
   const consumers = useNames("consumers")
+  const outbounds = useNames("outbounds")
   return (
     <FieldGroup>
       <SelectSetting
@@ -33,6 +34,7 @@ export function RuleForm() {
         options={[
           { value: "direct", label: t("rules.direct") },
           { value: "block", label: t("rules.block") },
+          ...outbounds.map((name) => ({ value: name, label: name })),
         ]}
       />
       <NumberSetting

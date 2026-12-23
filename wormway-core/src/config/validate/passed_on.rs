@@ -157,6 +157,9 @@ fn needs_connections(upstream: &Upstream) -> Option<&'static str> {
     if upstream.tls.is_some() {
         return Some("TLS");
     }
+    if upstream.outbound.is_some() {
+        return Some("an outbound");
+    }
     upstream
         .targets
         .iter()

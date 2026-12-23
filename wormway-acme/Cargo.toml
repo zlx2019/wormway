@@ -32,7 +32,9 @@ wormway-tls.workspace = true
 axum.workspace = true
 tempfile.workspace = true
 wormway-accounts.workspace = true
+wormway-dns.workspace = true
 wormway-gateway.workspace = true
+wormway-outbound.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 
 [lints]

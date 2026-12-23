@@ -1,5 +1,6 @@
-//! Entity endpoints: the listeners, routes, upstreams, certificates, consumers, JWT settings and
-//! rules one at a time. Every change is saved as a version, like a change of the whole configuration.
+//! Entity endpoints: the listeners, routes, upstreams, certificates, consumers, JWT settings, rules
+//! and outbounds one at a time. Every change is saved as a version, like a change of the whole
+//! configuration.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::sync::MutexGuard;
 use wormway_core::config::{
-    Certificate, Consumer, DynamicConfig, Jwt, Listener, Name, Route, Rule, Upstream,
+    Certificate, Consumer, DynamicConfig, Jwt, Listener, Name, Outbound, Route, Rule, Upstream,
 };
 
 use super::Admin;
@@ -95,6 +96,15 @@ impl Entity for Rule {
     }
 }
 
+impl Entity for Outbound {
+    const TABLE: &'static str = "outbounds";
+
+    /// The ways out for connections.
+    fn table(config: &mut DynamicConfig) -> &mut BTreeMap<Name, Self> {
+        &mut config.outbounds
+    }
+}
+
 /// Adds the endpoints of every kind of entity to `router`.
 pub(crate) fn routes(router: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
     let router = table::<Listener>(router);
@@ -103,7 +113,8 @@ pub(crate) fn routes(router: Router<Arc<Admin>>) -> Router<Arc<Admin>> {
     let router = table::<Certificate>(router);
     let router = table::<Consumer>(router);
     let router = table::<Jwt>(router);
-    table::<Rule>(router)
+    let router = table::<Rule>(router);
+    table::<Outbound>(router)
 }
 
 /// Adds the endpoints of the entities of kind `E` to `router`.

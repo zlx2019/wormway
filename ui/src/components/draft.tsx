@@ -685,8 +685,14 @@ export function Choice({
 }
 
 /** A secret that the configuration refers to: an environment variable, `{ env }`, or a file,
- * `{ file }`. */
-export function SecretSetting({ path, label, hint }: SettingProps) {
+ * `{ file }`, such as `variable` or `file`. */
+export function SecretSetting({
+  path,
+  label,
+  hint,
+  variable,
+  file,
+}: SettingProps & { variable: string; file: string }) {
   const { t } = useTranslation()
   const id = useId()
   const { value, set, messages, readOnly } = useSetting(path)
@@ -709,7 +715,7 @@ export function SecretSetting({ path, label, hint }: SettingProps) {
           id={id}
           value={text}
           className="font-mono"
-          placeholder={kind === "env" ? "JWT_SECRET" : "secrets/jwt.key"}
+          placeholder={kind === "env" ? variable : file}
           disabled={readOnly}
           aria-invalid={messages.length > 0}
           onChange={(event) => set({ [kind]: event.target.value })}

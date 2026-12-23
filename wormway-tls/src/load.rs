@@ -153,7 +153,8 @@ fn certify(
     }
 }
 
-/// A certificate chain and its private key, which Wormway presents to upstreams that ask for one.
+/// A certificate chain and its private key, which Wormway presents to servers that ask for one.
+#[derive(PartialEq, Eq)]
 pub struct ClientCertificate {
     /// The chain, leaf first.
     pub chain: Vec<CertificateDer<'static>>,

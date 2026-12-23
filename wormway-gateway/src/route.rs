@@ -459,7 +459,7 @@ mod tests {
         use crate::upstream::{Connect, UpstreamRuntime};
         use wormway_core::config::{Upstream, UpstreamProtocol};
         let settings: Upstream = serde_json::from_str(r#"{"targets":["127.0.0.1:1"]}"#).unwrap();
-        let connect = Arc::new(Connect::new(UpstreamProtocol::H1, None, &[]));
+        let connect = Arc::new(Connect::new(UpstreamProtocol::H1, None, &[], None));
         let runtime = UpstreamRuntime::new(&name.parse().unwrap(), &settings, None, &connect)
             .await
             .unwrap();

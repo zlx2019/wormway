@@ -110,7 +110,8 @@ pub struct Rule {
     /// condition, all of them.
     #[serde(default, skip_serializing_if = "RuleMatch::is_empty")]
     pub r#match: RuleMatch,
-    /// Where they go: `"direct"`, straight to their destination, or `"block"`, nowhere.
+    /// Where they go: `"direct"`, straight to their destination, `"block"`, nowhere, or through
+    /// the entry in `outbounds` with this name.
     pub outbound: Name,
 }
 

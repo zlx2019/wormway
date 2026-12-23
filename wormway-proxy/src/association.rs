@@ -14,18 +14,15 @@ use tokio::net::UdpSocket;
 use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 use wormway_core::config::PortRange;
 use wormway_core::net::is_public;
+use wormway_outbound::address::{self, Header};
 use wormway_runtime::{Pass, Stream, bind_datagrams, connect_datagrams, send_datagram};
 
-use crate::address::{self, Written};
 use crate::datagrams::{Datagrams, with_scratch};
 use crate::tunnel::{CONSUMER_GONE, USED_UP};
 
 /// How often an association looks for destinations that have become silent, and whether it is
 /// silent altogether.
 const LOOK_EVERY: Duration = Duration::from_secs(30);
-/// What comes before the destination of a datagram: two bytes that mean nothing, and the number of
-/// the fragment, which is 0 for whole ones.
-const PREFIX: usize = 3;
 
 /// A client that sends datagrams, and the way that they take.
 pub(crate) struct Association {
@@ -132,10 +129,12 @@ impl Association {
         } = self;
         let polled = datagrams.poll(cx, |from, payload| {
             progress.heard = Instant::now();
-            // The client has not sent anything yet, or does not listen any longer.
-            if progress.client.is_some() {
-                let (header, length) = header(from);
-                let _ = send_datagram(socket, &header[..length], payload);
+            // Otherwise the client has not sent anything yet.
+            if progress.client.is_some()
+                && let Some(header) = Header::new(from)
+            {
+                // Maybe the client does not listen any longer.
+                let _ = send_datagram(socket, header.as_bytes(), payload);
             }
         });
         if let Poll::Ready(reason) = polled {
@@ -184,7 +183,7 @@ impl Association {
                 if !self.is_client(from, progress) {
                     continue;
                 }
-                let Some((written, payload)) = split(buffer.filled()) else {
+                let Some((written, payload)) = address::split(buffer.filled()) else {
                     continue;
                 };
                 progress.heard = Instant::now();
@@ -228,47 +227,9 @@ fn is_from(address: IpAddr, known: Option<SocketAddr>, from: SocketAddr) -> bool
     }
 }
 
-/// Splits a datagram of a client into its destination, as the client writes it, and what is for
-/// that. Fragments are nobody's, as for most others.
-fn split(datagram: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (prefix, rest) = datagram.split_at_checked(PREFIX)?;
-    if prefix[PREFIX - 1] != 0 {
-        return None;
-    }
-    rest.split_at_checked(address::length(rest)?)
-}
-
-/// Returns what goes in front of a datagram that comes from `from`, and how long that is.
-fn header(from: SocketAddr) -> ([u8; PREFIX + address::MAX_LEN], usize) {
-    let from = Written::from(from);
-    let length = PREFIX + from.as_bytes().len();
-    let mut header = [0; PREFIX + address::MAX_LEN];
-    header[PREFIX..length].copy_from_slice(from.as_bytes());
-    (header, length)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Datagrams are split behind their destination, and what is none is dropped.
-    #[test]
-    fn splits_datagrams() {
-        let to: SocketAddr = "192.0.2.1:53".parse().unwrap();
-        let (header, length) = header(to);
-        assert_eq!(&header[..length], b"\0\0\0\x01\xc0\x00\x02\x01\x00\x35");
-        let datagram = [&header[..length], b"payload"].concat();
-        let (written, payload) = split(&datagram).unwrap();
-        assert_eq!(address::read(written).unwrap().to_string(), to.to_string());
-        assert_eq!(payload, b"payload");
-        assert_eq!(split(&header[..length]).unwrap().1, b"");
-        for broken in [&b""[..], b"\0\0\0", b"\0\0\0\x01\xc0", b"\0\0\0\x09aaaaaaa"] {
-            assert_eq!(split(broken), None, "{broken:?}");
-        }
-        let mut fragment = datagram.clone();
-        fragment[2] = 1;
-        assert_eq!(split(&fragment), None);
-    }
 
     /// Others than the client get nothing in, from its address either once it has sent something.
     #[test]

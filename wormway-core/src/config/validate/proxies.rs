@@ -1,7 +1,8 @@
 //! Rules of the listeners that are proxies, and of the rules for where their connections go.
 
-use super::super::{Config, Issue, Listener, Name, Protocol, Rule};
+use super::super::{Config, Issue, Listener, Name, Protocol, Transport};
 use super::check_timeouts;
+use super::outbounds::check_reference;
 
 /// Listener `name` has settings of a proxy only if it is one, which has none for HTTP, lets in
 /// consumers that can sign in, and is not open to everyone.
@@ -76,13 +77,9 @@ pub(super) fn check_listener(
 pub(super) fn check_rules(config: &Config, issues: &mut Vec<Issue>) {
     for (name, rule) in &config.rules {
         let at = |field: &str| format!("rules.{name}.{field}");
-        if ![Rule::DIRECT, Rule::BLOCK].contains(&rule.outbound.as_str()) {
-            let problem = format!(
-                "unknown outbound \"{}\", expected \"direct\" or \"block\"",
-                rule.outbound
-            );
-            issues.push(Issue::new(at("outbound"), problem));
-        }
+        let transports = &rule.r#match.transports;
+        let datagrams = !transports.is_empty() && !transports.contains(&Transport::Tcp);
+        check_reference(config, at("outbound"), &rule.outbound, datagrams, issues);
         for (i, listener) in rule.r#match.listeners.iter().enumerate() {
             let problem = match config.listeners.get(listener) {
                 None => format!("unknown listener \"{listener}\""),

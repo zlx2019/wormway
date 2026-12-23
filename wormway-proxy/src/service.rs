@@ -14,8 +14,9 @@ use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
 use wormway_accounts::{Account, Accounts, Session};
-use wormway_core::config::{Listener, Name, PortRange, Protocol};
+use wormway_core::config::{Listener, Name, PortRange, Protocol, Transport};
 use wormway_dns::Resolver;
+use wormway_outbound::{Addresses, ConnectError, Destination, Kind, Outbound};
 use wormway_runtime::{
     AccessLog, BoxError, BoxFuture, Connection, Service, ServiceFactory, Shutdown, Stream,
     keep_alive,
@@ -24,14 +25,13 @@ use wormway_tls::Certificates;
 
 use crate::association::{self, Association};
 use crate::datagrams::Datagrams;
-use crate::destination::{Addresses, Destination};
 use crate::guard::Guard;
 use crate::passage::{Client, Passage};
 use crate::refusal::Refusal;
-use crate::rules::{Asked, Outbound, Rules, Way};
+use crate::rules::{Asked, Rules};
 use crate::telemetry::ListenerMetrics;
 use crate::tunnel::Tunnel;
-use crate::{dial, http, socks5};
+use crate::{http, socks5};
 
 /// How long a client may take to complete the TLS handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -306,12 +306,10 @@ impl ProxyService {
             .find(&rules, &passage.asks(&self.listener, destination))
             .await;
         passage.rule = found.rule;
-        passage.outbound = Some(found.outbound);
-        let stream = dial::connect(&found.addresses?, destination.port).await?;
-        passage.target = stream.peer_addr().ok();
-        // The connection works without it.
-        let _ = keep_alive(&stream);
-        Ok(stream.into())
+        let outbound = passage.outbound.insert(found.outbound);
+        let connected = outbound.connect(destination, &found.addresses?).await?;
+        passage.target = Some(connected.peer);
+        Ok(connected.stream)
     }
 
     /// Opens a port for the datagrams of `client`, a consumer with `session` if clients have to
@@ -346,9 +344,14 @@ impl ProxyService {
         let mut addresses = Addresses::new(&self.shared.resolver, host);
         let (outbound, rule) = rules.decide(asked, &mut addresses).await;
         let (outbound, rule) = (outbound.clone(), rule.cloned());
-        let addresses = match outbound.way {
-            Way::Block => Err(Refusal::forbidden("blocked by a rule")),
-            Way::Direct => match addresses.get().await {
+        let addresses = match outbound.kind() {
+            Kind::Block => Err(Refusal::forbidden("blocked by a rule")),
+            _ if asked.transport == Transport::Udp && !outbound.takes_datagrams() => {
+                Err(Refusal::forbidden("the outbound takes no datagrams"))
+            }
+            // What is there, and who may get to it, is up to the other proxy.
+            Kind::Proxy => Ok(Vec::new()),
+            Kind::Direct => match addresses.get().await {
                 Ok(found) if self.private_networks => Ok(found.clone()),
                 Ok(found) => {
                     let (guard, own_ports) = (&self.shared.guard, rules.own_ports(asked.transport));
@@ -360,7 +363,7 @@ impl ProxyService {
                         Ok(found)
                     }
                 }
-                Err(error) => Err(error.clone().into()),
+                Err(error) => Err(ConnectError::from(error.clone()).into()),
             },
         };
         Found {
@@ -377,8 +380,8 @@ pub(crate) struct Found {
     pub(crate) outbound: Arc<Outbound>,
     /// The rule that says so.
     pub(crate) rule: Option<Name>,
-    /// Its addresses, at least one, in the order to try them, or why the client does not get
-    /// there.
+    /// Its addresses in the order to try them, at least one if it is reached straight, or why the
+    /// client does not get there.
     pub(crate) addresses: Result<Vec<IpAddr>, Refusal>,
 }
 

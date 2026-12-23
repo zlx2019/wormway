@@ -6,12 +6,11 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use wormway_core::config::{
-    Config, DomainPattern, Issue, Name, PortRange, Rule, RuleMatch, TextRegex, Transport,
+    Config, DomainPattern, Issue, Name, PortRange, RuleMatch, TextRegex, Transport,
 };
 use wormway_core::net::IpSet;
+use wormway_outbound::{Addresses, Destination, Host, Outbound, Outbounds};
 use wormway_runtime::{BoxFuture, Engine, Staged};
-
-use crate::destination::{Addresses, Destination, Host};
 
 /// The rules of a configuration in the order in which they decide, and what else of it decides
 /// where connections may go.
@@ -46,24 +45,6 @@ struct CompiledRule {
     client_ips: Option<IpSet>,
 }
 
-/// Where connections go.
-#[derive(Debug)]
-pub(crate) struct Outbound {
-    /// The name that rules have for it.
-    pub(crate) name: Name,
-    /// How they get there.
-    pub(crate) way: Way,
-}
-
-/// How connections get to their destination.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Way {
-    /// Straight there.
-    Direct,
-    /// Not at all.
-    Block,
-}
-
 /// What the rules go by.
 pub(crate) struct Asked<'a> {
     /// The listener that the connection came in on.
@@ -79,24 +60,18 @@ pub(crate) struct Asked<'a> {
 }
 
 impl Rules {
-    /// Compiles the rules of `config`.
-    pub(crate) fn new(config: &Config) -> Result<Self, Vec<Issue>> {
-        let direct = outbound(Rule::DIRECT, Way::Direct)?;
-        let block = outbound(Rule::BLOCK, Way::Block)?;
+    /// Compiles the rules of `config`, whose outbounds are among `outbounds`.
+    pub(crate) fn new(config: &Config, outbounds: &Outbounds) -> Result<Self, Vec<Issue>> {
         let mut rules = Vec::new();
         let mut issues = Vec::new();
         for (name, rule) in &config.rules {
-            let outbound = match rule.outbound.as_str() {
-                Rule::DIRECT => &direct,
-                Rule::BLOCK => &block,
+            let Some(outbound) = outbounds.find(rule.outbound.as_str()) else {
                 // Validation rules it out.
-                other => {
-                    let at = format!("rules.{name}.outbound");
-                    issues.push(Issue::new(at, format!("unknown outbound \"{other}\"")));
-                    continue;
-                }
+                let problem = format!("unknown outbound \"{}\"", rule.outbound);
+                issues.push(Issue::new(format!("rules.{name}.outbound"), problem));
+                continue;
             };
-            let compiled = CompiledRule::new(name, &rule.r#match, outbound.clone());
+            let compiled = CompiledRule::new(name, &rule.r#match, outbound);
             rules.push((rule.priority(), compiled));
         }
         if !issues.is_empty() {
@@ -114,7 +89,7 @@ impl Rules {
         };
         Ok(Self {
             rules: rules.into_iter().map(|(_, rule)| rule).collect(),
-            direct,
+            direct: outbounds.direct(),
             own_ports: [own_ports(false), own_ports(true)],
         })
     }
@@ -147,13 +122,6 @@ impl Rules {
         }
         (&self.direct, None)
     }
-}
-
-/// Returns the outbound called `name` that every configuration has.
-fn outbound(name: &str, way: Way) -> Result<Arc<Outbound>, Vec<Issue>> {
-    let parsed = name.parse();
-    let name = parsed.map_err(|error| vec![Issue::new("rules", format!("{error}"))])?;
-    Ok(Arc::new(Outbound { name, way }))
 }
 
 impl CompiledRule {
@@ -262,7 +230,12 @@ impl Domains {
 
 /// The engine of the rules: compiles those of each configuration, and publishes them when the
 /// change commits.
-pub(crate) struct Ruling(pub(crate) Arc<ArcSwapOption<Rules>>);
+pub(crate) struct Ruling {
+    /// Where the rules in effect are published.
+    pub(crate) target: Arc<ArcSwapOption<Rules>>,
+    /// The outbounds that rules name.
+    pub(crate) outbounds: Outbounds,
+}
 
 impl Engine for Ruling {
     /// Compiles the rules of `config`.
@@ -272,8 +245,8 @@ impl Engine for Ruling {
     ) -> BoxFuture<'a, Result<Box<dyn Staged>, Vec<Issue>>> {
         Box::pin(async move {
             let next: Box<dyn Staged> = Box::new(Next {
-                target: self.0.clone(),
-                rules: Arc::new(Rules::new(config)?),
+                target: self.target.clone(),
+                rules: Arc::new(Rules::new(config, &self.outbounds)?),
             });
             Ok(next)
         })
@@ -297,8 +270,9 @@ impl Staged for Next {
 
 #[cfg(test)]
 mod tests {
-    use wormway_core::config::DnsSettings;
+    use wormway_core::config::{DnsSettings, Rule};
     use wormway_dns::Resolver;
+    use wormway_tls::Certificates;
 
     use super::*;
 
@@ -309,7 +283,10 @@ mod tests {
             [listeners.dns]\nlisten = [\"127.0.0.1:53\"]\nprotocol = \"udp\"\n\
             [consumers.alice]\n[consumers.bob]\n";
         let text = format!("version = 1\n{listeners}{text}");
-        Rules::new(&Config::from_toml(&text).unwrap()).ok().unwrap()
+        let resolver = Resolver::new(DnsSettings::default());
+        let outbounds = Outbounds::new(resolver, Certificates::new("."));
+        let rules = Rules::new(&Config::from_toml(&text).unwrap(), &outbounds);
+        rules.ok().unwrap()
     }
 
     /// Returns the rule that decides on a connection of `consumer` from `client` on `listener` to
@@ -319,7 +296,7 @@ mod tests {
         (listener, consumer, client): (&str, Option<&str>, &str),
         host: &str,
         port: u16,
-    ) -> (String, Way) {
+    ) -> (String, String) {
         let settings: DnsSettings = DnsSettings {
             hosts: [
                 ("inside.test", vec!["10.0.0.1", "192.0.2.1"]),
@@ -347,7 +324,7 @@ mod tests {
         let mut addresses = Addresses::new(&resolver, &destination.host);
         let (outbound, rule) = rules.decide(&asked, &mut addresses).await;
         let rule = rule.map_or_else(|| "-".to_owned(), Name::to_string);
-        (rule, outbound.way)
+        (rule, outbound.name().to_string())
     }
 
     /// Every condition of a rule has to hold, each with one of its values.
@@ -367,8 +344,8 @@ mod tests {
             "#,
         );
         let who = ("home", Some("alice"), "203.0.113.9");
-        let blocked = ("all".to_owned(), Way::Block);
-        let direct = ("-".to_owned(), Way::Direct);
+        let blocked = ("all".to_owned(), "block".to_owned());
+        let direct = ("-".to_owned(), "direct".to_owned());
         for port in [443, 8000, 8100] {
             assert_eq!(decide(&rules, who, "inside.test", port).await, blocked);
         }
@@ -448,11 +425,14 @@ mod tests {
             "#,
         );
         let who = ("home", None, "127.0.0.1");
-        let of = async |host: &str, port: u16| decide(&rules, who, host, port).await;
-        assert_eq!(of("low.test", 80).await, ("a".to_owned(), Way::Direct));
-        assert_eq!(of("high.test", 80).await, ("c".to_owned(), Way::Block));
-        assert_eq!(of("low.test", 443).await, ("d".to_owned(), Way::Block));
-        assert_eq!(of("low.test", 8443).await, ("-".to_owned(), Way::Direct));
+        let of = async |host: &str, port: u16| {
+            let (rule, outbound) = decide(&rules, who, host, port).await;
+            format!("{rule} {outbound}")
+        };
+        assert_eq!(of("low.test", 80).await, "a direct");
+        assert_eq!(of("high.test", 80).await, "c block");
+        assert_eq!(of("low.test", 443).await, "d block");
+        assert_eq!(of("low.test", 8443).await, "- direct");
         let own = |transport| rules.own_ports(transport).clone();
         assert_eq!(own(Transport::Tcp), HashSet::from([1080, 1081, 1082]));
         assert_eq!(own(Transport::Udp), HashSet::from([53]));

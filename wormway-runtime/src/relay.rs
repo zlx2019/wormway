@@ -324,12 +324,12 @@ impl Pipe {
                 .min(meter.piece(self.direction))
                 .clamp(1, scratch.len());
             let mut buffer = ReadBuf::new(&mut scratch[..most]);
-            if Pin::new(&mut *reader)
-                .poll_read(cx, &mut buffer)
-                .map_err(Failure::Read)?
-                .is_pending()
-            {
-                return self.flush(cx, writer);
+            match Pin::new(&mut *reader).poll_read(cx, &mut buffer) {
+                Poll::Pending => return self.flush(cx, writer),
+                Poll::Ready(Ok(())) => {}
+                // TLS that ends without saying so. Many do that, and it is the end all the same.
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(Failure::Read(error))),
             }
             let read = buffer.filled();
             if read.is_empty() {
@@ -539,6 +539,8 @@ mod tests {
         told: bool,
         /// Who waits for something to read.
         reader: Option<Waker>,
+        /// Whether it only ends without saying so instead, as TLS may.
+        only_ends: bool,
     }
 
     impl AsyncRead for Reset {
@@ -549,7 +551,12 @@ mod tests {
             _: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             if self.told {
-                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                let error = if self.only_ends {
+                    io::ErrorKind::UnexpectedEof
+                } else {
+                    io::ErrorKind::ConnectionReset
+                };
+                return Poll::Ready(Err(error.into()));
             }
             self.reader = Some(cx.waker().clone());
             Poll::Pending
@@ -586,7 +593,7 @@ mod tests {
     async fn tells_which_side_failed() {
         let broken = || Reset {
             told: true,
-            reader: None,
+            ..Reset::default()
         };
         let counted = Counted::default();
         let (mut open, _far) = duplex(16);
@@ -608,6 +615,22 @@ mod tests {
         let mut finished = duplex(16).0;
         let end = relay(&mut Reset::default(), &mut finished, LIMIT, &counted).await;
         assert!(matches!(end, End::Finished), "{end:?}");
+        let (mut near, mut far) = duplex(16);
+        let mut ending = Reset {
+            told: true,
+            only_ends: true,
+            ..Reset::default()
+        };
+        let answer = async {
+            // Only after the client has ended.
+            tokio::task::yield_now().await;
+            far.write_all(b"the answer").await.unwrap();
+            far.shutdown().await.unwrap();
+        };
+        let relaying = relay(&mut ending, &mut near, LIMIT, &counted);
+        let (end, ()) = tokio::join!(relaying, answer);
+        assert!(matches!(end, End::Finished), "{end:?}");
+        assert_eq!(counted.down(), 10);
 
         for client_leaves in [true, false] {
             let (client, upstream, task) = start(16, LIMIT, self::counted());

@@ -8,16 +8,16 @@ use wormway_dns::{LookupError, Resolver};
 
 /// Where a client wants to go.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Destination {
+pub struct Destination {
     /// The host.
-    pub(crate) host: Host,
+    pub host: Host,
     /// The port.
-    pub(crate) port: u16,
+    pub port: u16,
 }
 
 /// The host of a destination.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Host {
+pub enum Host {
     /// A name, which has to be looked up.
     Name(DomainName),
     /// An address.
@@ -26,7 +26,7 @@ pub(crate) enum Host {
 
 impl Destination {
     /// Returns the destination at `port` of `host`; there is nothing at port 0.
-    pub(crate) fn new(host: Host, port: u16) -> Option<Self> {
+    pub fn new(host: Host, port: u16) -> Option<Self> {
         (port > 0).then_some(Self { host, port })
     }
 }
@@ -34,7 +34,7 @@ impl Destination {
 impl Host {
     /// Returns the host that `text` is, an IP address, which may be in brackets, or a name;
     /// `None` if it is neither.
-    pub(crate) fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         let bare = text
             .strip_prefix('[')
             .and_then(|text| text.strip_suffix(']'));
@@ -65,7 +65,7 @@ impl fmt::Display for Destination {
 }
 
 /// The addresses of a destination, looked up once, when somebody asks.
-pub(crate) struct Addresses<'a> {
+pub struct Addresses<'a> {
     /// Looks the name up.
     resolver: &'a Resolver,
     /// The host.
@@ -76,7 +76,7 @@ pub(crate) struct Addresses<'a> {
 
 impl<'a> Addresses<'a> {
     /// The addresses of `host`, which `resolver` looks up.
-    pub(crate) fn new(resolver: &'a Resolver, host: &'a Host) -> Self {
+    pub fn new(resolver: &'a Resolver, host: &'a Host) -> Self {
         Self {
             resolver,
             host,
@@ -85,7 +85,7 @@ impl<'a> Addresses<'a> {
     }
 
     /// Returns the addresses, at least one, in the order to try them.
-    pub(crate) async fn get(&mut self) -> &Result<Vec<IpAddr>, LookupError> {
+    pub async fn get(&mut self) -> &Result<Vec<IpAddr>, LookupError> {
         let found = match self.found.take() {
             Some(found) => found,
             None => match self.host {

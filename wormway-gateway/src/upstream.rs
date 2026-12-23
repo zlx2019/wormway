@@ -12,22 +12,27 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use pingora::connectors::L4Connect;
 use pingora::connectors::l4::BindTo;
 use pingora::lb::discovery::ServiceDiscovery;
 use pingora::lb::selection::{BackendIter, BackendSelection, Consistent, Random, RoundRobin};
 use pingora::lb::{Backend, Backends, Extensions, LoadBalancer};
 use pingora::protocols::l4::ext;
 use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
+use pingora::protocols::l4::stream::Stream as PeerStream;
 use pingora::protocols::tls::ALPN;
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType};
 use tokio::io::AsyncWriteExt;
-use tokio::net::UdpSocket;
+use tokio::net::{UdpSocket, UnixStream};
 use wormway_core::config::{
     Balance, HashKey, Name, RouteTimeouts, Target, TargetAddress, Timeouts, Upstream,
     UpstreamProtocol,
 };
-use wormway_runtime::{Endpoint, Stream, TargetReport, TargetState, UpstreamReport, keep_alive};
+use wormway_outbound::{ConnectError, Destination, Failure, Host, Kind, Outbound};
+use wormway_runtime::{
+    Counted, Endpoint, Stream, TargetReport, TargetState, UpstreamReport, keep_alive, relay,
+};
 
 use crate::changes;
 use crate::health::{UpstreamHealth, Watch};
@@ -46,6 +51,8 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 const RESOLVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Requests that share one HTTP/2 connection to a target at the same time; Pingora allows one.
 const H2_STREAMS: usize = 100;
+/// How long connections may be silent whose limit Pingora looks after.
+const FOREVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// An upstream as the routes of one snapshot use it: the shared runtime and the settings of
 /// this configuration.
@@ -173,7 +180,7 @@ impl CompiledUpstream {
 }
 
 /// How requests and health checks reach the targets of an upstream: the protocol, TLS and the
-/// addresses to connect from.
+/// addresses to connect from, or the outbound to go through.
 pub(crate) struct Connect {
     /// The protocol spoken with the targets.
     protocol: UpstreamProtocol,
@@ -183,20 +190,30 @@ pub(crate) struct Connect {
     bind: Box<[IpAddr]>,
     /// Whose turn it is among `bind`.
     turn: AtomicUsize,
-    /// Keeps connections that differ in trust or in where they come from apart in the pool of
+    /// The outbound that connections go through, unless they go straight to the targets.
+    outbound: Option<Arc<Outbound>>,
+    /// Keeps connections that differ in trust or in the way that they take apart in the pool of
     /// Pingora, which does not tell them apart itself.
     group_key: u64,
 }
 
 impl Connect {
-    /// Reaches the targets with `protocol`, over `tls` if set, from the addresses `bind`, if any.
-    pub(crate) fn new(protocol: UpstreamProtocol, tls: Option<PeerTls>, bind: &[IpAddr]) -> Self {
-        let group_key = if tls.is_none() && bind.is_empty() {
+    /// Reaches the targets with `protocol`, over `tls` if set, from the addresses `bind`, if any,
+    /// or through `outbound` if set.
+    pub(crate) fn new(
+        protocol: UpstreamProtocol,
+        tls: Option<PeerTls>,
+        bind: &[IpAddr],
+        outbound: Option<Arc<Outbound>>,
+    ) -> Self {
+        let group_key = if tls.is_none() && bind.is_empty() && outbound.is_none() {
             0
         } else {
             let mut hasher = DefaultHasher::new();
             tls.as_ref().map(PeerTls::group_key).hash(&mut hasher);
             bind.hash(&mut hasher);
+            let outbound = outbound.as_ref().map(|outbound| outbound.id());
+            outbound.hash(&mut hasher);
             hasher.finish()
         };
         Self {
@@ -204,8 +221,15 @@ impl Connect {
             tls,
             bind: bind.into(),
             turn: AtomicUsize::new(0),
+            outbound,
             group_key,
         }
+    }
+
+    /// Whether another proxy looks up the host names of the targets.
+    pub(crate) fn names_are_remote(&self) -> bool {
+        let outbound = self.outbound.as_ref();
+        outbound.is_some_and(|outbound| outbound.kind() == Kind::Proxy)
     }
 
     /// Returns a peer that reaches `target`, without time limits. Fails only for a target
@@ -216,19 +240,23 @@ impl Connect {
             .as_ref()
             .map(|tls| tls.sni(target))
             .unwrap_or_default();
-        let mut peer = match &target.addr {
-            PeerAddr::Inet(address) => HttpPeer::new(*address, false, sni)?,
-            PeerAddr::Unix(address) => {
+        let mut peer = match (&self.outbound, &target.addr) {
+            (Some(outbound), _) => through(outbound, target, sni, self.group_key)?,
+            (None, PeerAddr::Inet(address)) => {
+                let mut peer = HttpPeer::new(*address, false, sni)?;
+                peer.group_key = self.group_key;
+                peer.options.bind_to = self.bind_to(address);
+                peer
+            }
+            (None, PeerAddr::Unix(address)) => {
                 let path = address.as_pathname().and_then(|path| path.to_str());
-                HttpPeer::new_uds(path.ok_or_else(no_path)?, false, sni)?
+                let mut peer = HttpPeer::new_uds(path.ok_or_else(no_path)?, false, sni)?;
+                peer.group_key = self.group_key;
+                peer
             }
         };
         if let Some(tls) = &self.tls {
             tls.configure(&mut peer);
-        }
-        peer.group_key = self.group_key;
-        if let PeerAddr::Inet(address) = &target.addr {
-            peer.options.bind_to = self.bind_to(address);
         }
         // HTTP/2 only: over TLS through ALPN, without TLS from the first byte.
         if matches!(self.protocol, UpstreamProtocol::H2 | UpstreamProtocol::H2c) {
@@ -241,21 +269,7 @@ impl Connect {
     /// Opens a connection to `target` that starts with `header`, then with a TLS handshake if
     /// the targets are reached over TLS, then with `first`.
     async fn open(&self, target: &Backend, header: &[u8], first: &[u8]) -> pingora::Result<Stream> {
-        let mut stream = match &target.addr {
-            PeerAddr::Inet(address) => {
-                let stream = ext::connect(address, self.bind_to(address).as_ref()).await;
-                let stream = stream.map_err(Error::into_up)?;
-                // Neither is needed for the connection to work.
-                let _ = stream.set_nodelay(true);
-                let _ = keep_alive(&stream);
-                Stream::from(stream)
-            }
-            PeerAddr::Unix(address) => {
-                let path = address.as_pathname().ok_or_else(no_path)?;
-                let stream = ext::connect_uds(path).await.map_err(Error::into_up)?;
-                Stream::from(stream)
-            }
-        };
+        let mut stream = self.reach(target).await?;
         match &self.tls {
             Some(tls) => {
                 send(&mut stream, header).await?;
@@ -272,6 +286,28 @@ impl Connect {
                 Ok(stream)
             }
         }
+    }
+
+    /// Opens a connection to `target`, without the TLS that may be spoken there.
+    pub(crate) async fn reach(&self, target: &Backend) -> pingora::Result<Stream> {
+        if let Some(outbound) = &self.outbound {
+            return Through::new(outbound, target)?.connect().await;
+        }
+        Ok(match &target.addr {
+            PeerAddr::Inet(address) => {
+                let stream = ext::connect(address, self.bind_to(address).as_ref()).await;
+                let stream = stream.map_err(Error::into_up)?;
+                // Neither is needed for the connection to work.
+                let _ = stream.set_nodelay(true);
+                let _ = keep_alive(&stream);
+                stream.into()
+            }
+            PeerAddr::Unix(address) => {
+                let path = address.as_pathname().ok_or_else(no_path)?;
+                let stream = ext::connect_uds(path).await;
+                stream.map_err(Error::into_up)?.into()
+            }
+        })
     }
 
     /// Opens a UDP socket for datagrams to and from `target` only.
@@ -320,6 +356,106 @@ impl Connect {
     }
 }
 
+/// The way to a target through an outbound.
+#[derive(Debug)]
+struct Through {
+    /// The outbound.
+    outbound: Arc<Outbound>,
+    /// The target.
+    destination: Destination,
+}
+
+impl Through {
+    /// The way to `target` through `outbound`.
+    fn new(outbound: &Arc<Outbound>, target: &Backend) -> pingora::Result<Self> {
+        let destination = destination(target).ok_or_else(|| {
+            // Validation rules them out.
+            let problem = "a Unix socket, which no outbound leads to";
+            Error::explain(ErrorType::SocketError, problem)
+        })?;
+        Ok(Self {
+            outbound: outbound.clone(),
+            destination,
+        })
+    }
+
+    /// Opens a connection to the target.
+    async fn connect(&self) -> pingora::Result<Stream> {
+        let address = match self.destination.host {
+            Host::Ip(ip) => Some(ip),
+            // Only other proxies get names, and look them up themselves.
+            Host::Name(_) => None,
+        };
+        let connected = self.outbound.connect(&self.destination, address.as_slice());
+        connected
+            .await
+            .map(|connected| connected.stream)
+            .map_err(|error: ConnectError| {
+                let kind = match error.failure {
+                    Failure::Refused => ErrorType::ConnectRefused,
+                    Failure::TimedOut => ErrorType::ConnectTimedout,
+                    Failure::NetworkUnreachable | Failure::HostUnreachable => {
+                        ErrorType::ConnectNoRoute
+                    }
+                    _ => ErrorType::ConnectError,
+                };
+                Error::because(kind, "through an outbound", error).into_up()
+            })
+    }
+}
+
+#[async_trait]
+impl L4Connect for Through {
+    /// Opens a connection to the target for Pingora, whatever the address of the peer is.
+    async fn connect(&self, _: &PeerAddr) -> pingora::Result<PeerStream> {
+        Ok(match self.connect().await? {
+            Stream::Tcp(stream) => stream.into(),
+            Stream::Unix(stream) => stream.into(),
+            // Pingora tells the connections in its pool apart by their socket, so one with
+            // something in between gets another socket in front.
+            Stream::Boxed(mut stream) => {
+                let pair = UnixStream::pair();
+                let (near, mut far) = pair.map_err(|error| {
+                    Error::because(ErrorType::SocketError, "a pair of sockets", error)
+                })?;
+                tokio::spawn(async move {
+                    relay(&mut far, &mut stream, FOREVER, &Counted::default()).await;
+                });
+                near.into()
+            }
+        })
+    }
+}
+
+/// Returns a peer that reaches `target` through `outbound`. The name `sni` is for the TLS that is
+/// spoken there, and `group_key` keeps it apart from peers with other settings.
+fn through(
+    outbound: &Arc<Outbound>,
+    target: &Backend,
+    sni: String,
+    group_key: u64,
+) -> pingora::Result<HttpPeer> {
+    let way = Through::new(outbound, target)?;
+    // Before it takes a connection from its pool, Pingora makes sure that it leads to the address
+    // of the peer, which those through another proxy do not. It leaves this address out.
+    let anywhere = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), way.destination.port);
+    let mut peer = HttpPeer::new(anywhere, false, sni)?;
+    let mut hasher = DefaultHasher::new();
+    (group_key, &way.destination).hash(&mut hasher);
+    peer.group_key = hasher.finish();
+    peer.options.custom_l4 = Some(Arc::new(way));
+    Ok(peer)
+}
+
+/// Returns where `target` is, unless it is a Unix socket.
+pub(crate) fn destination(target: &Backend) -> Option<Destination> {
+    if let Some(named) = target.ext.get::<Destination>() {
+        return Some(named.clone());
+    }
+    let address = target.addr.as_inet()?;
+    Destination::new(address.ip().into(), address.port())
+}
+
 /// The error for a Unix socket without a path, which resolved targets do not have.
 fn no_path() -> Box<Error> {
     Error::explain(ErrorType::SocketError, "a Unix socket without a path")
@@ -350,6 +486,8 @@ pub(crate) struct UpstreamRuntime {
     name: Name,
     /// Targets the runtime was built from.
     targets: Vec<Target>,
+    /// Whether their host names are for another proxy to look up.
+    remote: bool,
     /// Balancing the runtime was built from.
     balance: Balance,
     /// The targets that get requests as long as one of them can.
@@ -395,7 +533,8 @@ impl UpstreamRuntime {
         health: Option<Arc<UpstreamHealth>>,
         connect: &Arc<Connect>,
     ) -> Result<Arc<Self>, Vec<(usize, String)>> {
-        let resolved = resolve(&settings.targets).await?;
+        let remote = connect.names_are_remote();
+        let resolved = resolve(&settings.targets, remote).await?;
         let watch = health.map(|health| health.watch());
         if let Some(watch) = &watch {
             let unprobed = watch.update(&resolved.all());
@@ -409,6 +548,7 @@ impl UpstreamRuntime {
         let runtime = Arc::new(Self {
             name: name.clone(),
             targets: settings.targets.clone(),
+            remote,
             balance,
             primary: Tier::new(balance, resolved.primary, &loads),
             backup: has_backup.then(|| Tier::new(balance, resolved.backup, &loads)),
@@ -426,7 +566,7 @@ impl UpstreamRuntime {
             .targets
             .iter()
             .any(|target| matches!(target.address, TargetAddress::Name { .. }));
-        if names {
+        if names && !remote {
             tokio::spawn(keep_resolving(Arc::downgrade(&runtime)));
         }
         Ok(runtime)
@@ -437,14 +577,17 @@ impl UpstreamRuntime {
         std::iter::once(&self.primary).chain(&self.backup)
     }
 
-    /// Whether the runtime balances over the targets of `settings` in its way, and checks their
-    /// health as `settings` asks.
-    pub(crate) fn serves(&self, settings: &Upstream) -> bool {
+    /// Whether the runtime balances over the targets of `settings`, which `connect` reaches, in its
+    /// way, and checks their health as `settings` asks.
+    pub(crate) fn serves(&self, settings: &Upstream, connect: &Connect) -> bool {
         let checks = match self.health() {
             Some(health) => health.checks_as(settings),
             None => settings.health_check.is_none() && settings.passive.is_none(),
         };
-        self.targets == settings.targets && self.balance == settings.balance() && checks
+        self.targets == settings.targets
+            && self.remote == connect.names_are_remote()
+            && self.balance == settings.balance()
+            && checks
     }
 
     /// Returns the health of the targets, for upstreams with health checks.
@@ -523,7 +666,7 @@ impl UpstreamRuntime {
                     None => (TargetState::Healthy, None, None),
                 };
                 TargetReport {
-                    address: endpoint(&target.addr).to_string(),
+                    address: endpoint(target).to_string(),
                     host: target
                         .ext
                         .get::<TargetHost>()
@@ -562,7 +705,7 @@ impl UpstreamRuntime {
     /// Resolves the host names again and updates the targets; on failure the targets stay.
     /// New addresses are probed before they get requests.
     async fn refresh(&self) {
-        let resolved = match resolve(&self.targets).await {
+        let resolved = match resolve(&self.targets, self.remote).await {
             Ok(resolved) => resolved,
             Err(problems) => {
                 for (index, problem) in problems {
@@ -642,9 +785,12 @@ impl Tier {
     }
 }
 
-/// Returns the address of a target as the reports and the logs have it.
-pub(crate) fn endpoint(address: &PeerAddr) -> Endpoint {
-    match address {
+/// Returns the address of `target` as the reports and the logs have it.
+pub(crate) fn endpoint(target: &Backend) -> Endpoint {
+    if let Some(named) = target.ext.get::<Destination>() {
+        return Endpoint::Name(named.to_string());
+    }
+    match &target.addr {
         PeerAddr::Inet(address) => Endpoint::Ip(*address),
         PeerAddr::Unix(address) => {
             Endpoint::Unix(address.as_pathname().map(Into::into).unwrap_or_default())
@@ -689,13 +835,32 @@ impl ResolvedTargets {
 }
 
 /// Returns the backends of `targets`: each IP address and Unix socket, and each address of each
-/// host name with the settings of the name. The problems come with the index of their target.
-pub(crate) async fn resolve(targets: &[Target]) -> Result<ResolvedTargets, Vec<(usize, String)>> {
+/// host name with the settings of the name, or the name itself if it is `remote`, for another
+/// proxy to look up. The problems come with the index of their target.
+pub(crate) async fn resolve(
+    targets: &[Target],
+    remote: bool,
+) -> Result<ResolvedTargets, Vec<(usize, String)>> {
     let mut resolved = ResolvedTargets::default();
     let mut problems = Vec::new();
     for (index, target) in targets.iter().enumerate() {
+        let mut named = None;
         let (addresses, host) = match &target.address {
             TargetAddress::Ip(address) => (vec![PeerAddr::Inet(*address)], None),
+            TargetAddress::Name { host, port } if remote => {
+                // Pingora knows targets by an address: the name takes the place of the path of a
+                // Unix socket, which nobody opens.
+                let name = target.address.to_string();
+                let address = UnixAddr::from_pathname(&name).ok();
+                let destination = Host::parse(host).and_then(|host| Destination::new(host, *port));
+                let (Some(address), Some(destination)) = (address, destination) else {
+                    problems.push((index, "too long a name for another proxy".to_owned()));
+                    continue;
+                };
+                named = Some(destination);
+                let host = TargetHost(host.as_str().into());
+                (vec![PeerAddr::Unix(address)], Some(host))
+            }
             TargetAddress::Name { host, port } => match lookup(host, *port).await {
                 Ok(addresses) => (
                     addresses.into_iter().map(PeerAddr::Inet).collect(),
@@ -725,6 +890,9 @@ pub(crate) async fn resolve(targets: &[Target]) -> Result<ResolvedTargets, Vec<(
             };
             if let Some(host) = &host {
                 backend.ext.insert(host.clone());
+            }
+            if let Some(named) = &named {
+                backend.ext.insert(named.clone());
             }
             if target.backup {
                 resolved.backup.insert(backend);
@@ -1035,12 +1203,12 @@ mod tests {
 
     /// Reaches targets without TLS.
     fn plain() -> Arc<Connect> {
-        Arc::new(Connect::new(UpstreamProtocol::H1, None, &[]))
+        Arc::new(Connect::new(UpstreamProtocol::H1, None, &[], None))
     }
 
     /// The address of `target`.
     fn address(target: &Backend) -> String {
-        endpoint(&target.addr).to_string()
+        endpoint(target).to_string()
     }
 
     /// The address of the target that `upstream` picks for a request without a key.
@@ -1232,7 +1400,7 @@ mod tests {
             .iter()
             .map(|target| Target::new(target.parse().unwrap()))
             .collect();
-        let backends = resolve(&targets).await.unwrap().primary;
+        let backends = resolve(&targets, false).await.unwrap().primary;
         let named: Vec<_> = backends
             .iter()
             .filter(|backend| backend.addr.as_inet().is_some_and(|a| a.port() == 80))
@@ -1253,7 +1421,7 @@ mod tests {
             Target::new("unknown.invalid:80".parse().unwrap()),
             Target::new(long.parse().unwrap()),
         ];
-        let problems = resolve(&unknown).await.err().unwrap();
+        let problems = resolve(&unknown, false).await.err().unwrap();
         assert_eq!(problems.len(), 2);
         assert_eq!((problems[0].0, problems[1].0), (1, 2));
         assert!(problems[0].1.contains("unknown.invalid"), "{problems:?}");
@@ -1278,7 +1446,7 @@ mod tests {
             .iter()
             .map(|address| address.parse().unwrap())
             .collect();
-        let connect = Connect::new(UpstreamProtocol::H1, None, &bind);
+        let connect = Connect::new(UpstreamProtocol::H1, None, &bind, None);
         let source = |target: &str| {
             let peer = connect.peer(&Backend::new(target).unwrap()).unwrap();
             peer.options

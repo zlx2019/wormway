@@ -232,7 +232,7 @@ impl Common {
             listener: self.listener.clone(),
             route: trip.route.as_ref().map(|route| route.name.clone()),
             upstream: upstream.map(|upstream| upstream.name().clone()),
-            target: trip.target.as_ref().map(|target| endpoint(&target.addr)),
+            target: trip.target.as_ref().map(endpoint),
             upstream_duration: trip.upstream_duration,
             consumer: None,
             request_id: None,

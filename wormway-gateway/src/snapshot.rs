@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use wormway_accounts::Accounts;
-use wormway_core::config::{Config, HealthCheckKind, Issue, Name, Route, Upstream};
+use wormway_core::config::{Config, HealthCheckKind, Issue, Name, Route, Rule, Upstream};
 use wormway_core::routing::{Request, Router};
+use wormway_outbound::{Kind, Outbound, Outbounds};
 use wormway_runtime::{BoxFuture, Engine, HealthReport, Staged, UpstreamReport};
 use wormway_tls::Certificates;
 
@@ -91,12 +92,14 @@ impl GatewaySnapshot {
     /// Compiles `config`, reusing the upstream runtimes of `self` whose targets, balancing and
     /// health checks did not change, and the traffic windows of the routes and upstreams that
     /// keep their names. The TLS files of upstreams and the keys of the JWT settings are read
-    /// again, relative to the configuration file of `certificates`; `prober` makes the probes of
-    /// the health checks, and what connects them asks the authentication services of routes.
+    /// again, relative to the configuration file of `certificates`; upstreams are reached through
+    /// the outbounds of `outbounds` that they name; `prober` makes the probes of the health
+    /// checks, and what connects them asks the authentication services of routes.
     async fn compile(
         &self,
         config: &Config,
         certificates: &Certificates,
+        outbounds: &Outbounds,
         prober: &Arc<Prober>,
     ) -> Result<Self, Vec<Issue>> {
         let mut issues = Vec::new();
@@ -110,6 +113,13 @@ impl GatewaySnapshot {
             .collect();
         let mut upstreams = BTreeMap::new();
         for (name, settings) in &config.upstreams {
+            let outbound = match outbound(name, settings, outbounds) {
+                Ok(outbound) => outbound,
+                Err(problem) => {
+                    issues.push(problem);
+                    continue;
+                }
+            };
             let tls = match &settings.tls {
                 Some(tls) => {
                     let passes_on = passed_on.contains(name);
@@ -119,10 +129,14 @@ impl GatewaySnapshot {
                 None => Ok(None),
             };
             let connect = match tls {
-                Ok(tls) => Arc::new(Connect::new(settings.protocol(), tls, &settings.bind)),
+                Ok(tls) => {
+                    let (protocol, bind) = (settings.protocol(), &settings.bind);
+                    Arc::new(Connect::new(protocol, tls, bind, outbound))
+                }
                 Err(problems) => {
                     // Report the targets that do not resolve as well.
-                    if let Err(targets) = upstream::resolve(&settings.targets).await {
+                    let remote = outbound.is_some_and(|outbound| outbound.kind() == Kind::Proxy);
+                    if let Err(targets) = upstream::resolve(&settings.targets, remote).await {
                         issues.extend(target_issues(name, targets));
                     }
                     issues.extend(problems);
@@ -241,7 +255,7 @@ impl GatewaySnapshot {
     ) -> Result<Arc<UpstreamRuntime>, Vec<Issue>> {
         let running = self.upstreams.get(name).map(|running| &running.runtime);
         if let Some(running) = running
-            && running.serves(settings)
+            && running.serves(settings, connect)
         {
             return Ok(running.clone());
         }
@@ -269,6 +283,25 @@ impl GatewaySnapshot {
             .await
             .map_err(|problems| target_issues(name, problems))
     }
+}
+
+/// Returns the outbound among `outbounds` that upstream `name` with `settings` is reached through,
+/// or `None` if it is reached straight.
+fn outbound(
+    name: &Name,
+    settings: &Upstream,
+    outbounds: &Outbounds,
+) -> Result<Option<Arc<Outbound>>, Issue> {
+    let named = settings.outbound.as_ref().map(Name::as_str);
+    let Some(named) = named.filter(|named| *named != Rule::DIRECT) else {
+        return Ok(None);
+    };
+    let unknown = || {
+        // Validation rules it out.
+        let at = format!("upstreams.{name}.outbound");
+        Issue::new(at, format!("unknown outbound \"{named}\""))
+    };
+    outbounds.find(named).map(Some).ok_or_else(unknown)
 }
 
 /// Error pages by the name of their listener or route.
@@ -338,17 +371,24 @@ pub(crate) struct Routing {
     snapshot: Arc<ArcSwap<GatewaySnapshot>>,
     /// Reads the TLS files of upstreams, relative to the configuration file.
     certificates: Certificates,
+    /// The outbounds that upstreams name.
+    outbounds: Outbounds,
     /// Makes the probes of the health checks of every upstream.
     prober: Arc<Prober>,
 }
 
 impl Routing {
-    /// Creates the engine that publishes to `snapshot` and reads TLS files with
-    /// `certificates`.
-    pub(crate) fn new(snapshot: Arc<ArcSwap<GatewaySnapshot>>, certificates: Certificates) -> Self {
+    /// Creates the engine that publishes to `snapshot`, reads TLS files with `certificates`, and
+    /// reaches upstreams through `outbounds`.
+    pub(crate) fn new(
+        snapshot: Arc<ArcSwap<GatewaySnapshot>>,
+        certificates: Certificates,
+        outbounds: Outbounds,
+    ) -> Self {
         Self {
             snapshot,
             certificates,
+            outbounds,
             prober: Arc::default(),
         }
     }
@@ -364,7 +404,7 @@ impl Engine for Routing {
             let next = self
                 .snapshot
                 .load_full()
-                .compile(config, &self.certificates, &self.prober)
+                .compile(config, &self.certificates, &self.outbounds, &self.prober)
                 .await?;
             let staged: Box<dyn Staged> = Box::new(Compiled {
                 target: self.snapshot.clone(),
@@ -408,7 +448,9 @@ impl Staged for Compiled {
 
 #[cfg(test)]
 mod tests {
+    use wormway_core::config::DnsSettings;
     use wormway_core::routing::RequestHeaders;
+    use wormway_dns::Resolver;
 
     use super::*;
     use crate::limit::Key;
@@ -426,6 +468,11 @@ mod tests {
     /// Reads TLS files relative to the working directory.
     fn files() -> Certificates {
         Certificates::new(".")
+    }
+
+    /// No outbounds but those that every configuration has.
+    fn outbounds() -> Outbounds {
+        Outbounds::new(Resolver::new(DnsSettings::default()), files())
     }
 
     /// Makes no probes until a test asks for health checks.
@@ -476,7 +523,7 @@ mod tests {
     #[tokio::test]
     async fn gives_each_listener_its_routes() {
         let snapshot = GatewaySnapshot::default()
-            .compile(&parse(BASE), &files(), &prober())
+            .compile(&parse(BASE), &files(), &outbounds(), &prober())
             .await
             .unwrap();
         assert!(route(&snapshot, "web", Some("example.com")).is_some());
@@ -485,7 +532,7 @@ mod tests {
 
         let everywhere = BASE.replace("listeners = [\"web\"]\n", "");
         let snapshot = GatewaySnapshot::default()
-            .compile(&parse(&everywhere), &files(), &prober())
+            .compile(&parse(&everywhere), &files(), &outbounds(), &prober())
             .await
             .unwrap();
         assert!(route(&snapshot, "api", None).is_some());
@@ -496,7 +543,7 @@ mod tests {
     #[tokio::test]
     async fn reuses_unchanged_upstreams() {
         let first = GatewaySnapshot::default()
-            .compile(&parse(BASE), &files(), &prober())
+            .compile(&parse(BASE), &files(), &outbounds(), &prober())
             .await
             .unwrap();
         let changed = BASE.replace("127.0.0.1:9002", "127.0.0.1:9003").replace(
@@ -504,7 +551,7 @@ mod tests {
             "targets = [\"127.0.0.1:9001\"]\nretries = 0",
         );
         let second = first
-            .compile(&parse(&changed), &files(), &prober())
+            .compile(&parse(&changed), &files(), &outbounds(), &prober())
             .await
             .unwrap();
         assert!(Arc::ptr_eq(
@@ -518,7 +565,7 @@ mod tests {
         ));
         let balanced = changed.replace("retries = 0", "balance = \"least_conn\"");
         let third = second
-            .compile(&parse(&balanced), &files(), &prober())
+            .compile(&parse(&balanced), &files(), &outbounds(), &prober())
             .await
             .unwrap();
         assert!(!Arc::ptr_eq(
@@ -541,12 +588,12 @@ mod tests {
             "upstream = \"app\"\nrate_limit = { requests = 2, per = \"1m\" }\nconcurrency_limit = 5\n",
         );
         let first = GatewaySnapshot::default()
-            .compile(&parse(&limited), &files(), &prober())
+            .compile(&parse(&limited), &files(), &outbounds(), &prober())
             .await
             .unwrap();
         let unrelated = limited.replace("concurrency_limit = 5", "concurrency_limit = 6");
         let second = first
-            .compile(&parse(&unrelated), &files(), &prober())
+            .compile(&parse(&unrelated), &files(), &outbounds(), &prober())
             .await
             .unwrap();
         let (one, two) = (&first.routes["app"], &second.routes["app"]);
@@ -565,7 +612,7 @@ mod tests {
 
         let changed = unrelated.replace("requests = 2", "requests = 3");
         let third = second
-            .compile(&parse(&changed), &files(), &prober())
+            .compile(&parse(&changed), &files(), &outbounds(), &prober())
             .await
             .unwrap();
         let three = &third.routes["app"];
@@ -578,7 +625,7 @@ mod tests {
         assert!(enter(three).is_some());
 
         let fourth = third
-            .compile(&parse(BASE), &files(), &prober())
+            .compile(&parse(BASE), &files(), &outbounds(), &prober())
             .await
             .unwrap();
         let four = &fourth.routes["app"];
@@ -590,7 +637,7 @@ mod tests {
     async fn rejects_names_that_do_not_resolve() {
         let unknown = BASE.replace("127.0.0.1:9002", "unknown.invalid:9002");
         let issues = GatewaySnapshot::default()
-            .compile(&parse(&unknown), &files(), &prober())
+            .compile(&parse(&unknown), &files(), &outbounds(), &prober())
             .await
             .err()
             .unwrap();
@@ -609,7 +656,7 @@ mod tests {
              tls = { ca = \"missing-ca.pem\", cert = \"missing.crt\", key = \"missing.key\" }",
         );
         let issues = GatewaySnapshot::default()
-            .compile(&parse(&broken), &files(), &prober())
+            .compile(&parse(&broken), &files(), &outbounds(), &prober())
             .await
             .err()
             .unwrap();

@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button"
 import { CertificateForm } from "@/forms/certificate"
 import { JwtForm } from "@/forms/jwt"
 import { ListenerForm } from "@/forms/listener"
+import { OutboundForm } from "@/forms/outbound"
 import { RouteForm } from "@/forms/route"
 import { RuleForm } from "@/forms/rule"
 import { UpstreamForm } from "@/forms/upstream"
@@ -66,6 +67,14 @@ export const rules: Kind = {
   path: "/rules",
   Form: RuleForm,
   fresh: { outbound: "block" },
+}
+
+/** The ways out for connections, edited with their form. */
+export const outbounds: Kind = {
+  table: "outbounds",
+  path: "/outbounds",
+  Form: OutboundForm,
+  fresh: { protocol: "socks5", address: "" },
 }
 
 /** Shows a list setting as its items separated by commas; a dash when it is empty. */
@@ -256,6 +265,36 @@ export function RulesPage() {
         {
           title: t("rules.outbound"),
           render: (rule) => `→ ${String(rule.outbound)}`,
+        },
+      ]}
+    />
+  )
+}
+
+/** The ways out for connections, and where each one leads. */
+export function OutboundsPage() {
+  const { t } = useTranslation()
+  return (
+    <EntityList
+      table="outbounds"
+      path="/outbounds"
+      title={t("outbounds.title")}
+      description={t("outbounds.description")}
+      columns={[
+        {
+          title: t("outbounds.protocol"),
+          render: (outbound) =>
+            isObject(outbound.tls)
+              ? `${String(outbound.protocol)} · TLS`
+              : String(outbound.protocol),
+        },
+        {
+          title: t("outbounds.address"),
+          render: (outbound) => String(outbound.address ?? "—"),
+        },
+        {
+          title: t("outbounds.bind"),
+          render: (outbound) => items(outbound.bind),
         },
       ]}
     />

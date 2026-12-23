@@ -194,6 +194,8 @@ impl AccessLog {
 pub enum Endpoint {
     /// An address.
     Ip(SocketAddr),
+    /// A host name with a port, for another proxy to look up.
+    Name(String),
     /// The path of a Unix socket.
     Unix(PathBuf),
 }
@@ -203,6 +205,7 @@ impl std::fmt::Display for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ip(address) => address.fmt(f),
+            Self::Name(name) => f.write_str(name),
             Self::Unix(path) => write!(f, "unix:{}", path.display()),
         }
     }

@@ -2,30 +2,27 @@
 //!
 //! The first one for a destination has the rules say how to get there, and the name looked up;
 //! those after it follow until the destination has been silent for a while, or the rules change.
-//! They all leave through one socket for each version of IP, and what comes in there goes to the
-//! client whoever sent it, which is what clients of games and calls need to find each other.
-//! Every destination counts as one thing that the client asked for, with its line in the access
-//! log.
+//! Each outbound is a way out of its own. All that goes straight out leaves through one socket for
+//! each version of IP, and what comes in there goes to the client whoever sent it, which is what
+//! clients of games and calls need to find each other. Every destination counts as one thing that
+//! the client asked for, with its line in the access log.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
-use tokio::io::ReadBuf;
-use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Sleep};
 use wormway_accounts::Session;
 use wormway_core::config::{Name, Transport};
-use wormway_runtime::{Direction, Meter, Pass, bind_datagrams, send_datagram_to};
+use wormway_outbound::address::{self, NAME};
+use wormway_outbound::{Destination, Exit, Kind, Outbound, Received, Target};
+use wormway_runtime::{Direction, Meter, Pass};
 
-use crate::address;
-use crate::destination::Destination;
 use crate::passage::{Client, Passage, Tally, Wish};
 use crate::refusal::Refusal;
 use crate::rules::{Asked, Rules};
@@ -33,8 +30,11 @@ use crate::service::{Found, ProxyService};
 use crate::tunnel::{CUT, USED_UP};
 
 /// How long a destination may be silent until it is forgotten, the least that RFC 4787 asks of
-/// those that keep track of datagrams.
+/// those that keep track of datagrams. Those that the client may not send to are not asked about
+/// for as long.
 const PEER_IDLE: Duration = Duration::from_secs(120);
+/// How long a destination that there was no way to is not looked for again.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// Most destinations of a client that are kept track of; those that have been silent for longest
 /// make room for others.
 const MAX_PEERS: usize = 1024;
@@ -44,6 +44,8 @@ const MAX_ROUTES: usize = 4096;
 const WAITING: usize = 8;
 /// Room for the largest datagram.
 const MAX_LEN: usize = 64 * 1024;
+/// Why destinations end that another proxy no longer leads to.
+const WAY_CLOSED: &str = "the next proxy closed the way";
 
 thread_local! {
     /// What the datagrams of this thread are received into, so that no client holds room of its
@@ -55,6 +57,9 @@ thread_local! {
 pub(crate) fn with_scratch<T>(act: impl FnOnce(&mut [u8]) -> T) -> T {
     SCRATCH.with_borrow_mut(|scratch| act(scratch))
 }
+
+/// A destination as SOCKS5 writes it: as the client does, or as what comes back is marked.
+type Mark = Box<[u8]>;
 
 /// The datagrams of a client.
 pub(crate) struct Datagrams {
@@ -71,15 +76,15 @@ pub(crate) struct Datagrams {
     /// The rules that the routes come from.
     rules: Arc<Rules>,
     /// Where datagrams go, by their destination as the client writes it.
-    routes: HashMap<Box<[u8]>, Route>,
+    routes: HashMap<Mark, Route>,
     /// The destinations that are being looked for.
     lookups: JoinSet<LookedUp>,
-    /// Those that were found, by their address.
-    peers: HashMap<SocketAddr, Peer>,
+    /// The ways out, few enough to look at each.
+    ways: Vec<Way>,
+    /// Those that are being opened.
+    openings: JoinSet<Opened>,
     /// Counts what others send.
     strangers: Tally,
-    /// The way out.
-    sockets: Sockets,
     /// Holds back what comes in, while the limits of the consumer say so.
     pause: Option<Pin<Box<Sleep>>>,
 }
@@ -88,14 +93,39 @@ pub(crate) struct Datagrams {
 enum Route {
     /// Nowhere yet: it is being looked for, and these wait.
     Unknown(Vec<Box<[u8]>>),
-    /// To this address.
-    To(SocketAddr),
-    /// Nowhere, since then.
+    /// Through the outbound with this ID, to the peer with this mark.
+    To(u64, Mark),
+    /// Nowhere, until then.
     Refused(Instant),
+}
+
+/// A way out: what goes through one outbound.
+struct Way {
+    /// The ID of the outbound.
+    id: u64,
+    /// Whether it is open.
+    state: WayState,
+    /// The destinations that the client sends to there, by what marks what comes back from them.
+    peers: HashMap<Mark, Peer>,
+    /// The marks that peers turned out to have which the client knows by a name, for ways through
+    /// other proxies, which look names up.
+    aliases: Option<HashMap<Mark, Mark>>,
+    /// Whether nothing has been looked for there since all routes were given up.
+    stale: bool,
+}
+
+/// Whether a way is open.
+enum WayState {
+    /// Not yet. What was found out about these destinations waits.
+    Opening(Vec<LookedUp>),
+    /// It is.
+    Open(Exit),
 }
 
 /// A destination that the client sends to.
 struct Peer {
+    /// Where its datagrams go.
+    target: Target,
     /// Its line in the access log.
     passage: Passage,
     /// Counts what goes there and what comes back.
@@ -107,11 +137,19 @@ struct Peer {
 /// What was found out about a destination.
 struct LookedUp {
     /// How the client writes it.
-    written: Box<[u8]>,
+    written: Mark,
     /// What that means.
     destination: Destination,
     /// Where it is.
     found: Result<Found, Refusal>,
+}
+
+/// What became of a way that was to be opened.
+struct Opened {
+    /// The ID of the outbound.
+    id: u64,
+    /// The way.
+    exit: Result<Exit, Refusal>,
 }
 
 impl Datagrams {
@@ -131,9 +169,9 @@ impl Datagrams {
             consumer: consumer.map(|session| session.account().name().clone()),
             routes: HashMap::new(),
             lookups: JoinSet::new(),
-            peers: HashMap::new(),
+            ways: Vec::new(),
+            openings: JoinSet::new(),
             strangers: Tally::new(service.clone(), session.clone()),
-            sockets: Sockets::default(),
             pause: None,
             session,
             service,
@@ -150,14 +188,13 @@ impl Datagrams {
     pub(crate) fn send(&mut self, written: &[u8], payload: &[u8]) -> Pass {
         self.follow_rules();
         match self.routes.get_mut(written) {
-            Some(Route::To(target)) => {
-                let target = *target;
-                if let Some(peer) = self.peers.get_mut(&target) {
-                    let _ = self.sockets.send(payload, target);
-                    return peer.count(Direction::Up, payload.len());
+            Some(Route::To(id, peer)) => {
+                let way = self.ways.iter_mut().find(|way| way.id == *id);
+                match way.and_then(|way| way.send(peer, payload)) {
+                    Some(pass) => pass,
+                    // It has made room for another one, or the way is closed.
+                    None => self.look_for(written, payload),
                 }
-                // It has made room for another one.
-                self.look_for(written, payload)
             }
             Some(Route::Unknown(waiting)) => {
                 if waiting.len() < WAITING {
@@ -165,8 +202,8 @@ impl Datagrams {
                 }
                 Pass::On
             }
-            Some(Route::Refused(_)) => Pass::On,
-            None => self.look_for(written, payload),
+            Some(Route::Refused(until)) if Instant::now() < *until => Pass::On,
+            Some(Route::Refused(_)) | None => self.look_for(written, payload),
         }
     }
 
@@ -179,6 +216,12 @@ impl Datagrams {
             self.rules = rules;
             self.routes.clear();
             self.lookups = JoinSet::new();
+            self.openings = JoinSet::new();
+            self.ways
+                .retain(|way| matches!(way.state, WayState::Open(_)));
+            for way in &mut self.ways {
+                way.stale = true;
+            }
         }
     }
 
@@ -187,109 +230,183 @@ impl Datagrams {
         let Some(destination) = address::read(written) else {
             return Pass::On;
         };
-        let mut lookup = Box::pin(look_up(
+        let waiting = vec![payload.into()];
+        self.routes.insert(written.into(), Route::Unknown(waiting));
+        let lookup = look_up(
             self.service.clone(),
             self.rules.clone(),
             self.client.address.ip(),
             self.consumer.clone(),
             written.into(),
             destination,
-        ));
+        );
         // Most of the time there is nothing to wait for.
-        let waiting = vec![payload.into()];
-        match lookup
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-        {
-            Poll::Ready(looked_up) => self.settle(looked_up, &waiting),
-            Poll::Pending => {
-                self.routes.insert(written.into(), Route::Unknown(waiting));
-                self.lookups.spawn(lookup);
-                Pass::On
+        match ready_or_spawn(&mut self.lookups, lookup) {
+            Some(looked_up) => self.arrive(looked_up),
+            None => Pass::On,
+        }
+    }
+
+    /// Has what waits for a destination go there, now that it is clear where that is, once the
+    /// way there is open.
+    fn arrive(&mut self, looked_up: LookedUp) -> Pass {
+        let found = looked_up.found.as_ref().ok();
+        let found = found.filter(|found| found.addresses.is_ok());
+        let Some(outbound) = found.map(|found| found.outbound.clone()) else {
+            return self.settle(looked_up);
+        };
+        let id = outbound.id();
+        match self.ways.iter_mut().find(|way| way.id == id) {
+            Some(way) => match &mut way.state {
+                WayState::Open(_) => self.settle(looked_up),
+                WayState::Opening(waiting) => {
+                    waiting.push(looked_up);
+                    Pass::On
+                }
+            },
+            None => {
+                self.ways.push(Way::opening(&outbound, looked_up));
+                let opening = open(outbound, self.service.connect_timeout);
+                match ready_or_spawn(&mut self.openings, opening) {
+                    Some(opened) => self.enter(opened),
+                    None => Pass::On,
+                }
             }
         }
     }
 
-    /// Takes note of what was found out about a destination, and sends it what is `waiting`.
-    fn settle(&mut self, looked_up: LookedUp, waiting: &[Box<[u8]>]) -> Pass {
+    /// Has what waits for a way go there, now that it is open, or cannot be opened.
+    fn enter(&mut self, opened: Opened) -> Pass {
+        let Some(index) = self.ways.iter().position(|way| way.id == opened.id) else {
+            return Pass::On;
+        };
+        let (waiting, refusal) = match opened.exit {
+            Ok(exit) => {
+                let state = &mut self.ways[index].state;
+                (std::mem::replace(state, WayState::Open(exit)), None)
+            }
+            Err(refusal) => (self.ways.swap_remove(index).state, Some(refusal)),
+        };
+        let WayState::Opening(waiting) = waiting else {
+            return Pass::On;
+        };
+        let mut pass = Pass::On;
+        for mut looked_up in waiting {
+            if let (Ok(found), Some(refusal)) = (&mut looked_up.found, &refusal) {
+                found.addresses = Err(refusal.clone());
+            }
+            pass = self.settle(looked_up);
+        }
+        pass
+    }
+
+    /// Takes note of what was found out about a destination, and sends it what waits for that.
+    fn settle(&mut self, looked_up: LookedUp) -> Pass {
         let LookedUp {
             written,
             destination,
             found,
         } = looked_up;
+        let Some(Route::Unknown(waiting)) = self.routes.remove(&written) else {
+            return Pass::On;
+        };
         let mut passage = Passage::new(self.service.clone(), self.client, self.protocol);
         passage.wish = Wish::Datagrams;
         passage.consumer.clone_from(&self.consumer);
         passage.heads_for(&destination);
-        let addresses = found.and_then(|found| {
+        let first = waiting.first().map_or(&[][..], |first| first);
+        let reached = found.and_then(|found| {
+            let id = found.outbound.id();
             passage.rule = found.rule;
             passage.outbound = Some(found.outbound);
-            found.addresses
+            let addresses = found.addresses?;
+            let way = self.ways.iter_mut().find(|way| way.id == id);
+            let way = way.ok_or_else(|| Refusal::no_answer(WAY_CLOSED.to_owned()))?;
+            let target = way.reach(&written, &addresses, destination.port, first)?;
+            Ok((id, target))
         });
-        let first = waiting.first().map_or(&[][..], |first| first);
-        let target =
-            addresses.and_then(|addresses| self.sockets.reach(&addresses, destination.port, first));
-        let target = match target {
-            Ok(target) => target,
+        let (id, target) = match reached {
+            Ok(reached) => reached,
             Err(refusal) => {
+                let wait = match refusal.status {
+                    403 => PEER_IDLE,
+                    _ => LOOK_AGAIN,
+                };
                 passage.refuse(refusal);
-                self.routes.insert(written, Route::Refused(Instant::now()));
+                let until = Instant::now() + wait;
+                self.routes.insert(written, Route::Refused(until));
                 return Pass::On;
             }
         };
-        self.routes.insert(written, Route::To(target));
-        if self.peers.contains_key(&target) {
-            // It has another name as well.
+        let peer = target.written.clone();
+        self.routes.insert(written, Route::To(id, peer.clone()));
+        self.greet(id, target, passage);
+        let Some(way) = self.ways.iter_mut().find(|way| way.id == id) else {
+            return Pass::On;
+        };
+        let mut pass = way.count(&peer, Direction::Up, first.len());
+        for payload in waiting.iter().skip(1) {
+            pass = way.send(&peer, payload);
+        }
+        pass.unwrap_or(Pass::On)
+    }
+
+    /// Keeps track of the peer at `target`, through the way with this ID, unless it is known by
+    /// another name already. `passage` is its line in the access log.
+    fn greet(&mut self, id: u64, target: Target, mut passage: Passage) {
+        let known = |way: &Way| way.id == id && way.peers.contains_key(&target.written);
+        if self.ways.iter().any(known) {
             passage.withdraw();
-        } else {
-            self.make_room();
-            passage.target = Some(target);
-            passage.status = 200;
-            passage.error = Some(CUT.into());
-            let peer = Peer {
-                tally: passage.count_for(self.session.clone()),
-                passage,
-                heard: Instant::now(),
-            };
-            self.peers.insert(target, peer);
+            return;
         }
-        let mut pass = Pass::On;
-        for (index, payload) in waiting.iter().enumerate() {
-            if index > 0 {
-                let _ = self.sockets.send(payload, target);
-            }
-            if let Some(peer) = self.peers.get_mut(&target) {
-                pass = peer.count(Direction::Up, payload.len());
-            }
+        self.make_room();
+        passage.target = Some(target.address);
+        passage.status = 200;
+        passage.error = Some(CUT.into());
+        let peer = Peer {
+            tally: passage.count_for(self.session.clone()),
+            passage,
+            heard: Instant::now(),
+            target,
+        };
+        if let Some(way) = self.ways.iter_mut().find(|way| way.id == id) {
+            way.peers.insert(peer.target.written.clone(), peer);
         }
-        pass
     }
 
     /// Forgets the destination that has been silent for longest if there are too many.
     fn make_room(&mut self) {
-        if self.peers.len() < MAX_PEERS {
+        let count: usize = self.ways.iter().map(|way| way.peers.len()).sum();
+        if count < MAX_PEERS {
             return;
         }
-        let oldest = self.peers.iter().min_by_key(|(_, peer)| peer.heard);
-        let oldest = oldest.map(|(target, _)| *target);
-        if let Some(peer) = oldest.and_then(|oldest| self.peers.remove(&oldest)) {
-            peer.end(None);
+        let ways = self.ways.iter_mut();
+        let oldest = ways.filter_map(|way| {
+            let oldest = way.peers.iter().min_by_key(|(_, peer)| peer.heard);
+            let (key, heard) = oldest.map(|(key, peer)| (key.clone(), peer.heard))?;
+            Some((heard, way, key))
+        });
+        if let Some((_, way, key)) = oldest.min_by_key(|(heard, ..)| *heard) {
+            way.forget(&key);
         }
     }
 
-    /// Hands what comes back to `deliver`, with the address that it comes from, until there is
-    /// nothing more for now. It is ready once nothing may go on, with why.
+    /// Hands what comes back to `deliver`, with the mark that says where it comes from, until
+    /// there is nothing more for now. It is ready once nothing may go on, with why.
     pub(crate) fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        mut deliver: impl FnMut(SocketAddr, &[u8]),
+        deliver: impl FnMut(&[u8], &[u8]),
     ) -> Poll<&'static str> {
         while let Poll::Ready(Some(found)) = self.lookups.poll_join_next(cx) {
             let Ok(looked_up) = found else { continue };
-            let waiting = self.routes.remove(&looked_up.written);
-            if let Some(Route::Unknown(waiting)) = waiting
-                && self.settle(looked_up, &waiting) == Pass::Stop
-            {
+            if self.arrive(looked_up) == Pass::Stop {
+                return Poll::Ready(USED_UP);
+            }
+        }
+        while let Poll::Ready(Some(opened)) = self.openings.poll_join_next(cx) {
+            let Ok(opened) = opened else { continue };
+            if self.enter(opened) == Pass::Stop {
                 return Poll::Ready(USED_UP);
             }
         }
@@ -297,46 +414,174 @@ impl Datagrams {
             ready!(pause.as_mut().poll(cx));
             self.pause = None;
         }
-        with_scratch(|scratch| {
-            while let Poll::Ready((from, length)) = self.sockets.poll_receive(cx, scratch) {
-                let pass = match self.peers.get_mut(&from) {
-                    Some(peer) => peer.count(Direction::Down, length),
-                    None => self.strangers.count(Direction::Down, length),
-                };
-                match pass {
-                    Pass::On => deliver(from, &scratch[..length]),
-                    Pass::After(wait) => {
-                        deliver(from, &scratch[..length]);
-                        let mut pause = Box::pin(tokio::time::sleep(wait));
-                        // It is over already if the wait is a short one.
-                        if pause.as_mut().poll(cx).is_pending() {
-                            self.pause = Some(pause);
-                            break;
-                        }
-                    }
-                    Pass::Stop => return Poll::Ready(USED_UP),
-                }
-            }
-            Poll::Pending
-        })
+        with_scratch(|scratch| self.poll_ways(cx, scratch, deliver))
     }
 
-    /// Forgets the destinations that have been silent for a while.
-    pub(crate) fn sweep(&mut self) {
-        let is_old = |heard: &Instant| heard.elapsed() >= PEER_IDLE;
-        for (_, peer) in self.peers.extract_if(|_, peer| is_old(&peer.heard)) {
-            peer.end(None);
+    /// Hands what comes back through every way to `deliver`, see [`Datagrams::poll`], receiving it
+    /// into `scratch`.
+    fn poll_ways(
+        &mut self,
+        cx: &mut Context<'_>,
+        scratch: &mut [u8],
+        mut deliver: impl FnMut(&[u8], &[u8]),
+    ) -> Poll<&'static str> {
+        let mut index = 0;
+        while let Some(way) = self.ways.get_mut(index) {
+            let WayState::Open(exit) = &mut way.state else {
+                index += 1;
+                continue;
+            };
+            let Received { from, payload } = match exit.poll_receive(cx, scratch) {
+                Poll::Pending => {
+                    index += 1;
+                    continue;
+                }
+                Poll::Ready(None) => {
+                    self.ways.swap_remove(index).end(Some(WAY_CLOSED));
+                    continue;
+                }
+                Poll::Ready(Some(received)) => received,
+            };
+            let counted = way.count(from, Direction::Down, payload.len());
+            let pass = match counted {
+                Some(pass) => pass,
+                None => self.strangers.count(Direction::Down, payload.len()),
+            };
+            match pass {
+                Pass::On => deliver(from, payload),
+                Pass::After(wait) => {
+                    deliver(from, payload);
+                    let mut pause = Box::pin(tokio::time::sleep(wait));
+                    // It is over already if the wait is a short one.
+                    if pause.as_mut().poll(cx).is_pending() {
+                        self.pause = Some(pause);
+                        break;
+                    }
+                }
+                Pass::Stop => return Poll::Ready(USED_UP),
+            }
         }
-        let peers = &self.peers;
+        Poll::Pending
+    }
+
+    /// Forgets the destinations that have been silent for a while, and ways that no rule leads to
+    /// any longer.
+    pub(crate) fn sweep(&mut self) {
+        let now = Instant::now();
+        for way in &mut self.ways {
+            way.sweep(now);
+        }
+        self.ways
+            .retain(|way| !way.stale || !way.peers.is_empty() || way.is_opening());
+        let ways = &self.ways;
         self.routes.retain(|_, route| match route {
             Route::Unknown(_) => true,
-            Route::To(target) => peers.contains_key(target),
-            Route::Refused(since) => !is_old(since),
+            Route::To(id, peer) => {
+                let mut ways = ways.iter();
+                ways.any(|way| way.id == *id && way.peers.contains_key(peer))
+            }
+            Route::Refused(until) => now < *until,
         });
     }
 
     /// Ends all of it, because of `error` if it should go on otherwise.
     pub(crate) fn end(&mut self, error: Option<&'static str>) {
+        for way in self.ways.drain(..) {
+            way.end(error);
+        }
+    }
+}
+
+impl Way {
+    /// The way through `outbound`, which is being opened for `first`.
+    fn opening(outbound: &Outbound, first: LookedUp) -> Self {
+        Self {
+            id: outbound.id(),
+            state: WayState::Opening(vec![first]),
+            peers: HashMap::new(),
+            aliases: (outbound.kind() == Kind::Proxy).then(HashMap::new),
+            stale: false,
+        }
+    }
+
+    /// Whether it is not open yet.
+    fn is_opening(&self) -> bool {
+        matches!(self.state, WayState::Opening(_))
+    }
+
+    /// Sends `payload` to a destination for the first time, see [`Exit::reach`].
+    fn reach(
+        &mut self,
+        written: &[u8],
+        addresses: &[IpAddr],
+        port: u16,
+        payload: &[u8],
+    ) -> Result<Target, Refusal> {
+        self.stale = false;
+        match &mut self.state {
+            WayState::Open(exit) => Ok(exit.reach(written, addresses, port, payload)?),
+            WayState::Opening(_) => Err(Refusal::no_answer("the way is not open".to_owned())),
+        }
+    }
+
+    /// Sends `payload` to the peer that is marked `peer`, and counts it. Returns `None` if there
+    /// is none.
+    fn send(&mut self, peer: &[u8], payload: &[u8]) -> Option<Pass> {
+        let peer = self.peers.get_mut(peer)?;
+        if let WayState::Open(exit) = &mut self.state {
+            let _ = exit.send(&peer.target, payload);
+        }
+        Some(peer.count(Direction::Up, payload.len()))
+    }
+
+    /// Counts `bytes` that went `direction` for the peer that is marked `peer`. Returns `None` if
+    /// there is none.
+    fn count(&mut self, peer: &[u8], direction: Direction, bytes: usize) -> Option<Pass> {
+        match self.peers.get_mut(peer) {
+            Some(peer) => Some(peer.count(direction, bytes)),
+            None => self.count_alias(peer, direction, bytes),
+        }
+    }
+
+    /// Counts for the peer behind `mark` that the client knows by a name, which another proxy has
+    /// looked up: the first time, that is the one with the same port that the client has sent to
+    /// last.
+    fn count_alias(&mut self, mark: &[u8], direction: Direction, bytes: usize) -> Option<Pass> {
+        let aliases = self.aliases.as_mut()?;
+        if !aliases.contains_key(mark) && aliases.len() < MAX_PEERS {
+            let port = mark.last_chunk::<2>()?;
+            let named = |key: &[u8]| key.first() == Some(&NAME) && key.ends_with(port);
+            let named = self.peers.iter().filter(|(key, _)| named(key));
+            let (last, _) = named.max_by_key(|(_, peer)| peer.heard)?;
+            aliases.insert(mark.into(), last.clone());
+        }
+        let peer = self.peers.get_mut(aliases.get(mark)?)?;
+        Some(peer.count(direction, bytes))
+    }
+
+    /// Forgets the peer that is marked `key`.
+    fn forget(&mut self, key: &[u8]) {
+        if let Some(aliases) = &mut self.aliases {
+            aliases.retain(|_, peer| **peer != *key);
+        }
+        if let Some(peer) = self.peers.remove(key) {
+            peer.end(None);
+        }
+    }
+
+    /// Forgets the peers that have been silent for a while at `now`.
+    fn sweep(&mut self, now: Instant) {
+        let is_old = |peer: &Peer| now.duration_since(peer.heard) >= PEER_IDLE;
+        for (_, peer) in self.peers.extract_if(|_, peer| is_old(peer)) {
+            peer.end(None);
+        }
+        if let Some(aliases) = &mut self.aliases {
+            aliases.retain(|_, peer| self.peers.contains_key(peer));
+        }
+    }
+
+    /// Ends it, because of `error` if there is one.
+    fn end(mut self, error: Option<&'static str>) {
         for (_, peer) in self.peers.drain() {
             peer.end(error);
         }
@@ -356,6 +601,37 @@ impl Peer {
     }
 }
 
+/// Returns what `future` comes to if there is nothing to wait for, otherwise has it go on in
+/// `tasks`.
+fn ready_or_spawn<T: Send + 'static>(
+    tasks: &mut JoinSet<T>,
+    future: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let mut future = Box::pin(future);
+    let polled = future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    match polled {
+        Poll::Ready(done) => Some(done),
+        Poll::Pending => {
+            tasks.spawn(future);
+            None
+        }
+    }
+}
+
+/// Opens the way through `outbound`, unless it takes longer than `limit`.
+async fn open(outbound: Arc<Outbound>, limit: Duration) -> Opened {
+    let opened = tokio::time::timeout(limit, outbound.open_datagrams()).await;
+    Opened {
+        id: outbound.id(),
+        exit: match opened {
+            Ok(opened) => opened.map_err(Refusal::from),
+            Err(_) => Err(Refusal::timed_out()),
+        },
+    }
+}
+
 /// Finds out where `destination` is that a client at `client`, who is `consumer`, writes as
 /// `written`, and whether it may go there by `rules`.
 async fn look_up(
@@ -363,7 +639,7 @@ async fn look_up(
     rules: Arc<Rules>,
     client: IpAddr,
     consumer: Option<Name>,
-    written: Box<[u8]>,
+    written: Mark,
     destination: Destination,
 ) -> LookedUp {
     let asked = Asked {
@@ -379,88 +655,5 @@ async fn look_up(
         found: found.map_err(|_| Refusal::timed_out()),
         written,
         destination,
-    }
-}
-
-/// The sockets that datagrams leave through, one for each version of IP, once there is one to
-/// send.
-#[derive(Default)]
-struct Sockets {
-    /// The one for IPv4.
-    v4: Option<UdpSocket>,
-    /// The one for IPv6.
-    v6: Option<UdpSocket>,
-}
-
-impl Sockets {
-    /// Returns the socket for `target`.
-    fn towards(&mut self, target: SocketAddr) -> io::Result<&UdpSocket> {
-        let (socket, any) = match target {
-            SocketAddr::V4(_) => (&mut self.v4, IpAddr::from(Ipv4Addr::UNSPECIFIED)),
-            SocketAddr::V6(_) => (&mut self.v6, IpAddr::from(Ipv6Addr::UNSPECIFIED)),
-        };
-        Ok(match socket {
-            Some(socket) => socket,
-            None => socket.insert(bind_datagrams(SocketAddr::new(any, 0))?),
-        })
-    }
-
-    /// Sends `payload` to `target`.
-    fn send(&mut self, payload: &[u8], target: SocketAddr) -> io::Result<()> {
-        send_datagram_to(self.towards(target)?, payload, target)
-    }
-
-    /// Sends `payload` to `port` at the first of `addresses` that there is a way to, and returns
-    /// which one that is. Whether somebody is there, nobody can tell.
-    fn reach(
-        &mut self,
-        addresses: &[IpAddr],
-        port: u16,
-        payload: &[u8],
-    ) -> Result<SocketAddr, Refusal> {
-        use io::ErrorKind::{AddrNotAvailable, HostUnreachable, NetworkUnreachable};
-        let mut failure = None;
-        for address in addresses {
-            let target = SocketAddr::new(*address, port);
-            let sent = match self.towards(target) {
-                Ok(socket) => send_datagram_to(socket, payload, target),
-                Err(error) => {
-                    failure.get_or_insert(error);
-                    continue;
-                }
-            };
-            match sent {
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        AddrNotAvailable | HostUnreachable | NetworkUnreachable
-                    ) =>
-                {
-                    failure.get_or_insert(error);
-                }
-                // If it was too long, or there was no room, the next one may get there.
-                _ => return Ok(target),
-            }
-        }
-        let none = || AddrNotAvailable.into();
-        Err(failure.unwrap_or_else(none).into())
-    }
-
-    /// Receives a datagram into `scratch`. Returns who sent it and how long it is.
-    fn poll_receive(
-        &mut self,
-        cx: &mut Context<'_>,
-        scratch: &mut [u8],
-    ) -> Poll<(SocketAddr, usize)> {
-        for socket in [&self.v4, &self.v6].into_iter().flatten() {
-            let mut buffer = ReadBuf::new(scratch);
-            // An error is about something that was sent before.
-            while let Poll::Ready(received) = socket.poll_recv_from(cx, &mut buffer) {
-                if let Ok(from) = received {
-                    return Poll::Ready((from, buffer.filled().len()));
-                }
-            }
-        }
-        Poll::Pending
     }
 }
