@@ -5,14 +5,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use socket2::SockRef;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::runtime::Handle;
 use wormway_core::config::{Config, ConfigError, Issue, Listener, Name, Protocol};
 use wormway_runtime::{
-    ApplyError, BoxError, BoxFuture, Connection, Decrypted, Duplex, Engine, Handover, Server,
-    Service, ServiceFactory, Services, Shutdown, Staged, TlsFacts,
+    ApplyError, BoxError, BoxFuture, Connection, Duplex, Engine, Handover, Server, Service,
+    ServiceFactory, Services, Shutdown, Staged, Unwrapped,
 };
 
 /// Answers every line with `<generation> <draining> <line>`, and the line `who` with the address
@@ -30,8 +31,11 @@ impl Service for Echo {
     }
 
     /// Does the same for the connections of others.
-    fn serve_decrypted(self: Arc<Self>, conn: Decrypted, shutdown: Shutdown) -> BoxFuture<'static> {
-        Box::pin(self.echo(conn.stream, conn.peer, None, shutdown))
+    fn serve_unwrapped(self: Arc<Self>, conn: Unwrapped, shutdown: Shutdown) -> BoxFuture<'static> {
+        Box::pin(async move {
+            let proxy = conn.proxy.map(|proxy| SocketAddr::new(proxy, 0));
+            self.echo(conn.stream, conn.peer, proxy, shutdown).await;
+        })
     }
 }
 
@@ -73,17 +77,14 @@ impl Service for Passer {
     /// Passes the connection on.
     fn serve(self: Arc<Self>, conn: Connection, _: Shutdown) -> BoxFuture<'static> {
         Box::pin(async move {
-            let decrypted = Decrypted {
+            let unwrapped = Unwrapped {
                 peer: conn.peer,
+                proxy: conn.proxy.map(|proxy| proxy.ip()),
                 local: conn.stream.local_addr().expect("local address"),
-                tls: TlsFacts {
-                    version: "TLSv1_3",
-                    cipher: "TLS13_AES_128_GCM_SHA256",
-                    http2: false,
-                },
+                tls: None,
                 stream: Box::new(conn.stream),
             };
-            if !self.handover.pass(&name("web"), decrypted) {
+            if !self.handover.pass(&name("web"), unwrapped) {
                 self.lost.fetch_add(1, Ordering::SeqCst);
             }
         })
@@ -91,6 +92,34 @@ impl Service for Passer {
 }
 
 impl ServiceFactory for Passer {
+    /// All of them are the same.
+    fn create(&self, _: &Name, _: &Listener) -> Result<Arc<dyn Service>, BoxError> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+/// Tells what the system does for its connections. It builds itself.
+#[derive(Clone)]
+struct Inspector;
+
+impl Service for Inspector {
+    /// Tells whether small writes leave right away, whether the system looks after the connection,
+    /// and after how long.
+    fn serve(self: Arc<Self>, mut conn: Connection, _: Shutdown) -> BoxFuture<'static> {
+        Box::pin(async move {
+            let socket = SockRef::from(&conn.stream);
+            let facts = (
+                socket.tcp_nodelay().expect("nodelay"),
+                socket.keepalive().expect("keepalive"),
+                socket.tcp_keepalive_time().expect("time"),
+            );
+            let facts = format!("{facts:?}\n");
+            conn.stream.write_all(facts.as_bytes()).await.expect("send");
+        })
+    }
+}
+
+impl ServiceFactory for Inspector {
     /// All of them are the same.
     fn create(&self, _: &Name, _: &Listener) -> Result<Arc<dyn Service>, BoxError> {
         Ok(Arc::new(self.clone()))
@@ -822,6 +851,19 @@ async fn closes_connections_beyond_the_limit() {
         assert!(Instant::now() < deadline, "the place is not given back");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Whatever a listener speaks, small writes do not wait on its connections, and the system notices
+/// when a client is gone without a word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn looks_after_connections() {
+    let mut services = Services::new();
+    services.register(Protocol::Http, Inspector);
+    let server = Server::start(Handle::current(), services, parse(WEB)).await;
+    let server = server.expect("start");
+    let web = addr(&server, "web").await;
+    let facts = Client::connect(web).await.lines.next_line().await;
+    assert_eq!(facts.expect("read").as_deref(), Some("(true, true, 60s)"));
 }
 
 /// Listeners serve connections that others have accepted like their own: by their own rules and

@@ -18,12 +18,15 @@ use super::{
 #[serde(deny_unknown_fields)]
 pub struct Listener {
     /// Addresses to listen on, such as `["0.0.0.0:443"]`. IPv6 addresses take IPv6 connections
-    /// only, as in Nginx: `["0.0.0.0:443", "[::]:443"]` serves both.
+    /// only, as in Nginx: `["0.0.0.0:443", "[::]:443"]` serves both. Only those with protocol
+    /// `trojan` or `vless` can do without any, and without `tls` then: their clients come in over
+    /// WebSocket, through the routes that name the listener in `proxy`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listen: Vec<SocketAddr>,
     /// Protocol served on these addresses.
     pub protocol: Protocol,
     /// Where clients reach the listener, for the links and the subscriptions of the consumers, if
-    /// that is somewhere else than in `listen`, as behind address translation or a relay:
+    /// that is somewhere else than in `listen`, as behind address translation, a relay or a CDN:
     /// `["proxy.example.com:8443"]`, or
     /// `["proxy.example.com", { address = "relay.example.com:20443", name = "Relay" }]` for several,
     /// of which clients get each. With `hysteria2`, more ports can follow, such as
@@ -150,7 +153,8 @@ pub enum Protocol {
     Shadowsocks,
     /// A Trojan server: clients show their password over TLS and name their destination, for
     /// connections and datagrams. Needs `tls`. Whoever shows none gets to the listener in
-    /// `fallback`.
+    /// `fallback`. Clients can come over WebSocket as well, through a route that names the
+    /// listener in `proxy`.
     Trojan,
     /// A VLESS server: as `trojan`, but clients show the UUID of a consumer. The shapes of traffic
     /// known as flows, such as `xtls-rprx-vision`, are not there, nor is sharing one connection
@@ -199,6 +203,11 @@ impl Protocol {
     /// visitor of a web server.
     pub fn is_disguised(self) -> bool {
         matches!(self, Self::Trojan | Self::Vless | Self::Hysteria2)
+    }
+
+    /// Whether clients can come in over WebSocket, which routes hand over.
+    pub fn over_websocket(self) -> bool {
+        matches!(self, Self::Trojan | Self::Vless)
     }
 
     /// Whether clients come in over QUIC.

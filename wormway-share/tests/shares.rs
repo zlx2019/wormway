@@ -426,6 +426,165 @@ async fn tells_of_every_public_address() {
     }
 }
 
+/// Routes that lead to a proxy are ways in as well, for the host and the path that they go by, over
+/// TLS if there is some. A CDN in front of them has certificates of its own, so apps only expect
+/// those of the listener if nothing is said about other addresses.
+#[tokio::test]
+async fn tells_of_the_ways_through_routes() {
+    let world = World::new("").await;
+    let own = std::fs::read(world.dir.path().join("own.pem")).expect("read");
+    let own = fingerprint(&pem_to_der(&own)).to_string();
+    let own = own.strip_prefix("sha256:").expect("a hash");
+    // What comes behind the credentials of each link.
+    let links = async |rest: &str, host: Option<&str>| -> Vec<String> {
+        world.apply(PEOPLE, rest).await;
+        let report = world.share("alice", host).expect("a consumer");
+        let links = report.links.into_iter().map(|link| link.url);
+        links
+            .map(|url| url.split_once('@').expect("credentials").1.to_owned())
+            .collect()
+    };
+    let example = Some("example.com");
+    let ws = |host: &str, path: &str| format!("type=ws&host={host}&path=%2F{path}%3Fed%3D2048");
+
+    // One without addresses, whose own public ones lead to the route, one that is there for any
+    // host, and one that has an address as well, which its public one leads to.
+    let site = r#"
+        [listeners.plain]
+        listen = ["0.0.0.0:80"]
+        protocol = "http"
+        [listeners.site]
+        listen = ["0.0.0.0:443"]
+        protocol = "http"
+        tls = { certificates = ["own"] }
+        [listeners.cdn]
+        protocol = "vless"
+        public = ["www.site.test", { address = "104.16.0.1:2053", name = "Fast" }]
+        [listeners.chat]
+        protocol = "vless"
+        [listeners.trojan]
+        listen = ["0.0.0.0:8443"]
+        public = ["direct.test"]
+        protocol = "trojan"
+        tls = { certificates = ["signed"] }
+        [routes.a]
+        match = { hosts = ["www.site.test"], paths = ["/cdn"] }
+        proxy = "cdn"
+        [routes.b]
+        match = { paths = ["/my chat/"] }
+        proxy = "chat"
+        [routes.c]
+        match = { hosts = ["*.site.test", "own.test"], paths = [{ regex = "^/x+$" }, { exact = "/t" }] }
+        proxy = "trojan"
+    "#;
+    let cdn = format!(
+        "encryption=none&security=tls&sni=www.site.test&{}",
+        ws("www.site.test", "cdn")
+    );
+    let expected = [
+        format!("www.site.test:443?{cdn}#cdn%20%28www.site.test%29"),
+        format!("104.16.0.1:2053?{cdn}#Fast"),
+        format!(
+            "example.com:443?encryption=none&security=tls&sni=own.test&pcs={own}&{}#chat",
+            ws("example.com", "my%2520chat%2F")
+        ),
+        "direct.test:8443?security=tls&sni=signed.test&type=tcp#trojan".to_owned(),
+        format!(
+            "own.test:443?security=tls&sni=own.test&pcs={own}&{}#trojan%20%28WebSocket%29",
+            ws("own.test", "t")
+        ),
+    ];
+    assert_eq!(links(site, example).await, expected);
+
+    // What is in front of the listener may end TLS, and nobody is told of what nobody gets to.
+    let behind = r#"
+        [listeners.web]
+        listen = ["127.0.0.1:8080"]
+        protocol = "http"
+        [listeners.vless]
+        protocol = "vless"
+        [listeners.trojan]
+        protocol = "trojan"
+        [routes.a]
+        match = { paths = ["/a"] }
+        proxy = "vless"
+        [routes.b]
+        match = { paths = ["/b"] }
+        proxy = "trojan"
+    "#;
+    assert_eq!(links(behind, example).await, Vec::<String>::new());
+    let local = links(behind, Some("127.0.0.1")).await;
+    let plain = format!("security=none&{}", ws("127.0.0.1", "a"));
+    assert_eq!(
+        local,
+        [format!("127.0.0.1:8080?encryption=none&{plain}#vless")]
+    );
+    let public = behind.replace(
+        "[listeners.vless]",
+        "public = [\"c.test:443\"]\n[listeners.vless]",
+    );
+    let tls = |path| format!("security=tls&sni=c.test&{}", ws("c.test", path));
+    let told = links(&public, None).await;
+    let vless = format!("c.test:443?encryption=none&{}#vless", tls("a"));
+    assert_eq!(told, [format!("c.test:443?{}#trojan", tls("b")), vless]);
+    // An address is a host as well, but no name for TLS.
+    let address = public.replace("c.test", "203.0.113.7");
+    let told = links(&address, None).await;
+    let tls = format!("security=tls&{}", ws("203.0.113.7", "b"));
+    assert_eq!(told[0], format!("203.0.113.7:443?{tls}#trojan"));
+
+    // Nobody can be told of a host or a path that only patterns describe.
+    for hidden in ["hosts = [\"*.c.test\"]", "paths = [{ regex = \"^/a\" }]"] {
+        let hidden = public.replace("paths = [\"/a\"]", hidden);
+        assert_eq!(links(&hidden, None).await.len(), 1, "{hidden}");
+    }
+}
+
+/// A subscription has the ways through routes that are encrypted, and the others only if it names
+/// their listener. The host of a route is one that leads to the machine.
+#[tokio::test]
+async fn subscribes_to_the_ways_through_routes() {
+    let site = r#"
+        [listeners.web]
+        listen = ["0.0.0.0:80"]
+        protocol = "http"
+        [listeners.secure]
+        listen = ["0.0.0.0:443"]
+        protocol = "http"
+        tls = { certificates = ["signed"] }
+        [listeners.open]
+        protocol = "vless"
+        [listeners.safe]
+        protocol = "vless"
+        [routes.a]
+        listeners = ["web"]
+        match = { hosts = ["a.test"], paths = ["/a"] }
+        proxy = "open"
+        [routes.b]
+        match = { hosts = ["b.test"], paths = ["/b"] }
+        proxy = "safe"
+        [routes.sub]
+        listeners = ["web"]
+        match = { paths = ["/sub/"] }
+        subscription = {}
+    "#;
+    let world = World::new(site).await;
+    let token = world.token("alice");
+    let fetch = async |settings: &str| {
+        let subscription = world.load(settings).await.expect("a subscription");
+        let answer = world.fetch(&subscription, &format!("/sub/{token}?format=links"), "");
+        let links = text(&answer.expect("links")).to_owned();
+        let names = links.lines().map(|line| line.rsplit_once('#'));
+        let names = names.map(|line| line.expect("a name").1.to_owned());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(fetch("").await, ["safe"]);
+    let named = fetch("listeners = [\"open\", \"safe\"]").await;
+    assert_eq!(named, ["open", "safe"]);
+    let host = world.share("alice", None).expect("a consumer").host;
+    assert_eq!(host, Some("a.test".parse().expect("a host")));
+}
+
 /// The dashboard shows where the subscriptions are: at the host of the route, or the one that
 /// leads to the machine, with the port and the path of the route.
 #[tokio::test]

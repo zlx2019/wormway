@@ -18,6 +18,7 @@ use crate::datagram::{DatagramSocket, Flows, receive_loop};
 use crate::host::Host;
 use crate::quic::Entrance;
 use crate::service::Connection;
+use crate::stream::keep_alive;
 
 /// How often a free port is looked for that both TCP and UDP have.
 const PORT_TRIES: usize = 16;
@@ -217,7 +218,7 @@ fn copies<S>(
 
 /// Opens a non-blocking socket listening on `addr`. IPv6 sockets take IPv6 connections only, so
 /// that the same port can listen on IPv4 too, and copies share the address through
-/// `SO_REUSEPORT`.
+/// `SO_REUSEPORT`. The system looks after the connections that it accepts.
 fn open(addr: SocketAddr, options: SocketOptions) -> io::Result<std::net::TcpListener> {
     let socket =
         socket2::Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
@@ -232,6 +233,8 @@ fn open(addr: SocketAddr, options: SocketOptions) -> io::Result<std::net::TcpLis
     if options.copies > 1 {
         socket.set_reuse_port(true)?;
     }
+    // The connections have it from here, at no cost. They work without it.
+    let _ = keep_alive(&socket);
     socket.bind(&addr.into())?;
     socket.listen(options.backlog)?;
     socket.set_nonblocking(true)?;
@@ -350,6 +353,9 @@ async fn accept_loop(listener: TcpListener, target: Arc<ArcSwap<Host>>, stop: Ca
                 if let Err(error) = stream.set_nodelay(true) {
                     warn!(%error, %peer, "cannot disable Nagle's algorithm");
                 }
+                // Elsewhere, they have only a part of it from the socket that listens.
+                #[cfg(not(target_os = "linux"))]
+                let _ = keep_alive(&stream);
                 target.load().spawn(Connection {
                     stream,
                     peer,

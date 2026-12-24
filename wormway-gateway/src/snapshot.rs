@@ -9,7 +9,7 @@ use wormway_accounts::Accounts;
 use wormway_core::config::{Config, HealthCheckKind, Issue, Name, Route, Rule, Upstream};
 use wormway_core::routing::{Request, Router};
 use wormway_outbound::Outbounds;
-use wormway_runtime::{BoxFuture, Engine, HealthReport, Staged, UpstreamReport};
+use wormway_runtime::{BoxFuture, Engine, Handover, HealthReport, Staged, UpstreamReport};
 use wormway_share::{Shares, Subscription};
 use wormway_tls::Certificates;
 
@@ -48,15 +48,19 @@ pub(crate) struct GatewaySnapshot {
     accounts: Accounts,
     /// What tells them how to use the proxies, the same as well.
     shares: Shares,
+    /// Passes connections to those, always the same way.
+    handover: Handover,
 }
 
 impl GatewaySnapshot {
     /// Creates a snapshot without routes and upstreams, whose next ones let the consumers of
-    /// `accounts` in, and have `shares` tell them how to use the proxies.
-    pub(crate) fn new(accounts: Accounts, shares: Shares) -> Self {
+    /// `accounts` in, have `shares` tell them how to use the proxies, and pass connections to those
+    /// with `handover`.
+    pub(crate) fn new(accounts: Accounts, shares: Shares, handover: Handover) -> Self {
         Self {
             accounts,
             shares,
+            handover,
             ..Self::default()
         }
     }
@@ -181,6 +185,7 @@ impl GatewaySnapshot {
             consumers: &consumers,
             fetcher: prober.fetcher(),
             shares: &self.shares,
+            handover: &self.handover,
         };
         let mut routes = Vec::new();
         for (name, route) in &config.routes {
@@ -258,6 +263,7 @@ impl GatewaySnapshot {
             all: self.all.clone(),
             accounts: self.accounts.clone(),
             shares: self.shares.clone(),
+            handover: self.handover.clone(),
         })
     }
 

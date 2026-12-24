@@ -21,7 +21,7 @@ use wormway_accounts::Counter;
 use wormway_core::config::{Listener, Name, Protocol, Transport};
 use wormway_runtime::{
     BoxError, BoxFuture, CLOSED, Connection, Counted, Direction, End, Meter, Pass, Service,
-    ServiceFactory, Shutdown, Stream, keep_alive, proxy_header, relay,
+    ServiceFactory, Shutdown, Stream, proxy_header, relay,
 };
 use wormway_tls::Certificates;
 
@@ -172,8 +172,6 @@ impl TcpService {
             proxy: conn.proxy.map(|proxy| proxy.ip().to_canonical()),
             server,
         };
-        // The connection works without it.
-        let _ = keep_alive(&conn.stream);
         // The steps up to the relay are boxed, so that the connection does not hold on to what
         // only they need.
         let mut client = match Box::pin(self.start(conn.stream)).await {

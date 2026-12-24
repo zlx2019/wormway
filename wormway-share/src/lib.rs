@@ -14,6 +14,7 @@ mod door;
 mod engine;
 mod entrance;
 mod format;
+mod front;
 mod links;
 mod node;
 mod page;

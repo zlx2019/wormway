@@ -23,7 +23,7 @@ use tracing::debug;
 use wormway_accounts::Accounts;
 use wormway_core::config::{Listener, Name};
 use wormway_runtime::{
-    AccessLog, BoxError, BoxFuture, Connection, Decrypted, Service, ServiceFactory, Shutdown,
+    AccessLog, BoxError, BoxFuture, Connection, Service, ServiceFactory, Shutdown, Unwrapped,
 };
 use wormway_tls::{Certificates, ClientIdentity};
 
@@ -205,7 +205,7 @@ impl Service for HttpService {
     }
 
     /// Serves a connection whose TLS a proxy has ended like those with TLS of its own.
-    fn serve_decrypted(self: Arc<Self>, conn: Decrypted, shutdown: Shutdown) -> BoxFuture<'static> {
+    fn serve_unwrapped(self: Arc<Self>, conn: Unwrapped, shutdown: Shutdown) -> BoxFuture<'static> {
         Box::pin(async move {
             let stream: Stream = Box::new(Handed::from(conn));
             let _ = self.proxy.process_new(stream, &shutdown).await;

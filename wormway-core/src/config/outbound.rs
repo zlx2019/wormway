@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Hysteria2Client, OutboundGroup, Secret, ShadowsocksMethod, TargetAddress, UpstreamTls,
+    WebSocketClient,
 };
 
 /// A way out for connections, which rules and upstreams name: through another proxy, from certain
@@ -51,6 +52,10 @@ pub struct Outbound {
     /// too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<UpstreamTls>,
+    /// Reach the proxy over WebSocket, for `"trojan"` and `"vless"` behind a web server or a CDN,
+    /// such as `{ path = "/chat" }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket: Option<WebSocketClient>,
     /// Send datagrams through the proxy as well; an outbound without them drops them. HTTP proxies
     /// take none, and those of `"socks5"` are not encrypted, so with `tls` the default is `false`
     /// there, otherwise `true`.
@@ -126,6 +131,11 @@ pub enum OutboundProtocol {
 }
 
 impl OutboundProtocol {
+    /// Whether the other proxy may be behind a web server that is asked for it over WebSocket.
+    pub fn over_websocket(self) -> bool {
+        matches!(self, Self::Trojan | Self::Vless)
+    }
+
     /// Whether the other proxy knows its clients by a password without a name.
     pub fn needs_password(self) -> bool {
         matches!(

@@ -300,6 +300,12 @@ export const zh: Messages = {
     actionKind: "路由做什么",
     toUpstream: "转发到上游",
     toSplit: "按比例分给多个上游",
+    toProxy: "通往代理（WebSocket）",
+    proxy: "代理",
+    proxyHint:
+      "它的客户端从这里经 WebSocket 进来，可以与网站共用一个地址，也可以经过 CDN；怎么连接已写在调用方的链接里。路径最好让人猜不到，不是 WebSocket 的请求在这里得到 404。",
+    noProxies:
+      "还没有可选的代理。先新建一个 Trojan 或 VLESS 监听器，它不需要地址，也不需要 TLS。",
     subscription: "订阅",
     subscriptionHint:
       "调用方的客户端从这里取得使用代理所需的一切，并跟上变化：链接，或者给 Clash 与 sing-box 类客户端的完整配置；浏览器得到带二维码的网页。路径须是 /sub/ 这样的前缀，后面跟调用方的令牌，各调用方的页面上有完整地址。应答里含有密码，请使用 TLS。",
@@ -500,13 +506,16 @@ export const zh: Messages = {
     new: "新建监听器",
     listen: "地址",
     listenHint: "每行一个 IP 地址加端口，如 0.0.0.0:443 或 [::]:443。",
+    listenOrRouteHint:
+      "每行一个 IP 地址加端口，如 0.0.0.0:443 或 [::]:443。客户端从路由经 WebSocket 进来时可以不填，此时请关掉下面的 TLS，由那条路由的监听器负责。",
+    through: "经路由 {{route}}",
     protocol: "协议",
     tls: "TLS",
     tlsHint: "用所选的证书提供 HTTPS；HTTP/2 在握手时协商。",
     tlsEndHint: "用所选的证书在这里终结 TLS，上游收到解密后的内容。",
     tlsQuicHint: "这个协议必须有它：QUIC 的内容全部加密，证书如下。",
     tlsDisguisedHint:
-      "这个协议必须有它：流量走在 TLS 连接里，和普通网站的一样，证书如下。",
+      "客户端直接连上面的地址时必须有它：流量走在 TLS 连接里，和普通网站的一样，证书如下。",
     tlsProxyHint:
       "客户端与代理之间使用 TLS，证书如下；HTTP 客户端此时可以使用 HTTP/2。",
     alpn: "应用层协议",
@@ -515,7 +524,7 @@ export const zh: Messages = {
     tlsPassed: "TLS（透传）",
     public: "公开地址",
     publicHint:
-      "客户端实际访问的地址，在主机或端口与上面不同时填写，例如经过端口映射或中转。每个地址都会写进调用方的链接，没有单独取名时用监听器的名称。留空则用索取链接时的主机名和上面的端口。",
+      "客户端实际访问的地址，在主机或端口与上面不同时填写，例如经过端口映射、中转或 CDN。每个地址都会写进调用方的链接，没有单独取名时用监听器的名称。留空则用索取链接时的主机名和上面的端口。",
     publicPortsHint:
       "客户端实际访问的地址，在主机或端口与上面不同时填写，每个都会写进调用方的链接。后面可以再跟端口，如 hy.example.com:443,20000-30000：客户端在这些端口间轮换，需要防火墙把它们都转发到这个监听器。",
     publicHttpHint:
@@ -880,6 +889,18 @@ export const zh: Messages = {
       "本机每秒能接收多少，会告诉对方。填得比实际大，多出的部分会丢失并重传。留空则自动探测。",
     salamanderHint:
       "对方设置了混淆密码时填同一个，所有数据看起来就像随机字节。填错时对方不会应答。",
+    websocketHint:
+      "对方代理在网站服务器或 CDN 后面时使用，经 WebSocket 连到它。",
+    path: "路径",
+    pathHint: "在那里通往代理的路径。",
+    host: "Host",
+    hostHint:
+      "网站服务器或 CDN 按它区分站点；与 TLS 的服务器名称或地址里的主机名不同时填写。",
+    earlyData: "早期数据",
+    earlyDataHint:
+      "随请求一起发送的数据上限，如 2KiB，可以省一个往返。只用于支持它的代理，如 Wormway 与 Xray，对其他代理会连不通。留空则不用。",
+    headers: "附加请求头",
+    headersHint: "随请求发送。没有写 User-Agent 时，用浏览器的。",
     pipelining: "合并发送握手",
     pipeliningHint:
       "每个连接省两个往返，对方代理较远时明显更快。个别简单的代理不支持。",

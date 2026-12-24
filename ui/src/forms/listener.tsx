@@ -71,12 +71,15 @@ export function isProxy(protocol: Json | undefined): boolean {
   )
 }
 
+/** Whether the clients of listeners with `protocol` can come in over WebSocket, through a route. */
+export function takesWebSocket(protocol: Json | undefined): boolean {
+  return protocol === "trojan" || protocol === "vless"
+}
+
 /** Whether listeners with `protocol` look like a web server to those who do not know a
  * password. */
 function isDisguised(protocol: Json | undefined): boolean {
-  return (
-    protocol === "trojan" || protocol === "vless" || protocol === "hysteria2"
-  )
+  return takesWebSocket(protocol) || protocol === "hysteria2"
 }
 
 /** The methods of Shadowsocks, with the bytes that the key of the listener has; the older ones
@@ -415,7 +418,11 @@ export function ListenerForm() {
       <LinesSetting
         path="listen"
         label={t("listeners.listen")}
-        hint={t("listeners.listenHint")}
+        hint={t(
+          takesWebSocket(protocol)
+            ? "listeners.listenOrRouteHint"
+            : "listeners.listenHint"
+        )}
         placeholder={"0.0.0.0:80\n[::]:80"}
         keep={true}
       />

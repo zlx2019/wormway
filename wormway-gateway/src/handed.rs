@@ -18,7 +18,7 @@ use pingora::protocols::{
     SocketDigest, Ssl, TimingDigest, TransportState, UniqueID, UniqueIDType,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter, Interest, ReadBuf};
-use wormway_runtime::{Decrypted, Inside};
+use wormway_runtime::{Inside, Unwrapped};
 
 /// How many bytes wait for the end of a small answer, so that its header and its body leave in one
 /// record of TLS.
@@ -28,12 +28,12 @@ const NO_SOCKET: UniqueIDType = -1;
 
 /// A connection from a proxy.
 pub(crate) struct Handed {
-    /// What is inside the TLS.
+    /// What the proxy has left of it.
     stream: BufWriter<Box<dyn Inside>>,
     /// The descriptor of the socket, or a number that no socket has if there is none.
     id: UniqueIDType,
-    /// What Pingora gets to know about the TLS.
-    tls: Arc<SslDigest>,
+    /// What Pingora gets to know about the TLS, if there was some.
+    tls: Option<Arc<SslDigest>>,
     /// Whether the client speaks HTTP/2.
     http2: bool,
     /// What Pingora gets to know about the socket.
@@ -42,13 +42,21 @@ pub(crate) struct Handed {
     since: SystemTime,
 }
 
-impl From<Decrypted> for Handed {
+impl From<Unwrapped> for Handed {
     /// Takes the connection as it is.
-    fn from(conn: Decrypted) -> Self {
+    fn from(conn: Unwrapped) -> Self {
         /// The last number that a connection without a socket has got.
         static LAST: AtomicI32 = AtomicI32::new(NO_SOCKET);
 
-        let tls = SslDigest::new(conn.tls.cipher, conn.tls.version, None, None, Vec::new());
+        let tls = conn.tls.map(|tls| {
+            Arc::new(SslDigest::new(
+                tls.cipher,
+                tls.version,
+                None,
+                None,
+                Vec::new(),
+            ))
+        });
         let socket = conn.stream.tcp().map(AsRawFd::as_raw_fd);
         let digest = SocketDigest::from_raw_fd(socket.unwrap_or(NO_SOCKET));
         let _ = digest.peer_addr.set(Some(conn.peer.into()));
@@ -57,8 +65,8 @@ impl From<Decrypted> for Handed {
             id: socket.unwrap_or_else(|| LAST.fetch_sub(1, Ordering::Relaxed) - 1),
             socket: Arc::new(digest),
             stream: BufWriter::with_capacity(WRITE_BUFFER, conn.stream),
-            tls: Arc::new(tls),
-            http2: conn.tls.http2,
+            tls,
+            http2: conn.tls.is_some_and(|tls| tls.http2),
             since: SystemTime::now(),
         }
     }
@@ -137,7 +145,7 @@ impl UniqueID for Handed {
 impl Ssl for Handed {
     /// Returns what the proxy has told about the TLS.
     fn get_ssl_digest(&self) -> Option<Arc<SslDigest>> {
-        Some(self.tls.clone())
+        self.tls.clone()
     }
 
     /// Returns the version of HTTP that the proxy has agreed on.
@@ -213,11 +221,12 @@ mod tests {
             http2: true,
         };
         let descriptor = accepted.as_raw_fd();
-        let mut handed = Handed::from(Decrypted {
+        let mut handed = Handed::from(Unwrapped {
             stream: Box::new(accepted),
             peer,
+            proxy: None,
             local,
-            tls,
+            tls: Some(tls),
         });
         assert_eq!(handed.id(), descriptor);
         let socket = handed.get_socket_digest().unwrap();
@@ -248,15 +257,17 @@ mod tests {
 
         // Without a socket, each is still another one.
         let [one, other] = [(); 2].map(|()| {
-            Handed::from(Decrypted {
+            Handed::from(Unwrapped {
                 stream: Box::new(tokio::io::duplex(64).0),
                 peer,
+                proxy: None,
                 local,
-                tls,
+                tls: None,
             })
         });
         assert!(one.id() < NO_SOCKET && other.id() < NO_SOCKET && one.id() != other.id());
         assert_eq!(one.get_transport_state(), None);
+        assert!(one.get_ssl_digest().is_none() && one.selected_alpn_proto() == Some(ALPN::H1));
         let socket = one.get_socket_digest().unwrap();
         assert_eq!(
             socket.local_addr().and_then(|at| at.as_inet()),

@@ -84,14 +84,13 @@ impl State {
         let named = listeners
             .iter()
             .filter_map(|name| self.doors.iter().find(|door| door.name == *name));
-        let implied = self
-            .doors
-            .iter()
-            .filter(|door| listeners.is_empty() && door.encrypts());
-        let doors = named.chain(implied);
-        let mut nodes: Vec<_> = doors
-            .flat_map(|door| door.nodes(member, host, certificates))
-            .collect();
+        let nodes = |door: &Door| door.nodes(member, host, certificates);
+        let mut nodes: Vec<_> = if listeners.is_empty() {
+            let every = self.doors.iter().flat_map(nodes);
+            every.filter(Node::encrypts).collect()
+        } else {
+            named.flat_map(nodes).collect()
+        };
         tell_apart(&mut nodes, taken);
         nodes
     }
@@ -100,14 +99,9 @@ impl State {
     /// as they do.
     pub(crate) fn host(&self, certificates: &Certificates) -> Option<PublicHost> {
         let entrances = self.entrances.iter();
-        let mut hosts = entrances
-            .filter_map(|entrance| entrance.host(certificates))
-            .chain(
-                self.doors
-                    .iter()
-                    .filter_map(|door| door.certified_host(certificates)),
-            );
-        hosts.next()
+        let mut entrances = entrances.filter_map(|entrance| entrance.host(certificates));
+        let mut doors = self.doors.iter().filter_map(|door| door.host(certificates));
+        entrances.next().or_else(|| doors.next())
     }
 }
 

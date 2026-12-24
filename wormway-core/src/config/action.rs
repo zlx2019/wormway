@@ -1,6 +1,6 @@
 //! What a route does with the requests it takes: forward them to an upstream, redirect them,
-//! answer them, serve files or subscriptions, and the changes made to requests and responses on the
-//! way.
+//! answer them, serve files or subscriptions, or let clients into a proxy, and the changes made to
+//! requests and responses on the way.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,6 +24,8 @@ pub enum Action<'a> {
     Files(&'a Files),
     /// Answer it with what a consumer needs to use the proxies.
     Subscription(&'a Subscription),
+    /// Have this listener go on with the connection, over WebSocket.
+    Proxy(&'a Name),
 }
 
 /// An upstream that shares the requests of a route with others.

@@ -260,7 +260,8 @@ impl Drop for Passage {
         access_log.write(Record {
             time: SystemTime::now(),
             client_ip: Some(self.client.address.ip()),
-            client_port: Some(self.client.address.port()),
+            // Web servers in front mostly leave it out.
+            client_port: Some(self.client.address.port()).filter(|port| *port != 0),
             proxy_ip: self.client.proxy,
             method: Some(self.wish.as_str().to_owned()),
             host: self.host.take(),

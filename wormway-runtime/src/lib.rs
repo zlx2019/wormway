@@ -49,7 +49,7 @@ pub use datagram::{
 };
 pub use engine::{Engine, Staged};
 pub use groups::{GroupReport, GroupsReport, MemberReport, MemberState};
-pub use handover::{Decrypted, Handover, Inside, TlsFacts};
+pub use handover::{Handover, Inside, TlsFacts, Unwrapped};
 pub use health::{HealthReport, TargetReport, TargetState, UpstreamReport};
 pub use inbox::{Batch, Inbox, Reader};
 pub use proxy_protocol::{datagram_header, proxy_header};

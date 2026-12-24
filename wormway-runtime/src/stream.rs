@@ -1,6 +1,7 @@
 //! Connections of any kind as one type, so that what passes them on is built once.
 
 use std::io::{self, IoSlice};
+use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -131,15 +132,16 @@ impl AsyncWrite for Stream {
     }
 }
 
-/// Has the system look after `stream` while nothing goes through it: it notices when the other
-/// side is gone, and what stands in between, such as address translation, does not forget the
-/// connection. For connections that may be silent for long.
-pub fn keep_alive(stream: &TcpStream) -> io::Result<()> {
+/// Has the system look after the connection of `socket` while nothing goes through it: it notices
+/// when the other side is gone, and what stands in between, such as address translation, does not
+/// forget the connection. For connections that may be silent for long, which those that a listener
+/// has accepted have already.
+pub fn keep_alive(socket: &impl AsFd) -> io::Result<()> {
     let settings = TcpKeepalive::new()
         .with_time(KEEPALIVE_TIME)
         .with_interval(KEEPALIVE_INTERVAL)
         .with_retries(KEEPALIVE_RETRIES);
-    SockRef::from(stream).set_tcp_keepalive(&settings)
+    SockRef::from(socket).set_tcp_keepalive(&settings)
 }
 
 #[cfg(test)]

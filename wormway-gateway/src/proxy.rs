@@ -40,6 +40,7 @@ use crate::subscription;
 use crate::telemetry::{self, RequestMetrics};
 use crate::template::Facts;
 use crate::upstream::{CompiledUpstream, Inflight, Picked, endpoint};
+use crate::websocket;
 
 /// The header that sets cookies.
 static SET_COOKIE: CasedHeaderName = CasedHeaderName::from_static("set-cookie", "Set-Cookie");
@@ -293,9 +294,10 @@ impl ProxyHttp for Proxy {
         Ok(())
     }
 
-    /// Answers the requests that do not go to an upstream: HTTP-01 challenges, 404 without a
-    /// route, requests that the limits or the authentication of their route turn away, and the
-    /// redirects, fixed responses, files and subscriptions of routes.
+    /// Answers the requests that do not go to an upstream: HTTP-01 challenges, 404 without a route,
+    /// requests that the limits or the authentication of their route turn away, and the redirects,
+    /// fixed responses, files and subscriptions of routes, as well as those of clients who go on
+    /// with a proxy.
     async fn request_filter(
         &self,
         session: &mut Session,
@@ -348,12 +350,14 @@ impl ProxyHttp for Proxy {
                 let answered = subscription::serve(session, &route, sharing, &ctx.facts()).await?;
                 match answered {
                     Ok(consumer) => ctx.consumer = Some(consumer.to_string()),
-                    Err(refusal) => {
-                        ctx.turned_away = Some(refusal.reason.into());
-                        let headers = refusal.header.into_iter().collect();
-                        self.answer_error(session, ctx, refusal.status, headers)
-                            .await?;
-                    }
+                    Err(refusal) => self.refuse(session, ctx, refusal).await?,
+                }
+            }
+            Handler::Proxy(entry) => {
+                let (facts, limit) = (ctx.facts(), self.send_timeout);
+                let passed = websocket::serve(session, &route, entry, &facts, limit).await?;
+                if let Err(refusal) = passed {
+                    self.refuse(session, ctx, refusal).await?;
                 }
             }
         }
@@ -859,6 +863,19 @@ impl Proxy {
         }
         let headers = rejection_headers(&rejection, route);
         self.answer_error(session, ctx, status, headers).await
+    }
+
+    /// Answers the request as `refusal` says, and notes why.
+    async fn refuse(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        refusal: errors::Refusal,
+    ) -> pingora::Result<()> {
+        ctx.turned_away = Some(refusal.reason.into());
+        let headers = refusal.header.into_iter().collect();
+        self.answer_error(session, ctx, refusal.status, headers)
+            .await
     }
 
     /// Answers the request with `status`, an error, and `headers`: with the page that its route

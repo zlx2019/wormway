@@ -19,6 +19,16 @@ use crate::headers::RequestId;
 /// The largest page: it stays in memory.
 const MAX_PAGE: u64 = 1024 * 1024;
 
+/// Why a request does not get what its route is for, and how to answer it.
+pub(crate) struct Refusal {
+    /// The status, which is that of an error.
+    pub(crate) status: u16,
+    /// A header that goes with it.
+    pub(crate) header: Option<(&'static str, HeaderValue)>,
+    /// Why, for the logs.
+    pub(crate) reason: &'static str,
+}
+
 /// The error pages of a route or a listener, read into memory.
 #[derive(Default)]
 pub(crate) struct ErrorPages(BTreeMap<ErrorStatus, Arc<Page>>);

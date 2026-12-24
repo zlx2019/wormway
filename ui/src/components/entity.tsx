@@ -95,6 +95,20 @@ export function useNames(table: Table): string[] {
   return Object.keys(useEntities(table)).sort()
 }
 
+/** Shows the ways to a listener, given its name and its addresses: those, and the routes that lead
+ * to it. */
+export function useWaysTo(): (name: string, addresses: string[]) => string {
+  const { t } = useTranslation()
+  const routes = useEntities("routes")
+  return (name, addresses) => {
+    const through = Object.keys(routes)
+      .filter((route) => routes[route]?.proxy === name)
+      .sort()
+      .map((route) => t("listeners.through", { route }))
+    return [...addresses, ...through].join(", ") || "—"
+  }
+}
+
 /** Whether the dynamic settings can only be looked at: they come from the file, or the status
  * is not known yet. */
 export function useReadOnly(): boolean {

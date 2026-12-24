@@ -7,7 +7,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
-use crate::node::{Login, Node, Speaks, Tls};
+use crate::node::{Login, Node, Speaks, Tls, WebSocket};
 
 /// Returns the link to `node`, if there is a way to write one.
 pub(crate) fn link(node: &Node) -> Option<String> {
@@ -52,6 +52,7 @@ pub(crate) fn link(node: &Node) -> Option<String> {
 fn query(node: &Node) -> Vec<(&'static str, String)> {
     let mut query = Vec::new();
     let mut add = |key, value: Option<String>| query.extend(value.map(|value| (key, value)));
+    let security = if node.tls.is_some() { "tls" } else { "none" };
     let name = node.tls.as_ref().and_then(|tls: &Tls| tls.name.clone());
     let pin = node.tls.as_ref().and_then(|tls| tls.pin);
     let pin = pin.map(|pin| pin.hex());
@@ -60,10 +61,18 @@ fn query(node: &Node) -> Vec<(&'static str, String)> {
             if matches!(node.speaks, Speaks::Vless { .. }) {
                 add("encryption", Some("none".to_owned()));
             }
-            add("security", Some("tls".to_owned()));
+            add("security", Some(security.to_owned()));
             add("sni", name);
             add("pcs", pin);
-            add("type", Some("tcp".to_owned()));
+            if let Some(WebSocket { host, path }) = &node.websocket {
+                add("type", Some("ws".to_owned()));
+                add("host", Some(host.in_url()));
+                // Apps take the bytes that may come early out of the path again.
+                let early_data = WebSocket::EARLY_DATA;
+                add("path", Some(format!("{path}?ed={early_data}")));
+            } else {
+                add("type", Some("tcp".to_owned()));
+            }
         }
         Speaks::Hysteria2 { salamander, .. } => {
             add("sni", name);
@@ -148,6 +157,12 @@ mod tests {
             None,
             Some("https://alice:correct%20horse@proxy.example.com:8080#web%20proxy"),
             Some("http://proxy.example.com:3128#open"),
+            Some(
+                "trojan://correct%20horse@104.16.0.1:443?security=tls&sni=www.example.com&type=ws&host=www.example.com&path=%2Fchat%3Fed%3D2048#cdn",
+            ),
+            Some(
+                "vless://b831381d-6324-4d53-ad4f-8cda48b30811@www.example.com:80?encryption=none&security=none&type=ws&host=www.example.com&path=%2F%25E8%2581%258A%2F%3Fed%3D2048#tunnel",
+            ),
         ];
         for (link, expected) in links.iter().zip(expected) {
             assert_eq!(link.as_deref(), expected);

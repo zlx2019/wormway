@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::node::{Login, Node, Speaks};
+use crate::node::{Login, Node, Speaks, WebSocket};
 use crate::{AUTO, CHOICE, PROBE_URL};
 
 /// Where everything goes that is on the network of the client.
@@ -159,6 +159,16 @@ fn proxy(node: &Node) -> Value {
             set("client-fingerprint", json!("chrome"));
         }
     }
+    if let Some(WebSocket { host, path }) = &node.websocket {
+        set("network", json!("ws"));
+        let settings = json!({
+            "path": path,
+            "headers": { "Host": host.in_url() },
+            "max-early-data": WebSocket::EARLY_DATA,
+            "early-data-header-name": WebSocket::EARLY_DATA_HEADER,
+        });
+        set("ws-opts", settings);
+    }
     Value::Object(proxy)
 }
 
@@ -215,6 +225,15 @@ mod tests {
             json!({ "name": "web proxy", "type": "http", "server": "proxy.example.com", "port": 8080,
                     "username": "alice", "password": "correct horse", "tls": true, "sni": "proxy.example.com" }),
             json!({ "name": "open", "type": "http", "server": "proxy.example.com", "port": 3128 }),
+            json!({ "name": "cdn", "type": "trojan", "server": "104.16.0.1", "port": 443, "udp": true,
+                    "password": "correct horse", "sni": "www.example.com", "client-fingerprint": "chrome",
+                    "network": "ws",
+                    "ws-opts": { "path": "/chat", "headers": { "Host": "www.example.com" },
+                                 "max-early-data": 2048, "early-data-header-name": "Sec-WebSocket-Protocol" } }),
+            json!({ "name": "tunnel", "type": "vless", "server": "www.example.com", "port": 80, "udp": true,
+                    "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "packet-encoding": "xudp", "network": "ws",
+                    "ws-opts": { "path": "/%E8%81%8A/", "headers": { "Host": "www.example.com" },
+                                 "max-early-data": 2048, "early-data-header-name": "Sec-WebSocket-Protocol" } }),
         ];
         assert_eq!(proxies, expected);
     }
@@ -247,7 +266,7 @@ mod tests {
         assert_eq!(template_problem(template), None);
         let text = profile(&samples::every_kind(), Some(template));
         assert!(text.starts_with(&format!("{template}\nproxies:\n  - {{")));
-        assert_eq!(entries(&text, "proxies").len(), 9);
+        assert_eq!(entries(&text, "proxies").len(), 11);
         for own in ["proxies: []", "a: 1\nproxies :\n  - {}\n"] {
             assert!(template_problem(own).is_some(), "{own}");
         }

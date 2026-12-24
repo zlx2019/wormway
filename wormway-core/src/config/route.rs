@@ -17,8 +17,8 @@ use super::{
 };
 
 /// A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of
-/// several, or get a redirect, a fixed response, files or a subscription. Exactly one of
-/// `upstream`, `split`, `redirect`, `respond`, `files` and `subscription` is set.
+/// several, or get a redirect, a fixed response, files, a subscription or a proxy. Exactly one of
+/// `upstream`, `split`, `redirect`, `respond`, `files`, `subscription` and `proxy` is set.
 ///
 /// On listeners with protocol `tcp`, `tls` or `udp`, which the route names in `listeners`, it takes
 /// whole connections, or flows of datagrams, instead of requests, by their client address and,
@@ -78,6 +78,13 @@ pub struct Route {
     /// `{ title = "My proxies" }`. It takes a path to itself, such as `paths = ["/sub/"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<Subscription>,
+    /// The listener with protocol `trojan` or `vless` whose clients come in here over WebSocket,
+    /// such as `"chat"`: next to a website at the same address, or through a CDN. It decides who
+    /// they are and where they may go, and counts and logs what they do. It takes a path that
+    /// nobody else knows, such as `paths = ["/chat-7f3a"]`: requests that ask for no WebSocket get
+    /// 404 there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<Name>,
     /// Changes to the path of the requests sent to the upstream, or of the files looked up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite: Option<Rewrite>,
@@ -165,7 +172,8 @@ pub enum ProxyProtocol {
 
 impl Route {
     /// Returns what the route does, or `None` unless exactly one of `upstream`, `split`,
-    /// `redirect`, `respond`, `files` and `subscription` is set, which validation rules out.
+    /// `redirect`, `respond`, `files`, `subscription` and `proxy` is set, which validation rules
+    /// out.
     pub fn action(&self) -> Option<Action<'_>> {
         let split = (!self.split.is_empty()).then_some(Action::Split(&self.split));
         let mut set = [
@@ -175,6 +183,7 @@ impl Route {
             self.respond.as_ref().map(Action::Respond),
             self.files.as_ref().map(Action::Files),
             self.subscription.as_ref().map(Action::Subscription),
+            self.proxy.as_ref().map(Action::Proxy),
         ]
         .into_iter()
         .flatten();
@@ -945,7 +954,7 @@ mod tests {
     }
 
     /// Actions and modifiers are read, written back in the same form, and the action is the
-    /// one field of upstream, redirect, respond and files that is set.
+    /// one field of upstream, redirect, respond, files and the others that is set.
     #[test]
     fn reads_and_writes_actions_and_modifiers() {
         let route: Route = toml::from_str(
@@ -986,6 +995,9 @@ mod tests {
         assert_eq!(both.action(), None);
         assert_eq!(Route::default().action(), None);
         assert!(!redirect.forwards() && both.forwards());
+        let proxy: Route = toml::from_str("proxy = \"api\"").unwrap();
+        assert_eq!(proxy.action(), Some(Action::Proxy(&api)));
+        assert!(!proxy.forwards());
 
         let split: Route = toml::from_str(
             r#"

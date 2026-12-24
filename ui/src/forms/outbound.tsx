@@ -6,8 +6,10 @@ import {
   Choice,
   Group,
   LinesSetting,
+  PairsSetting,
   RowsSetting,
   SecretSetting,
+  Section,
   SelectSetting,
   SwitchSetting,
   TextSetting,
@@ -38,18 +40,33 @@ const OF_PROXIES = [
   "method",
   "hysteria2",
   "tls",
+  "websocket",
   "udp",
   "pipelining",
 ]
 
 /** The protocols of outbounds, and the settings that each one does not have. */
 const PROTOCOLS = {
-  socks5: ["group", "method", "hysteria2"],
-  http_proxy: ["group", "method", "hysteria2", "udp", "pipelining"],
-  shadowsocks: ["group", "username", "hysteria2", "tls", "pipelining"],
+  socks5: ["group", "method", "hysteria2", "websocket"],
+  http_proxy: [
+    "group",
+    "method",
+    "hysteria2",
+    "websocket",
+    "udp",
+    "pipelining",
+  ],
+  shadowsocks: [
+    "group",
+    "username",
+    "hysteria2",
+    "tls",
+    "websocket",
+    "pipelining",
+  ],
   trojan: ["group", "username", "method", "hysteria2", "pipelining"],
   vless: ["group", "username", "method", "hysteria2", "pipelining"],
-  hysteria2: ["group", "username", "method", "pipelining"],
+  hysteria2: ["group", "username", "method", "websocket", "pipelining"],
   direct: ["group", ...OF_PROXIES],
   group: ["bind", ...OF_PROXIES],
 } as const
@@ -163,7 +180,10 @@ export function OutboundForm() {
         <TlsSection hint={t("outbounds.tlsHint")} />
       )}
       {(protocol === "trojan" || protocol === "vless") && (
-        <TlsSection hint={t("outbounds.tlsNeededHint")} needed={true} />
+        <>
+          <WebSocketSection />
+          <TlsSection hint={t("outbounds.tlsNeededHint")} needed={true} />
+        </>
       )}
       {protocol === "hysteria2" && (
         <TlsSection hint={t("outbounds.tlsQuicHint")} needed={true} />
@@ -299,6 +319,45 @@ function Hysteria2Settings() {
         file="secrets/salamander.txt"
       />
     </Group>
+  )
+}
+
+/** How a proxy behind a web server or a CDN is asked for, if it is. */
+function WebSocketSection() {
+  const { t } = useTranslation()
+  return (
+    <Section
+      path="websocket"
+      title="WebSocket"
+      hint={t("outbounds.websocketHint")}
+      initial={{ path: "/" }}
+    >
+      <TextSetting
+        path="websocket.path"
+        label={t("outbounds.path")}
+        hint={t("outbounds.pathHint")}
+        placeholder="/"
+      />
+      <TextSetting
+        path="websocket.host"
+        label={t("outbounds.host")}
+        hint={t("outbounds.hostHint")}
+        placeholder="www.example.com"
+      />
+      <TextSetting
+        path="websocket.early_data"
+        label={t("outbounds.earlyData")}
+        hint={t("outbounds.earlyDataHint")}
+        placeholder="2KiB"
+      />
+      <PairsSetting
+        path="websocket.headers"
+        label={t("outbounds.headers")}
+        hint={t("outbounds.headersHint")}
+        nameLabel={t("routes.headerName")}
+        valueLabel={t("routes.headerValue")}
+      />
+    </Section>
   )
 }
 

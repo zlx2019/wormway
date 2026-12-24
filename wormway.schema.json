@@ -1248,7 +1248,7 @@
           "description": "How fast to send, and whether to look like QUIC, for protocol `hysteria2`."
         },
         "listen": {
-          "description": "Addresses to listen on, such as `[\"0.0.0.0:443\"]`. IPv6 addresses take IPv6 connections\nonly, as in Nginx: `[\"0.0.0.0:443\", \"[::]:443\"]` serves both.",
+          "description": "Addresses to listen on, such as `[\"0.0.0.0:443\"]`. IPv6 addresses take IPv6 connections\nonly, as in Nginx: `[\"0.0.0.0:443\", \"[::]:443\"]` serves both. Only those with protocol\n`trojan` or `vless` can do without any, and without `tls` then: their clients come in over\nWebSocket, through the routes that name the listener in `proxy`.",
           "items": {
             "type": "string"
           },
@@ -1287,7 +1287,7 @@
           ]
         },
         "public": {
-          "description": "Where clients reach the listener, for the links and the subscriptions of the consumers, if\nthat is somewhere else than in `listen`, as behind address translation or a relay:\n`[\"proxy.example.com:8443\"]`, or\n`[\"proxy.example.com\", { address = \"relay.example.com:20443\", name = \"Relay\" }]` for several,\nof which clients get each. With `hysteria2`, more ports can follow, such as\n`\"hy.example.com:443,20000-30000\"`: clients change between them, for networks that slow down\nwhoever stays on one, and a firewall has to pass all of them on to the listener. Only with\nprotocol `http` and the proxies. Default: the host that a subscription is asked for at, with\nthe port in `listen`.",
+          "description": "Where clients reach the listener, for the links and the subscriptions of the consumers, if\nthat is somewhere else than in `listen`, as behind address translation, a relay or a CDN:\n`[\"proxy.example.com:8443\"]`, or\n`[\"proxy.example.com\", { address = \"relay.example.com:20443\", name = \"Relay\" }]` for several,\nof which clients get each. With `hysteria2`, more ports can follow, such as\n`\"hy.example.com:443,20000-30000\"`: clients change between them, for networks that slow down\nwhoever stays on one, and a firewall has to pass all of them on to the listener. Only with\nprotocol `http` and the proxies. Default: the host that a subscription is asked for at, with\nthe port in `listen`.",
           "items": {
             "$ref": "#/definitions/PublicAddress"
           },
@@ -1325,7 +1325,6 @@
         }
       },
       "required": [
-        "listen",
         "protocol"
       ],
       "type": "object"
@@ -1540,6 +1539,17 @@
             "string",
             "null"
           ]
+        },
+        "websocket": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WebSocketClient"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Reach the proxy over WebSocket, for `\"trojan\"` and `\"vless\"` behind a web server or a CDN,\nsuch as `{ path = \"/chat\" }`."
         }
       },
       "required": [
@@ -1747,7 +1757,7 @@
         },
         {
           "const": "trojan",
-          "description": "A Trojan server: clients show their password over TLS and name their destination, for\nconnections and datagrams. Needs `tls`. Whoever shows none gets to the listener in\n`fallback`.",
+          "description": "A Trojan server: clients show their password over TLS and name their destination, for\nconnections and datagrams. Needs `tls`. Whoever shows none gets to the listener in\n`fallback`. Clients can come over WebSocket as well, through a route that names the\nlistener in `proxy`.",
           "type": "string"
         },
         {
@@ -2058,7 +2068,7 @@
     },
     "Route": {
       "additionalProperties": false,
-      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of\nseveral, or get a redirect, a fixed response, files or a subscription. Exactly one of\n`upstream`, `split`, `redirect`, `respond`, `files` and `subscription` is set.\n\nOn listeners with protocol `tcp`, `tls` or `udp`, which the route names in `listeners`, it takes\nwhole connections, or flows of datagrams, instead of requests, by their client address and,\nwith TLS, by the host name that the client asks for, and passes them on to `upstream` or\n`split`. Settings that need HTTP are for HTTP listeners only.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more conditions on headers, parameters of the query and client addresses;\n6. the route name in alphabetical order.",
+      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of\nseveral, or get a redirect, a fixed response, files, a subscription or a proxy. Exactly one of\n`upstream`, `split`, `redirect`, `respond`, `files`, `subscription` and `proxy` is set.\n\nOn listeners with protocol `tcp`, `tls` or `udp`, which the route names in `listeners`, it takes\nwhole connections, or flows of datagrams, instead of requests, by their client address and,\nwith TLS, by the host name that the client asks for, and passes them on to `upstream` or\n`split`. Settings that need HTTP are for HTTP listeners only.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more conditions on headers, parameters of the query and client addresses;\n6. the route name in alphabetical order.",
       "properties": {
         "access": {
           "allOf": [
@@ -2171,6 +2181,14 @@
           "description": "Precedence over the other routes that match a request: higher first. Default: 0.",
           "format": "int32",
           "type": "integer"
+        },
+        "proxy": {
+          "description": "The listener with protocol `trojan` or `vless` whose clients come in here over WebSocket,\nsuch as `\"chat\"`: next to a website at the same address, or through a CDN. It decides who\nthey are and where they may go, and counts and logs what they do. It takes a path that\nnobody else knows, such as `paths = [\"/chat-7f3a\"]`: requests that ask for no WebSocket get\n404 there.",
+          "pattern": "^[a-z0-9_-]{1,64}$",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "proxy_protocol": {
           "anyOf": [
@@ -3115,6 +3133,46 @@
         }
       ],
       "description": "A value to equal, { regex = \"...\" } for one to match, or true or false for a value that is present or absent."
+    },
+    "WebSocketClient": {
+      "additionalProperties": false,
+      "description": "How an outbound with protocol `trojan` or `vless` asks for its server over WebSocket, which web\nservers and CDNs let through, such as `{ path = \"/chat\" }`. Everything goes inside of TLS with\nthe web server.",
+      "properties": {
+        "early_data": {
+          "description": "Send the first bytes along with the request, up to this many, such as `\"2KiB\"`: that saves a\nround trip. Only for servers that know about it, as Wormway does, and Xray; at others, the\nfirst bytes would be lost. Default: none.",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "additionalProperties": false,
+          "description": "More headers of the request, such as `{ User-Agent = \"…\" }`. Without that one, it is the\n`User-Agent` of a browser, since some CDNs turn others away.",
+          "patternProperties": {
+            "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$": {
+              "pattern": "^[\\t -~]*$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "host": {
+          "description": "The host to ask for, if that is not the one that the certificate is for: `tls.sni`, or the\nhost of `address` without that. A CDN goes by it, whatever address it is reached at.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "The path that leads there, which a query may follow. Default: `\"/\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     }
   },
   "description": "The configuration file, `wormway.toml`.",

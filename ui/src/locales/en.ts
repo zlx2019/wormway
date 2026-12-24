@@ -315,6 +315,12 @@ export const en = {
     actionKind: "What the route does",
     toUpstream: "Pass on to an upstream",
     toSplit: "Share between upstreams",
+    toProxy: "Let clients into a proxy (WebSocket)",
+    proxy: "Proxy",
+    proxyHint:
+      "Its clients come in here over WebSocket, next to a website at the same address or through a CDN; the links of the consumers tell them how. The path had better be one that nobody guesses. Requests there that ask for no WebSocket get 404.",
+    noProxies:
+      "There is none yet. First make a listener for Trojan or VLESS; it needs neither an address nor TLS.",
     subscription: "Subscription",
     subscriptionHint:
       "The apps of the consumers fetch what they need to use the proxies, and keep up with changes: links, or a whole configuration for those made of Clash or sing-box. Browsers get a page with codes to scan. The path has to be a prefix such as /sub/, which the token of a consumer follows; the page of each consumer shows its address. The answers hold passwords, so use TLS.",
@@ -526,11 +532,14 @@ export const en = {
     listen: "Addresses",
     listenHint:
       "One per line, an IP address with a port, such as 0.0.0.0:443 or [::]:443.",
+    listenOrRouteHint:
+      "One per line, an IP address with a port, such as 0.0.0.0:443 or [::]:443. None are needed if clients come in through a route, over WebSocket; switch TLS off below then, since it is up to the listener of the route.",
+    through: "through route {{route}}",
     protocol: "Protocol",
     tlsPassed: "TLS, passed on",
     public: "Public addresses",
     publicHint:
-      "Where clients reach this listener, if that is another host or port than here, as behind address translation or a relay. Each goes into the links of the consumers, under the name of the listener unless it has one of its own. Empty: the host that the links are asked for at, with the port above.",
+      "Where clients reach this listener, if that is another host or port than here, as behind address translation, a relay or a CDN. Each goes into the links of the consumers, under the name of the listener unless it has one of its own. Empty: the host that the links are asked for at, with the port above.",
     publicPortsHint:
       "Where clients reach this listener, if that is another host or port than here. Each goes into the links of the consumers. More ports can follow, as in hy.example.com:443,20000-30000: clients change between them, and a firewall has to pass all of them on to this listener.",
     publicHttpHint:
@@ -625,7 +634,7 @@ export const en = {
     tlsProxyHint:
       "Clients speak TLS with the proxy itself, with the certificates chosen; HTTP clients may use HTTP/2 then.",
     tlsDisguisedHint:
-      "The protocol needs it: it goes inside of a TLS connection like that of any web server, with the certificates chosen.",
+      "Needed for clients that connect to the addresses above: the protocol goes inside of a TLS connection like that of any web server, with the certificates chosen.",
     tlsQuicHint:
       "The protocol needs it: QUIC encrypts everything, with the certificates chosen.",
     tlsEndHint:
@@ -944,6 +953,19 @@ export const en = {
       "How much can come in here per second, which the other proxy is told. With more than there is room for, the rest gets lost and has to come again. Found out when empty.",
     salamanderHint:
       "The one that the other proxy is set up for, if it has one: everything looks like random bytes then. With a wrong one, it does not answer.",
+    websocketHint:
+      "For a proxy behind a web server or a CDN, which takes connections for it over WebSocket.",
+    path: "Path",
+    pathHint: "The one that leads to the proxy there.",
+    host: "Host",
+    hostHint:
+      "What the web server or the CDN goes by, if that is not the server name of TLS or the host of the address.",
+    earlyData: "Early data",
+    earlyDataHint:
+      "How much may go along with the request, such as 2KiB, which saves a round trip. Only for proxies that expect it, as Wormway and Xray do: nothing gets through to others then. None when empty.",
+    headers: "More headers",
+    headersHint:
+      "Sent with the request. Without a User-Agent here, it is that of a browser.",
     pipelining: "Send everything at once",
     pipeliningHint:
       "Saves two round trips for each connection, which counts when the proxy is far away. A few simple proxies cannot take it.",

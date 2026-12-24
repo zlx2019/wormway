@@ -1573,9 +1573,10 @@ async fn lists_and_closes_connections() {
     let connections = harness.server.connections();
     let tunnel = OpenConnection {
         listener: name("home"),
-        protocol: "SOCKS5",
+        protocol: "VLESS",
         transport: Transport::Tcp,
-        client: "192.0.2.1:5000".parse().expect("address"),
+        // The web server in front of the listener has told only the address.
+        client: "192.0.2.1:0".parse().expect("address"),
         consumer: Some(name("alice")),
         destination: Some("example.com:443".to_owned()),
         way: Way::Proxy {
@@ -1619,7 +1620,7 @@ async fn lists_and_closes_connections() {
         },
         {
             "id": listed[1]["id"], "since": listed[1]["since"], "listener": "home",
-            "protocol": "SOCKS5", "transport": "tcp", "client": "192.0.2.1:5000",
+            "protocol": "VLESS", "transport": "tcp", "client": "192.0.2.1",
             "consumer": "alice", "destination": "example.com:443", "rule": "work",
             "outbound": "office", "route": null, "upstream": null,
             "target": "proxy.internal:1080", "upload": 3, "download": 4,

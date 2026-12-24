@@ -15,6 +15,8 @@ mod random;
 pub mod shadowsocks;
 pub mod trojan;
 pub mod vless;
+pub mod websocket;
+mod wire;
 
 pub use crate::carrier::{Carrier, Datagram};
 pub use crate::destination::{Destination, Host};

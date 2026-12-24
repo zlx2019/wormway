@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next"
 import { Link } from "react-router"
 
 import { LineChart, Sparkline, State } from "@/components/charts"
+import { useWaysTo } from "@/components/entity"
 import { ErrorAlert } from "@/components/error-alert"
 import { PageHeader } from "@/components/page-header"
 import { isDown, isTroubled } from "@/components/states"
@@ -34,6 +35,7 @@ import { useCertificates, useHealth, useStats, useStatus } from "@/lib/queries"
 export function OverviewPage() {
   const { t } = useTranslation()
   const status = useStatus()
+  const waysTo = useWaysTo()
   if (status.isPending) {
     return <Skeleton className="h-64" />
   }
@@ -94,7 +96,7 @@ export function OverviewPage() {
                     </TableCell>
                     <TableCell>{listener.protocol}</TableCell>
                     <TableCell className="font-mono">
-                      {listener.addresses.join(", ")}
+                      {waysTo(listener.name, listener.addresses)}
                     </TableCell>
                   </TableRow>
                 ))}

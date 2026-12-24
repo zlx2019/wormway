@@ -14,6 +14,7 @@ use wormway_core::config::{
     Respond, Route, RouteTimeouts, SplitPart, Template, TextRegex,
 };
 use wormway_core::net::AccessList;
+use wormway_runtime::Handover;
 use wormway_share::{Shares, Subscription};
 
 use crate::auth::{Authentication, Consumers};
@@ -29,6 +30,7 @@ use crate::subscription::Sharing;
 use crate::telemetry::{ConnectionMetrics, RequestMetrics};
 use crate::template::{Facts, PathRewrite};
 use crate::upstream::CompiledUpstream;
+use crate::websocket::Entry;
 
 /// A route ready to serve requests.
 pub(crate) struct CompiledRoute {
@@ -104,6 +106,8 @@ pub(crate) struct Shared<'a> {
     pub(crate) fetcher: &'a Arc<Fetcher>,
     /// What tells the consumers how to use the proxies.
     pub(crate) shares: &'a Shares,
+    /// Passes connections to them.
+    pub(crate) handover: &'a Handover,
 }
 
 /// What a route needs from the file system.
@@ -131,6 +135,8 @@ pub(crate) enum Handler {
     Files(Arc<FileServer>),
     /// Answer with what a consumer needs to use the proxies.
     Subscription(Box<Sharing>),
+    /// Have one of them go on with the connection.
+    Proxy(Entry),
 }
 
 impl CompiledRoute {
@@ -182,9 +188,12 @@ impl CompiledRoute {
                 })),
                 None => return Err(Issue::new(at(".subscription"), "it was not loaded")),
             },
+            Some(Action::Proxy(proxy)) => Handler::Proxy(Entry {
+                proxy: proxy.clone(),
+                handover: shared.handover.clone(),
+            }),
             None => {
-                let problem =
-                    "set exactly one of upstream, split, redirect, respond, files and subscription";
+                let problem = "set exactly one of upstream, split, redirect, respond, files, subscription and proxy";
                 return Err(Issue::new(at(""), problem));
             }
         };
@@ -278,7 +287,8 @@ impl CompiledRoute {
             Handler::Redirect(_)
             | Handler::Respond(_)
             | Handler::Files(_)
-            | Handler::Subscription(_) => None,
+            | Handler::Subscription(_)
+            | Handler::Proxy(_) => None,
         }
     }
 
@@ -294,7 +304,8 @@ impl CompiledRoute {
             Handler::Redirect(_)
             | Handler::Respond(_)
             | Handler::Files(_)
-            | Handler::Subscription(_) => None,
+            | Handler::Subscription(_)
+            | Handler::Proxy(_) => None,
         }
     }
 }

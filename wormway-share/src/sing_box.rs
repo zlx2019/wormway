@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::node::{Login, Node, Speaks, Tls};
+use crate::node::{Login, Node, Speaks, Tls, WebSocket};
 use crate::{AUTO, CHOICE, PROBE_URL};
 
 /// The outbound that goes straight to destinations.
@@ -166,6 +166,16 @@ fn outbound(node: &Node) -> Option<Value> {
     if let Some(expected) = &node.tls {
         set("tls", tls(expected, parrots));
     }
+    if let Some(WebSocket { host, path }) = &node.websocket {
+        let transport = json!({
+            "type": "ws",
+            "path": path,
+            "headers": { "Host": host.in_url() },
+            "max_early_data": WebSocket::EARLY_DATA,
+            "early_data_header_name": WebSocket::EARLY_DATA_HEADER,
+        });
+        set("transport", transport);
+    }
     Some(Value::Object(outbound))
 }
 
@@ -237,6 +247,15 @@ mod tests {
                     "username": "alice", "password": "correct horse",
                     "tls": { "enabled": true, "server_name": "proxy.example.com" } }),
             json!({ "tag": "open", "type": "http", "server": "proxy.example.com", "server_port": 3128 }),
+            json!({ "tag": "cdn", "type": "trojan", "server": "104.16.0.1", "server_port": 443,
+                    "password": "correct horse",
+                    "tls": { "enabled": true, "server_name": "www.example.com", "utls": utls },
+                    "transport": { "type": "ws", "path": "/chat", "headers": { "Host": "www.example.com" },
+                                   "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol" } }),
+            json!({ "tag": "tunnel", "type": "vless", "server": "www.example.com", "server_port": 80,
+                    "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "packet_encoding": "xudp",
+                    "transport": { "type": "ws", "path": "/%E8%81%8A/", "headers": { "Host": "www.example.com" },
+                                   "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol" } }),
         ];
         assert_eq!(added, expected);
     }
@@ -251,7 +270,7 @@ mod tests {
             .iter()
             .map(|outbound| outbound["tag"].clone())
             .collect();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 10);
         assert_eq!(plain[1]["outbounds"], json!(names));
         assert_eq!(plain[0]["outbounds"][0], json!(AUTO));
         assert_eq!(plain[0]["outbounds"].as_array().unwrap()[1..], names);

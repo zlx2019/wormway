@@ -6,6 +6,7 @@ use pingora::proxy::Session;
 use wormway_core::config::Name;
 use wormway_share::{Asked, Shares, Subscription};
 
+use crate::errors::Refusal;
 use crate::request;
 use crate::route::CompiledRoute;
 use crate::template::Facts;
@@ -16,16 +17,6 @@ pub(crate) struct Sharing {
     pub(crate) shares: Shares,
     /// What the route tells about them.
     pub(crate) subscription: Subscription,
-}
-
-/// An error to answer a request with that gets no subscription.
-pub(crate) struct Refusal {
-    /// 400, 404, 405 or 429.
-    pub(crate) status: u16,
-    /// A header that goes with it.
-    pub(crate) header: Option<(&'static str, HeaderValue)>,
-    /// Why, for the logs.
-    pub(crate) reason: &'static str,
 }
 
 /// Answers the request of `session`, about which Wormway knows `facts`, with what `sharing`, that

@@ -23,18 +23,18 @@ const LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
 /** How many of them are more than anybody can guess. */
 const LENGTH = 24
 
-/** Makes a random password. */
-function randomPassword(): string {
-  let password = ""
-  while (password.length < LENGTH) {
-    for (const byte of crypto.getRandomValues(new Uint8Array(LENGTH))) {
+/** Makes a random text of `length` letters and digits, for passwords and the like. */
+export function randomText(length: number): string {
+  let text = ""
+  while (text.length < length) {
+    for (const byte of crypto.getRandomValues(new Uint8Array(length))) {
       // Bytes above the last full round would make some letters more likely than others.
-      if (byte < 256 - (256 % LETTERS.length) && password.length < LENGTH) {
-        password += LETTERS.charAt(byte % LETTERS.length)
+      if (byte < 256 - (256 % LETTERS.length) && text.length < length) {
+        text += LETTERS.charAt(byte % LETTERS.length)
       }
     }
   }
-  return password
+  return text
 }
 
 /** Makes a random key of `length` bytes, in Base64. */
@@ -124,7 +124,7 @@ export function PasswordFields({
             variant="outline"
             onClick={() => {
               setShown(true)
-              onChange({ ...value, text: randomPassword() })
+              onChange({ ...value, text: randomText(LENGTH) })
             }}
           >
             <DicesIcon />

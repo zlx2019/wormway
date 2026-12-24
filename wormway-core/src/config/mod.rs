@@ -41,6 +41,7 @@ mod timestamp;
 mod upstream;
 mod uuid;
 mod validate;
+mod websocket;
 
 use std::collections::BTreeMap;
 
@@ -97,6 +98,7 @@ pub use upstream::{
     RouteTimeouts, Target, TargetAddress, Timeouts, Upstream, UpstreamProtocol, UpstreamTls,
 };
 pub use uuid::{InvalidUuid, Uuid};
+pub use websocket::WebSocketClient;
 
 /// The configuration file, `wormway.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

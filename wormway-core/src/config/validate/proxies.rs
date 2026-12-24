@@ -1,6 +1,7 @@
-//! Rules of the listeners that are proxies, and of the rules for where their connections go.
+//! Rules of the listeners that are proxies, of the routes that lead to them, and of the rules for
+//! where their connections go.
 
-use super::super::{Config, Issue, Listener, Name, Protocol, Transport};
+use super::super::{Config, Issue, Listener, Name, Protocol, Route, Transport};
 use super::check_timeouts;
 use super::outbounds::check_reference;
 
@@ -46,7 +47,7 @@ pub(super) fn check_listener(
     let disguised = listener.protocol.is_disguised();
     // Clients of these say no name, or say something that comes from the password.
     let needs_password = encrypts || disguised && listener.protocol != Protocol::Hysteria2;
-    if disguised && listener.tls.is_none() {
+    if disguised && listener.tls.is_none() && !listener.listen.is_empty() {
         let problem = format!(
             "missing: protocol \"{}\" does not encrypt by itself",
             listener.protocol
@@ -91,6 +92,55 @@ pub(super) fn check_listener(
     if reachable && listener.access.allow.is_empty() && !encrypts {
         let problem = "false would open the proxy to everyone: listen on loopback addresses only, or name the networks that may use it in access.allow";
         issues.push(Issue::new(at("proxy.auth"), problem));
+    }
+}
+
+/// Listener `name` has no address, which is sound if its clients can come in through a route, and
+/// it has no settings then for connections of its own. Whether such a route is there yet does not
+/// matter: the two can only be made one after the other in the dashboard.
+pub(super) fn check_without_address(name: &Name, listener: &Listener, issues: &mut Vec<Issue>) {
+    let at = |field: &str| format!("listeners.{name}.{field}");
+    if !listener.protocol.over_websocket() {
+        issues.push(Issue::new(at("listen"), "must list at least one address"));
+        return;
+    }
+    for (field, set) in [
+        ("tls", listener.tls.is_some()),
+        ("fallback", listener.fallback.is_some()),
+        ("trusted_proxies", !listener.trusted_proxies.is_empty()),
+        ("proxy_protocol", listener.proxy_protocol.is_some()),
+    ] {
+        if set {
+            let problem = "only with listen: without an address, clients come in through the routes that name the listener in proxy, where the settings of other listeners count";
+            issues.push(Issue::new(at(field), problem));
+        }
+    }
+}
+
+/// Route `name` leads to a proxy that can take connections over WebSocket, and limits nothing that
+/// the proxy decides.
+pub(super) fn check_route(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Issue>) {
+    let Some(proxy) = &route.proxy else {
+        return;
+    };
+    let at = |field: &str| format!("routes.{name}.{field}");
+    let problem = match config.listeners.get(proxy) {
+        None => Some(format!("unknown listener \"{proxy}\"")),
+        Some(known) if !known.protocol.over_websocket() => Some(format!(
+            "listener \"{proxy}\" has protocol \"{}\", not \"trojan\" or \"vless\"",
+            known.protocol
+        )),
+        Some(_) => None,
+    };
+    issues.extend(problem.map(|problem| Issue::new(at("proxy"), problem)));
+    for (field, set) in [
+        ("bandwidth_limit", route.bandwidth_limit.is_some()),
+        ("concurrency_limit", route.concurrency_limit.is_some()),
+    ] {
+        if set {
+            let problem = "not with proxy: the listener has max_connections, and consumers have limits of their own";
+            issues.push(Issue::new(at(field), problem));
+        }
     }
 }
 
@@ -329,8 +379,21 @@ mod tests {
             [listeners.web]
             listen = ["127.0.0.1:80"]
             protocol = "http"
+            [listeners.chat]
+            protocol = "vless"
+            public = ["www.example.com"]
+            max_connections = 100
+            access = {{ deny = ["192.0.2.0/24"] }}
+            proxy = {{ consumers = ["dave"] }}
+            [routes.chat]
+            match = {{ paths = ["/chat"] }}
+            proxy = "chat"
+            rate_limit = {{ requests = 10, per = "1s" }}
+            [routes.trojan]
+            match = {{ paths = ["/other"] }}
+            proxy = "trojan"
             [rules.mail]
-            match = {{ ports = [25], listeners = ["all", "ss"], consumers = ["keys-only"] }}
+            match = {{ ports = [25], listeners = ["all", "ss", "chat"], consumers = ["keys-only"] }}
             outbound = "block"
             "#
         );
@@ -483,6 +546,69 @@ mod tests {
             "rules.r.match.listeners[1]",
             "rules.r.match.listeners[2]",
             "rules.r.match.consumers[1]",
+        ];
+        assert_eq!(problems(&text), expected);
+    }
+
+    /// Proxies whose clients can come in through a route do without an address, and take nothing
+    /// then that is about connections of their own. Routes lead only to such proxies.
+    #[test]
+    fn checks_the_ways_to_proxies() {
+        let text = format!(
+            r#"{CONSUMERS}
+            [certificates.site]
+            cert = "a.pem"
+            key = "a.key"
+            [listeners.alone]
+            protocol = "trojan"
+            tls = {{ certificates = ["site"] }}
+            [listeners.busy]
+            listen = []
+            protocol = "vless"
+            tls = {{ certificates = ["site"] }}
+            fallback = "web"
+            trusted_proxies = ["10.0.0.0/8"]
+            proxy_protocol = false
+            [listeners.hysteria]
+            listen = ["0.0.0.0:443"]
+            protocol = "hysteria2"
+            tls = {{ certificates = ["site"] }}
+            [listeners.nowhere]
+            protocol = "mixed"
+            [listeners.waits]
+            protocol = "trojan"
+            [listeners.web]
+            listen = ["127.0.0.1:80"]
+            protocol = "http"
+            [routes.a]
+            proxy = "none"
+            [routes.b]
+            proxy = "web"
+            [routes.c]
+            proxy = "hysteria"
+            [routes.d]
+            proxy = "busy"
+            rewrite = {{ path = "/" }}
+            concurrency_limit = 5
+            bandwidth_limit = {{ rate = "1MiB" }}
+            [routes.e]
+            proxy = "nowhere"
+            "#
+        );
+        let expected = [
+            "listeners.alone.tls",
+            "listeners.busy.tls",
+            "listeners.busy.fallback",
+            "listeners.busy.trusted_proxies",
+            "listeners.busy.proxy_protocol",
+            "listeners.nowhere.listen",
+            "routes.a.proxy",
+            "routes.b.proxy",
+            "routes.c.proxy",
+            "routes.d.bandwidth_limit",
+            "routes.d.concurrency_limit",
+            "routes.d.rewrite",
+            "routes.e.proxy",
         ];
         assert_eq!(problems(&text), expected);
     }

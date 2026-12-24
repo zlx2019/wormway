@@ -16,7 +16,7 @@ use crate::consumers::AccountsReport;
 use crate::datagram::{DatagramClient, StartedFlow};
 use crate::engine::Engine;
 use crate::groups::GroupsReport;
-use crate::handover::{Decrypted, Handover};
+use crate::handover::{Handover, Unwrapped};
 use crate::health::HealthReport;
 use crate::quic::{Newcomer, QuicSettings};
 use crate::shares::SharesReport;
@@ -58,9 +58,9 @@ pub trait Service: Send + Sync + 'static {
         Box::pin(async {})
     }
 
-    /// Serves one connection that another listener has accepted and ended the TLS of, until it
-    /// ends. Services that no other listener names get none.
-    fn serve_decrypted(self: Arc<Self>, conn: Decrypted, shutdown: Shutdown) -> BoxFuture<'static> {
+    /// Serves one connection that another listener has accepted, which has taken off what was
+    /// around it, until it ends. Services that nobody passes connections to get none.
+    fn serve_unwrapped(self: Arc<Self>, conn: Unwrapped, shutdown: Shutdown) -> BoxFuture<'static> {
         drop((conn, shutdown));
         Box::pin(async {})
     }

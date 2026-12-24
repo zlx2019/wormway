@@ -164,6 +164,13 @@ protocol = "vless"
 tls = { certificates = ["site"] }
 fallback = "web"
 
+# Clients of "trojan" and "vless" can come in over WebSocket too, through a route that names the
+# listener in proxy, as [routes.chat] does below: next to a website at the same address, or through
+# a CDN. A listener for these clients alone needs no addresses, and takes no tls then.
+[listeners.chat]
+protocol = "vless"
+max_connections = 10000                  # and the other settings of a proxy, as above
+
 # Protocol "hysteria2" goes over QUIC, so firewalls have to let UDP in. It stays fast where much
 # gets lost on the way: clients say how fast they can receive, and get everything at that speed.
 # They show the password of their consumer, or name:password, for which a hash of it is enough.
@@ -182,10 +189,10 @@ fallback = "websecure"
 hysteria2 = { max_send = "100MiB", max_receive = "100MiB", ignore_client_bandwidth = false }
 proxy = { udp = true }                   # as above, but for auth, udp_ports and udp_address
 # Where clients reach a listener, if that is another host or port than in listen, such as behind
-# address translation or a relay. Each address goes into the links and the subscriptions of the
-# consumers, under the name of the listener unless it has one of its own. Clients of "hysteria2"
-# change between the ports that follow the first one, all of which a firewall has to pass on to
-# this listener.
+# address translation, a relay or a CDN. Each address goes into the links and the subscriptions of
+# the consumers, under the name of the listener unless it has one of its own. Clients of
+# "hysteria2" change between the ports that follow the first one, all of which a firewall has to
+# pass on to this listener.
 public = ["hy.example.com:443,20000-30000", { address = "relay.example.com:20443", name = "Relay" }]
 
 # Where the connections of the proxies go: outbound is "direct", "block" or one of [outbounds].
@@ -236,6 +243,17 @@ protocol = "trojan"
 address = "192.0.2.20:443"
 password = { file = "secrets/hidden.password" }
 tls = { sni = "hidden.example.com" }
+
+# With websocket, "trojan" and "vless" get to a proxy behind a web server or a CDN. host is what
+# those go by, by default tls.sni or the host of address. early_data is how much may go along with
+# the request, which saves a round trip: only for proxies that expect it, as Wormway and Xray do,
+# by default nothing. headers = { User-Agent = "..." } adds to the request, which has the
+# User-Agent of a browser otherwise.
+[outbounds.cdn]
+protocol = "vless"
+address = "www.example.net:443"
+password = { env = "CDN_UUID" }
+websocket = { path = "/chat", host = "www.example.net", early_data = "2KiB" }
 
 # One connection over QUIC carries everything, which stays fast where much gets lost on the way.
 # send and receive are how much this machine can send and receive per second, and both sides keep to
@@ -386,6 +404,17 @@ subscription = { title = "Example", listeners = ["hysteria", "trojan", "vless", 
 # With rules and groups of your own, relative to this file: the proxies are added to them. Groups
 # take them with include-all: true in the one, and where they name the outbound "*" in the other.
 # subscription = { clash = "templates/clash.yaml", sing_box = "templates/sing-box.json" }
+
+# Or by letting clients into a proxy over WebSocket: proxy is a listener with protocol "trojan" or
+# "vless", which decides who they are and where they may go, and counts and logs what they do. The
+# path had better be one that nobody guesses; requests there that ask for no WebSocket get 404.
+# auth, access and rate_limit hold for the requests. Links and subscriptions tell the apps about
+# it. Behind a CDN, trusted_proxies of the listener with protocol "http" lets the proxy know where
+# clients come from.
+[routes.chat]
+listeners = ["websecure"]
+match = { hosts = ["www.example.com"], paths = ["/chat-7f3a9c51"] }
+proxy = "chat"
 
 # Several upstreams can share the requests of a route by weight, for example to try a new version
 # on a few of them. Requests with the same split_key ("client_ip", "uri", { header = "..." } or

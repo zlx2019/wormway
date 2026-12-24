@@ -12,6 +12,7 @@ use wormway_core::config::{Transport, Uuid};
 use wormway_dns::Resolver;
 use wormway_protocols::shadowsocks::{self, Password};
 use wormway_protocols::trojan::PasswordHash;
+use wormway_protocols::websocket::{self, Target};
 use wormway_protocols::{Destination, Host, trojan, vless};
 use wormway_runtime::Stream;
 
@@ -35,6 +36,8 @@ pub(crate) struct Server {
     pub(crate) sources: Sources,
     /// Makes the TLS handshake with it over TCP, for the name that its certificate has to have.
     pub(crate) tls: Option<(TlsConnector, ServerName<'static>)>,
+    /// What to ask the web server for that is in front of it, inside of TLS, if there is one.
+    pub(crate) websocket: Option<Target>,
     /// What it speaks.
     pub(crate) speaks: Speaks,
     /// Whether it takes datagrams.
@@ -206,7 +209,7 @@ impl Server {
         let noted = self.trails.note(Transport::Tcp, ends, trail);
         let (_, peer) = ends;
         Ok(Connected {
-            stream: self.encrypt(stream).await?,
+            stream: self.wrap(stream).await?,
             peer,
             noted: Some(noted),
             member: None,
@@ -218,14 +221,29 @@ impl Server {
         ConnectError::outbound(format!("cannot reach the proxy {}: {error}", self.at))
     }
 
-    /// Makes the TLS handshake over `stream`, if the proxy speaks TLS.
-    async fn encrypt(&self, stream: TcpStream) -> Result<Stream, ConnectError> {
+    /// Makes the TLS handshake over `stream`, if the proxy speaks TLS, and asks for WebSocket, if
+    /// there is a web server in front of it.
+    async fn wrap(&self, stream: TcpStream) -> Result<Stream, ConnectError> {
         let Some((connector, name)) = &self.tls else {
             return Ok(stream.into());
         };
         let encrypted = connector.connect(name.clone(), stream).await;
-        encrypted.map(Stream::boxed).map_err(|error| {
+        let encrypted = encrypted.map_err(|error| {
             ConnectError::outbound(format!("TLS handshake with the proxy {}: {error}", self.at))
+        })?;
+        let Some(target) = &self.websocket else {
+            return Ok(Stream::boxed(encrypted));
+        };
+        let asked = websocket::Stream::connect(encrypted, target).await;
+        asked.map(Stream::boxed).map_err(|error| {
+            let problem = match error.kind() {
+                io::ErrorKind::UnexpectedEof => "it hung up".to_owned(),
+                _ => error.to_string(),
+            };
+            ConnectError::outbound(format!(
+                "no WebSocket with the proxy {}: {problem}",
+                self.at
+            ))
         })
     }
 

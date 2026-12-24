@@ -168,7 +168,7 @@ fn needs_connections(upstream: &Upstream) -> Option<&'static str> {
 }
 
 /// Returns the settings of a route that need HTTP, and whether `route` has them.
-fn http_settings(route: &Route) -> [(&'static str, bool); 17] {
+fn http_settings(route: &Route) -> [(&'static str, bool); 18] {
     let conditions = &route.r#match;
     [
         ("match.paths", !conditions.paths.is_empty()),
@@ -179,6 +179,7 @@ fn http_settings(route: &Route) -> [(&'static str, bool); 17] {
         ("respond", route.respond.is_some()),
         ("files", route.files.is_some()),
         ("subscription", route.subscription.is_some()),
+        ("proxy", route.proxy.is_some()),
         ("rewrite", route.rewrite.is_some()),
         ("request_headers", !route.request_headers.is_empty()),
         ("response_headers", !route.response_headers.is_empty()),
@@ -326,6 +327,11 @@ mod tests {
             [routes.both]
             listeners = ["web", "db"]
             upstream = "app"
+            [routes.chat]
+            listeners = ["db"]
+            proxy = "chat"
+            [listeners.chat]
+            protocol = "trojan"
             [routes.db]
             listeners = ["db"]
             match = { hosts = ["a.example.com"], paths = ["/"], methods = ["GET"], headers = { A = true }, query = { b = true } }
@@ -353,6 +359,7 @@ mod tests {
         let expected = [
             "routes.answers.respond",
             "routes.both.listeners",
+            "routes.chat.proxy",
             "routes.db.match.paths",
             "routes.db.match.methods",
             "routes.db.match.headers",

@@ -27,8 +27,27 @@ pub(crate) struct Node {
     pub(crate) udp: bool,
     /// What to expect of the server, if it speaks TLS.
     pub(crate) tls: Option<Tls>,
+    /// What to ask the web server for that is in front of it, if there is one.
+    pub(crate) websocket: Option<WebSocket>,
     /// What to speak, and what to show.
     pub(crate) speaks: Speaks,
+}
+
+/// What an app asks a web server for that leads to a proxy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WebSocket {
+    /// The host that the web server goes by.
+    pub(crate) host: PublicHost,
+    /// The path.
+    pub(crate) path: String,
+}
+
+impl WebSocket {
+    /// How many bytes apps may send along with the request, in the header of that name: as many as
+    /// what apps say first mostly has.
+    pub(crate) const EARLY_DATA: u16 = 2048;
+    /// The header that they are in.
+    pub(crate) const EARLY_DATA_HEADER: &str = "Sec-WebSocket-Protocol";
 }
 
 /// What an app speaks with a listener, and what it shows.
@@ -100,6 +119,15 @@ impl Pin {
 }
 
 impl Node {
+    /// Whether everything that goes there is encrypted, whatever settings say.
+    pub(crate) fn encrypts(&self) -> bool {
+        match self.speaks {
+            Speaks::Shadowsocks { .. } | Speaks::Hysteria2 { .. } => true,
+            Speaks::Trojan { .. } | Speaks::Vless { .. } => self.tls.is_some(),
+            Speaks::Socks5(_) | Speaks::Http(_) => false,
+        }
+    }
+
     /// Returns every port, if there are several, with commas in between.
     pub(crate) fn ports(&self) -> Option<String> {
         if self.more_ports.is_empty() {
@@ -150,7 +178,20 @@ pub(crate) mod samples {
                 name: Some(name.to_owned()),
                 pin: pinned.then_some(pin),
             }),
+            websocket: None,
             speaks,
+        }
+    }
+
+    /// The way through a web server that `node` is, which is asked for `path` at this host.
+    fn behind(node: Node, path: &str) -> Node {
+        let websocket = WebSocket {
+            host: "www.example.com".parse().unwrap(),
+            path: path.to_owned(),
+        };
+        Node {
+            websocket: Some(websocket),
+            ..node
         }
     }
 
@@ -227,6 +268,26 @@ pub(crate) mod samples {
                 Speaks::Http(login()),
             ),
             node("open", "proxy.example.com:3128", None, Speaks::Http(None)),
+            behind(
+                node(
+                    "cdn",
+                    "104.16.0.1:443",
+                    Some(("www.example.com", false)),
+                    Speaks::Trojan { password },
+                ),
+                "/chat",
+            ),
+            behind(
+                node(
+                    "tunnel",
+                    "www.example.com:80",
+                    None,
+                    Speaks::Vless {
+                        uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".parse().unwrap(),
+                    },
+                ),
+                "/%E8%81%8A/",
+            ),
         ]
     }
 }

@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
@@ -12,7 +13,6 @@ use tokio::io::AsyncBufReadExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ProtocolVersion;
 use tokio_rustls::server::TlsStream;
 use wormway_accounts::{Account, Accounts, Counter};
 use wormway_core::config::{Listener, Name, PortRange, Protocol, Transport};
@@ -21,7 +21,7 @@ use wormway_outbound::{Addresses, Destination, Kind, Outbound, Trails};
 use wormway_protocols::shadowsocks::Replays;
 use wormway_runtime::{
     AccessLog, BoxError, BoxFuture, Connection, Connections, DatagramClient, Handover, Newcomer,
-    QuicSettings, Service, ServiceFactory, Shutdown, StartedFlow, Stream, keep_alive,
+    QuicSettings, Service, ServiceFactory, Shutdown, StartedFlow, Stream, Unwrapped,
 };
 use wormway_tls::Certificates;
 
@@ -159,15 +159,18 @@ impl Service for ProxyService {
     /// Serves one client until it is done. While the listener drains, HTTP clients get no further
     /// requests in, and tunnels go on: only their two sides know when they are done.
     fn serve(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> BoxFuture<'static> {
-        Box::pin(async move {
-            // The steps up to a tunnel are boxed, so that it does not hold on to what only they
-            // need.
-            match Box::pin(self.open(conn, shutdown)).await {
-                Some(Opened::Tunnel(tunnel)) => tunnel.run().await,
-                Some(Opened::Association(association)) => Box::pin(association.run()).await,
-                None => {}
-            }
-        })
+        Box::pin(run(Box::pin(self.open(conn, shutdown))))
+    }
+
+    /// Serves one client that has asked a web server for WebSocket, and speaks Trojan or VLESS
+    /// inside of that, like one that has come here.
+    fn serve_unwrapped(self: Arc<Self>, conn: Unwrapped, _: Shutdown) -> BoxFuture<'static> {
+        let mut client = Client::new(conn.peer, None, conn.local);
+        client.proxy = conn.proxy;
+        client.tls = conn.tls.and_then(|tls| version(tls.version));
+        let nobody = None::<fn(_, _)>;
+        let opening = disguise::serve(self, conn.stream, client, nobody);
+        Box::pin(run(Box::pin(opening)))
     }
 
     /// Finds the session in the datagrams of clients that speak Shadowsocks.
@@ -203,6 +206,16 @@ impl Service for ProxyService {
     }
 }
 
+/// Runs what comes of `opening` the connection of a client, if anything does, until it is done. The
+/// steps up to a tunnel are boxed, so that it does not hold on to what only they need.
+async fn run(opening: Pin<Box<impl Future<Output = Option<Opened>>>>) {
+    match opening.await {
+        Some(Opened::Tunnel(tunnel)) => tunnel.run().await,
+        Some(Opened::Association(association)) => Box::pin(association.run()).await,
+        None => {}
+    }
+}
+
 /// What the connection of a client has become.
 #[expect(
     clippy::large_enum_variant,
@@ -233,8 +246,6 @@ impl ProxyService {
         // An error means that the client is gone.
         let local = conn.stream.local_addr().ok()?;
         let mut client = Client::new(conn.peer, conn.proxy, local);
-        // The connection works without it.
-        let _ = keep_alive(&conn.stream);
         if self.protocol == Protocol::Shadowsocks {
             return shadowsocks::serve(self, conn.stream, client).await;
         }
@@ -243,7 +254,9 @@ impl ProxyService {
             let acceptor = self.tls.as_ref()?;
             let accepted = self.end_tls(acceptor, conn.stream, &mut client).await;
             let stream = accepted.map_err(|refusal| self.close(&client, refusal));
-            return disguise::serve(self, stream.ok()?, client).await;
+            let service = self.clone();
+            let web = move |stream, read| disguise::hand_over(&service, client, stream, read);
+            return disguise::serve(self, stream.ok()?, client, Some(web)).await;
         }
         let started = self.start(conn.stream, &mut client).await;
         let started = started.map_err(|refusal| self.close(&client, refusal));
@@ -285,11 +298,8 @@ impl ProxyService {
             tracing::debug!(listener = %self.listener, client = %client.address, "TLS: {error}");
             Refusal::malformed("TLS handshake failed")
         })?;
-        client.tls = match stream.get_ref().1.protocol_version() {
-            Some(ProtocolVersion::TLSv1_2) => Some("TLSv1.2"),
-            Some(ProtocolVersion::TLSv1_3) => Some("TLSv1.3"),
-            _ => None,
-        };
+        let spoken = stream.get_ref().1.protocol_version();
+        client.tls = spoken.and_then(|spoken| version(spoken.as_str()?));
         Ok(stream)
     }
 
@@ -507,6 +517,15 @@ pub(crate) struct Found {
     /// Its addresses in the order to try them, at least one if it is reached straight, or why the
     /// client does not get there.
     pub(crate) addresses: Result<Vec<IpAddr>, Refusal>,
+}
+
+/// Returns what the logs call the version of TLS that rustls calls `name`.
+fn version(name: &str) -> Option<&'static str> {
+    match name {
+        "TLSv1_2" => Some("TLSv1.2"),
+        "TLSv1_3" => Some("TLSv1.3"),
+        _ => None,
+    }
 }
 
 /// Returns what a client speaks whose first byte is in `first`, or `None` if it sent nothing.

@@ -17,7 +17,7 @@ use hyper::client::conn::http2::{self, SendRequest};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::sync::Mutex;
 use wormway_core::config::Name;
-use wormway_runtime::{BoxError, Decrypted, TlsFacts};
+use wormway_runtime::{BoxError, TlsFacts, Unwrapped};
 
 use super::visitors::Exchange;
 use crate::passage::Client;
@@ -136,16 +136,17 @@ impl Front {
             return Ok(Some(asks.clone()));
         }
         let (near, far) = tokio::io::duplex(PIPE);
-        let conn = Decrypted {
+        let conn = Unwrapped {
             stream: Box::new(far),
             peer: self.client.address,
+            proxy: self.client.proxy,
             local: self.client.local,
-            tls: TlsFacts {
+            tls: Some(TlsFacts {
                 version: "TLSv1_3",
                 // Quinn does not tell.
                 cipher: "",
                 http2: true,
-            },
+            }),
         };
         if !self.service.shared.handover.pass(fallback, conn) {
             tracing::debug!(

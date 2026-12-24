@@ -3,7 +3,7 @@ import type { TFunction } from "i18next"
 import { RefreshCwIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
-import { EntityList, type Kind } from "@/components/entity"
+import { EntityList, type Kind, useWaysTo } from "@/components/entity"
 import {
   AcmeProgress,
   CertificateExpiry,
@@ -105,8 +105,8 @@ function patterns(conditions: Json | undefined): string {
 }
 
 /** Shows what `route` does: the upstream it passes requests to, or several with their weights,
- * where it redirects them, the status it answers with, the directory of its files, or that it hands
- * out subscriptions. */
+ * where it redirects them, the status it answers with, the directory of its files, that it hands
+ * out subscriptions, or the proxy that it leads to. */
 function action(route: JsonObject, t: TFunction): string {
   if (isObject(route.redirect)) {
     return `${t("routes.redirect")} ${String(route.redirect.to)}`
@@ -119,6 +119,9 @@ function action(route: JsonObject, t: TFunction): string {
   }
   if (isObject(route.subscription)) {
     return t("routes.subscription")
+  }
+  if (typeof route.proxy === "string") {
+    return `WebSocket → ${route.proxy}`
   }
   if (Array.isArray(route.split)) {
     const parts = route.split.filter(isObject)
@@ -291,10 +294,14 @@ export function OutboundsPage() {
       columns={[
         {
           title: t("outbounds.protocol"),
-          render: (outbound) =>
-            isObject(outbound.tls)
-              ? `${String(outbound.protocol)} · TLS`
-              : String(outbound.protocol),
+          render: (outbound) => {
+            const layers = [
+              String(outbound.protocol),
+              isObject(outbound.websocket) && "WebSocket",
+              isObject(outbound.tls) && "TLS",
+            ]
+            return layers.filter(Boolean).join(" · ")
+          },
         },
         {
           title: t("outbounds.leadsTo"),
@@ -351,9 +358,10 @@ function Members({ group }: { group: GroupHealth }) {
   )
 }
 
-/** The listeners and their addresses. */
+/** The listeners and the ways to them: their addresses, and the routes that name them. */
 export function ListenersPage() {
   const { t } = useTranslation()
+  const waysTo = useWaysTo()
   return (
     <EntityList
       table="listeners"
@@ -363,7 +371,8 @@ export function ListenersPage() {
       columns={[
         {
           title: t("listeners.listen"),
-          render: (listener) => items(listener.listen),
+          render: ({ listen }, name) =>
+            waysTo(name, Array.isArray(listen) ? listen.map(String) : []),
         },
         {
           title: t("listeners.protocol"),

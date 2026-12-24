@@ -11,10 +11,11 @@
 //! Upstreams may be reached through the [`Outbounds`]. Listeners with TLS present the certificates
 //! of [`Certificates`], and HTTP listeners agree on HTTP/2 or HTTP/1.1 during the handshake; routes
 //! with authentication let the consumers of [`Accounts`] in, and routes with a subscription have
-//! [`Shares`] tell them how to use the proxies. With an [`AccessLog`], every request and every
-//! connection that is passed on gets a line in it. They and their attempts at targets are counted
-//! in the metrics of the process-wide recorder of the `metrics` crate. Pingora types do not appear
-//! in the public API.
+//! [`Shares`] tell them how to use the proxies. Clients who ask for WebSocket can be let into one
+//! of those: the listener that a route names goes on with their connection. With an [`AccessLog`],
+//! every request and every connection that is passed on gets a line in it. They and their attempts
+//! at targets are counted in the metrics of the process-wide recorder of the `metrics` crate.
+//! Pingora types do not appear in the public API.
 
 mod auth;
 mod changes;
@@ -41,6 +42,7 @@ mod telemetry;
 mod template;
 mod upstream;
 mod upstream_tls;
+mod websocket;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -60,14 +62,14 @@ use crate::snapshot::{GatewaySnapshot, Report, Routing};
 
 /// The gateway.
 pub struct Gateway {
-    /// Routes and upstreams in effect, shared by the listeners and the engine.
-    snapshot: Arc<ArcSwap<GatewaySnapshot>>,
     /// Pingora settings of every proxy.
     conf: ServerConf,
     /// Certificates of the listeners with TLS.
     certificates: Certificates,
     /// The accounts of the consumers.
     accounts: Accounts,
+    /// What tells them how to use the proxies.
+    shares: Shares,
     /// The outbounds that upstreams name.
     outbounds: Outbounds,
     /// Where the line of each request and connection goes, if the access log is on.
@@ -92,13 +94,10 @@ impl Gateway {
             ..ServerConf::default()
         };
         Self {
-            snapshot: Arc::new(ArcSwap::from_pointee(GatewaySnapshot::new(
-                accounts.clone(),
-                shares,
-            ))),
             conf,
             certificates,
             accounts,
+            shares,
             outbounds,
             access_log: None,
         }
@@ -125,13 +124,13 @@ impl Gateway {
     /// registered on their own, see [`Certificates::register`], [`Accounts::register`],
     /// [`Shares::register`] and [`Outbounds::register`].
     pub fn register(self, services: &mut Services) {
-        let routing = Routing::new(
-            self.snapshot.clone(),
-            self.certificates.clone(),
-            self.outbounds,
-        );
-        let report = Report(self.snapshot.clone());
-        let traffic = stats::Report(self.snapshot.clone());
+        let handover = services.handover().clone();
+        let first = GatewaySnapshot::new(self.accounts.clone(), self.shares, handover);
+        // What is in effect, shared by the listeners and the engine.
+        let snapshot = Arc::new(ArcSwap::from_pointee(first));
+        let routing = Routing::new(snapshot.clone(), self.certificates.clone(), self.outbounds);
+        let report = Report(snapshot.clone());
+        let traffic = stats::Report(snapshot.clone());
         telemetry::describe();
         let recorders = Recorders {
             accounts: self.accounts.clone(),
@@ -139,16 +138,16 @@ impl Gateway {
             access_log: self.access_log.clone(),
         };
         let tcp = TcpListeners::new(
-            self.snapshot.clone(),
+            snapshot.clone(),
             self.certificates.clone(),
             recorders.clone(),
         );
         services.register(Protocol::Tcp, tcp.clone());
         services.register(Protocol::Tls, tcp);
-        let udp = UdpListeners::new(self.snapshot.clone(), recorders);
+        let udp = UdpListeners::new(snapshot.clone(), recorders);
         services.register(Protocol::Udp, udp);
         let http = HttpListeners::new(
-            self.snapshot,
+            snapshot,
             Arc::new(self.conf),
             self.certificates,
             self.accounts,

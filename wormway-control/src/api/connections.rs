@@ -65,8 +65,8 @@ struct OpenConnection {
     protocol: &'static str,
     /// `tcp`, or `udp` for what the client exchanges with one destination.
     transport: Transport,
-    /// The client.
-    client: SocketAddr,
+    /// The client: its address, with its port if that is known.
+    client: String,
     /// The consumer that it is; `null` if nobody knows.
     consumer: Option<Name>,
     /// Where it wants to go; `null` if it has not said so.
@@ -100,7 +100,7 @@ impl From<ConnectionReport> for OpenConnection {
             listener: report.listener,
             protocol: report.protocol,
             transport: report.transport,
-            client: report.client,
+            client: shown(report.client),
             consumer: report.consumer,
             destination: report.destination,
             rule,
@@ -111,6 +111,15 @@ impl From<ConnectionReport> for OpenConnection {
             upload: report.up,
             download: report.down,
         }
+    }
+}
+
+/// Returns how `client` is shown: without a port if that is not known, as with web servers in front
+/// that only tell its address.
+fn shown(client: SocketAddr) -> String {
+    match client.port() {
+        0 => client.ip().to_string(),
+        _ => client.to_string(),
     }
 }
 

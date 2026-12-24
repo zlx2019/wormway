@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::Problem;
 use super::chunks::{LENGTH, Opened, Opener, Sealer};
 use super::cipher::TAG;
+use crate::wire::{broken, cut, send};
 
 /// Room for the longest chunk with its length, and more than a relay reads at once.
 const ROOM: usize = LENGTH + 0xffff + TAG;
@@ -175,20 +176,6 @@ impl Reader {
     }
 }
 
-/// The error of a connection that ends in the middle of something. It must not look like an end
-/// that others have forgotten to announce, as it does with TLS.
-fn cut() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::ConnectionAborted,
-        "ended in the middle of a message",
-    )
-}
-
-/// The error of a connection with a message that is not what it should be.
-fn broken(problem: Problem) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, problem)
-}
-
 impl<S: AsyncRead + Unpin> AsyncRead for Stream<S> {
     /// Reads what the other side has sent, as soon as a whole chunk of it is there.
     fn poll_read(
@@ -276,17 +263,6 @@ impl Writer {
             // One of these within another one.
             Err(_) => seal_and_send(&mut Vec::new()),
         }))
-    }
-}
-
-/// Sends some of `bytes` over `inner`. One that takes nothing is an error.
-fn send<S>(cx: &mut Context<'_>, inner: &mut S, bytes: &[u8]) -> Poll<io::Result<usize>>
-where
-    S: AsyncWrite + Unpin,
-{
-    match ready!(Pin::new(inner).poll_write(cx, bytes)) {
-        Ok(0) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-        sent => Poll::Ready(sent),
     }
 }
 

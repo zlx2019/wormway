@@ -1,8 +1,9 @@
 //! Connections that one listener has another one serve: a proxy that looks like a web server has a
-//! real one answer whoever does not know its password.
+//! real one answer whoever does not know its password, and a web server has a proxy go on with
+//! those who come for that.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
@@ -13,9 +14,10 @@ use wormway_core::config::Name;
 use crate::host::Host;
 use crate::stream::Duplex;
 
-/// What a client sends and gets inside of its TLS.
+/// What a client sends and gets inside of its TLS, or of whatever else it has come in.
 pub trait Inside: Duplex + Sync {
-    /// Returns the TCP connection that the TLS is on, if it is on one of its own.
+    /// Returns the TCP connection that all of it is on, if that is known and has nothing else on
+    /// it.
     fn tcp(&self) -> Option<&TcpStream> {
         None
     }
@@ -31,16 +33,20 @@ impl Inside for TcpStream {
 /// What the client asks for came some other way.
 impl Inside for DuplexStream {}
 
-/// A connection whose TLS has ended at the listener that accepted it.
-pub struct Decrypted {
-    /// What is inside the TLS. Nothing of what the client has sent is missing.
+/// A connection that another listener has accepted, which has taken off what was around it: TLS,
+/// for one.
+pub struct Unwrapped {
+    /// What was inside. Nothing of what the client has sent is missing.
     pub stream: Box<dyn Inside>,
-    /// Address of the client, see [`Connection::peer`](crate::Connection::peer).
+    /// Address of the client, see [`Connection::peer`](crate::Connection::peer). The port is 0 if a
+    /// trusted proxy has told the address without it.
     pub peer: SocketAddr,
+    /// Address of the trusted proxy that connected, if it told another address for the client.
+    pub proxy: Option<IpAddr>,
     /// The address of this machine that it has connected to.
     pub local: SocketAddr,
-    /// What the TLS is like.
-    pub tls: TlsFacts,
+    /// What the TLS is like that the client has come in, if it has.
+    pub tls: Option<TlsFacts>,
 }
 
 /// What the client and the listener that accepted it have agreed on.
@@ -63,9 +69,9 @@ impl Handover {
     /// Has listener `name` serve `conn` as if the client had connected there, which its access
     /// rules and its limit of connections hold for. Returns `false` if there is no such listener,
     /// and the connection is closed then.
-    pub fn pass(&self, name: &Name, conn: Decrypted) -> bool {
+    pub fn pass(&self, name: &Name, conn: Unwrapped) -> bool {
         let host = self.0.load().get(name).and_then(Weak::upgrade);
-        host.map(|host| host.spawn_decrypted(conn)).is_some()
+        host.map(|host| host.spawn_unwrapped(conn)).is_some()
     }
 
     /// Has `hosts` serve what comes from now on.

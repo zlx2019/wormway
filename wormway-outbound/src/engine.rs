@@ -16,6 +16,7 @@ use wormway_core::config::{
 use wormway_dns::Resolver;
 use wormway_protocols::hysteria2::SignIn;
 use wormway_protocols::shadowsocks::Password;
+use wormway_protocols::websocket::Target;
 use wormway_protocols::{Destination, Host, trojan, vless};
 use wormway_quic::Salamander;
 use wormway_runtime::{BoxFuture, Engine, GroupReport, GroupsReport, Services, Staged};
@@ -36,6 +37,8 @@ const HTTP1: &[u8] = b"http/1.1";
 const HTTP2: &[u8] = b"h2";
 /// The one of Hysteria 2, which looks like a web server over QUIC.
 const HTTP3: &[u8] = b"h3";
+/// What requests for WebSocket say that they come from, unless their headers say something else.
+const BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
 
 /// The outbounds. Clones share them.
 #[derive(Clone)]
@@ -243,6 +246,7 @@ impl Outbounds {
         let tls = tls.transpose().map_err(|problem| issue("tls", problem))?;
         let speaks = speaks(loaded, tls.as_ref());
         Ok(Way::Proxy(Arc::new(Server {
+            websocket: target(settings, &server),
             at: server,
             resolver: self.shared.resolver.clone(),
             sources,
@@ -281,6 +285,8 @@ impl Outbounds {
             let mut client = client.map_err(|problems| issues.extend(problems)).ok()?;
             client.alpn = match settings.protocol {
                 OutboundProtocol::HttpProxy => vec![HTTP1.to_vec()],
+                // As browsers do, since WebSocket starts with that.
+                _ if settings.websocket.is_some() => vec![HTTP1.to_vec()],
                 OutboundProtocol::Trojan | OutboundProtocol::Vless => {
                     vec![HTTP2.to_vec(), HTTP1.to_vec()]
                 }
@@ -368,6 +374,26 @@ fn destination(address: &TargetAddress) -> Option<Destination> {
         // Validation rules them out.
         TargetAddress::Unix(_) => None,
     }
+}
+
+/// Returns what to ask the web server for that is in front of the proxy at `server`, as `settings`
+/// say, if there is one.
+fn target(settings: &config::Outbound, server: &Destination) -> Option<Target> {
+    let websocket = settings.websocket.as_ref()?;
+    let sni = settings.tls.as_ref().and_then(|tls| tls.sni.as_ref());
+    let name = sni.map(|sni| format!("{sni}:{}", server.port));
+    let name = name.unwrap_or_else(|| server.to_string());
+    // Browsers leave the usual port out.
+    let host = name.strip_suffix(":443").unwrap_or(&name);
+    let host = websocket.host.as_deref().unwrap_or(host);
+    let headers = websocket.headers.iter();
+    let headers = headers.map(|(name, value)| (name.as_str(), value.as_str()));
+    let is_named = |(name, _): (&str, _)| name.eq_ignore_ascii_case("user-agent");
+    let browser = (!headers.clone().any(is_named)).then_some(("User-Agent", BROWSER));
+    // Validation keeps it small.
+    let early_data = usize::try_from(websocket.early_data()).unwrap_or_default();
+    let headers = browser.into_iter().chain(headers);
+    Some(Target::new(host, websocket.path(), headers, early_data))
 }
 
 /// Returns what the proxy speaks that `loaded` is about, and what it wants to see, with the `tls`
@@ -532,6 +558,50 @@ mod tests {
     fn write_authority(dir: &Path, file: &str) {
         let made = rcgen::generate_simple_self_signed(["proxy.test".to_owned()]).unwrap();
         std::fs::write(dir.join(file), made.cert.pem()).unwrap();
+    }
+
+    /// Web servers are asked for the host that leads to the proxy, by what looks like a browser,
+    /// unless the settings say something else.
+    #[test]
+    fn asks_web_servers() {
+        let asked = |address: &str, more: &str| {
+            let text = format!(
+                "[outbounds.a]\nprotocol = \"vless\"\npassword = \"secret\"\naddress = \"{address}\"\n{more}"
+            );
+            let settings = &parse(&text).outbounds["a"];
+            let server = destination(settings.address.as_ref().unwrap()).unwrap();
+            target(settings, &server)
+        };
+        let target = |host: &str, path: &str, headers: &[(&str, &str)], early_data| {
+            Some(Target::new(host, path, headers.iter().copied(), early_data))
+        };
+        let browser = ("User-Agent", BROWSER);
+        assert_eq!(asked("site.test:443", ""), None);
+        for (address, more, host) in [
+            ("site.test:443", "websocket = {}", "site.test"),
+            ("site.test:8443", "websocket = {}", "site.test:8443"),
+            ("[2001:db8::1]:443", "websocket = {}", "[2001:db8::1]"),
+            (
+                "192.0.2.1:2053",
+                "websocket = {}\ntls = { sni = \"www.site.test\" }",
+                "www.site.test:2053",
+            ),
+            (
+                "192.0.2.1:443",
+                "websocket = { host = \"cdn.test\" }\ntls = { sni = \"www.site.test\" }",
+                "cdn.test",
+            ),
+        ] {
+            let expected = target(host, "/", &[browser], 0);
+            assert_eq!(asked(address, more), expected, "{address} {more}");
+        }
+        let more =
+            r#"websocket = { path = "/a?b=c", early_data = "2KiB", headers = { X-Pass = "1" } }"#;
+        let expected = target("site.test", "/a?b=c", &[browser, ("X-Pass", "1")], 2048);
+        assert_eq!(asked("site.test:443", more), expected);
+        let more = r#"websocket = { headers = { user-agent = "Test/1.0" } }"#;
+        let expected = target("site.test", "/", &[("user-agent", "Test/1.0")], 0);
+        assert_eq!(asked("site.test:443", more), expected);
     }
 
     /// The settings of two outbounds with files.

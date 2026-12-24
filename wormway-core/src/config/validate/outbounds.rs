@@ -5,10 +5,22 @@ use std::collections::HashSet;
 use super::super::{
     Config, Duration, Issue, Name, Outbound, OutboundGroup, OutboundProtocol, Rule, TargetAddress,
 };
-use super::{check_bind, check_client_tls};
+use super::{check_bind, check_client_tls, is_authority, is_request_path};
 
 /// The longest name and the longest password that SOCKS5 can carry.
 const MAX_CREDENTIAL: usize = 255;
+/// The most bytes that can go with a request for WebSocket. More would make a header that web
+/// servers turn down.
+const MAX_EARLY_DATA: u64 = 4096;
+/// The headers that make a request one for WebSocket, all but those that start with
+/// `Sec-WebSocket-`.
+const UPGRADE_HEADERS: [&str; 5] = [
+    "Connection",
+    "Content-Length",
+    "Host",
+    "Transfer-Encoding",
+    "Upgrade",
+];
 
 /// Each outbound has the settings of its protocol, and a name that is not taken.
 pub(super) fn check_outbounds(config: &Config, issues: &mut Vec<Issue>) {
@@ -42,6 +54,7 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
         ("method", outbound.method.is_some()),
         ("hysteria2", !outbound.hysteria2.is_default()),
         ("tls", outbound.tls.is_some()),
+        ("websocket", outbound.websocket.is_some()),
         ("udp", outbound.udp.is_some()),
         ("pipelining", outbound.pipelining.is_some()),
     ] {
@@ -64,12 +77,46 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
     if let Some(tls) = &outbound.tls {
         check_client_tls(&at("tls"), tls, issues);
     }
+    check_websocket(name, outbound, issues);
     let speeds = &outbound.hysteria2;
     for (field, speed) in [("send", speeds.send), ("receive", speeds.receive)] {
         if speed.is_some_and(|speed| speed.bytes() == 0) {
             let at = at(&format!("hysteria2.{field}"));
             issues.push(Issue::new(at, "must be more than 0"));
         }
+    }
+}
+
+/// Outbound `name` asks for its server in a way that makes a sound request, if it does so over
+/// WebSocket.
+fn check_websocket(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
+    let Some(websocket) = &outbound.websocket else {
+        return;
+    };
+    let at = |field: &str| format!("outbounds.{name}.websocket.{field}");
+    if !is_request_path(websocket.path()) {
+        let problem =
+            "must start with \"/\" and hold only visible ASCII characters other than \"#\"";
+        issues.push(Issue::new(at("path"), problem));
+    }
+    let host = websocket.host.as_deref();
+    if host.is_some_and(|host| !is_authority(host)) {
+        let problem = "must be a host name or an IP address, with a port if need be";
+        issues.push(Issue::new(at("host"), problem));
+    }
+    for header in websocket.headers.keys() {
+        let known = header.as_str().to_ascii_lowercase();
+        let is_ours = UPGRADE_HEADERS
+            .iter()
+            .any(|ours| ours.eq_ignore_ascii_case(&known));
+        if is_ours || known.starts_with("sec-websocket-") {
+            let problem = "is set by Wormway: it makes the request one for WebSocket";
+            issues.push(Issue::new(at(&format!("headers.{header}")), problem));
+        }
+    }
+    if websocket.early_data() > MAX_EARLY_DATA {
+        let problem = "must be at most 4KiB: web servers turn longer headers down";
+        issues.push(Issue::new(at("early_data"), problem));
     }
 }
 
@@ -88,6 +135,9 @@ fn unused(protocol: OutboundProtocol, field: &str) -> Option<&'static str> {
         ("method", protocol) if protocol != Shadowsocks => "only for protocol \"shadowsocks\"",
         ("hysteria2", protocol) if protocol != Hysteria2 => "only for protocol \"hysteria2\"",
         ("tls", Shadowsocks) => "not with protocol \"shadowsocks\", which encrypts by itself",
+        ("websocket", protocol) if !protocol.over_websocket() => {
+            "only for protocols \"trojan\" and \"vless\""
+        }
         ("udp", HttpProxy) => "not with protocol \"http_proxy\": HTTP proxies take no datagrams",
         ("pipelining", protocol) if protocol != Socks5 => {
             "only for protocol \"socks5\": the others get everything at once anyway"
@@ -246,6 +296,13 @@ mod tests {
             address = "192.0.2.1:443"
             password = "0b31381d-6324-4d53-ad4f-8cda48b30811"
             tls = { sni = "site.test", pins = ["sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] }
+            websocket = {}
+            [outbounds.cdn]
+            protocol = "trojan"
+            address = "104.16.0.1:443"
+            password = "correct horse"
+            tls = { sni = "www.example.com" }
+            websocket = { path = "/chat?id=1", host = "www.example.com:8443", headers = { User-Agent = "Test/1.0", X-Pass = "a b" }, early_data = "4KiB" }
             [outbounds.hysteria]
             protocol = "hysteria2"
             address = "hysteria.example.com:443"
@@ -324,11 +381,13 @@ mod tests {
             password = "correct horse"
             pipelining = true
             hysteria2 = { send = "0B", receive = "0B" }
+            websocket = {}
             [outbounds.g]
             protocol = "trojan"
             address = "10.8.0.1:443"
             password = "correct horse"
             hysteria2 = { salamander = "noise" }
+            websocket = { path = "chat", host = "a/b", headers = { host = "a", Sec-Websocket-Key = "b", Upgrade = "c", X-Fine = "d" }, early_data = "4097B" }
             [outbounds.h]
             protocol = "group"
             address = "10.8.0.1:443"
@@ -390,10 +449,17 @@ mod tests {
             "outbounds.d.tls.pins",
             "outbounds.e.tls",
             "outbounds.e.pipelining",
+            "outbounds.f.websocket",
             "outbounds.f.pipelining",
             "outbounds.f.hysteria2.send",
             "outbounds.f.hysteria2.receive",
             "outbounds.g.hysteria2",
+            "outbounds.g.websocket.path",
+            "outbounds.g.websocket.host",
+            "outbounds.g.websocket.headers.Sec-Websocket-Key",
+            "outbounds.g.websocket.headers.Upgrade",
+            "outbounds.g.websocket.headers.host",
+            "outbounds.g.websocket.early_data",
             "outbounds.h.bind",
             "outbounds.h.address",
             "outbounds.h.group",

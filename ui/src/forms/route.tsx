@@ -20,6 +20,7 @@ import {
   useSetting,
 } from "@/components/draft"
 import { useEntities, useNames } from "@/components/entity"
+import { randomText } from "@/components/password"
 import { Button } from "@/components/ui/button"
 import {
   Field,
@@ -31,7 +32,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Switch } from "@/components/ui/switch"
-import { isProxy } from "@/forms/listener"
+import { isProxy, takesWebSocket } from "@/forms/listener"
 import { KeySetting } from "@/forms/upstream"
 import type { Json, JsonObject } from "@/lib/api"
 import { getIn, isObject, setIn, without } from "@/lib/draft"
@@ -610,12 +611,19 @@ function ConditionsSetting({
   )
 }
 
+/** The letters of a path that nobody guesses. */
+const SECRET_PATH = 12
+
 /** What the route does: pass requests on to an upstream or to one of several, redirect them,
- * answer them, answer them with files, or hand out subscriptions. Connections can only be passed
- * on. */
+ * answer them, answer them with files, hand out subscriptions, or let clients into a proxy.
+ * Connections can only be passed on. */
 function ActionSetting({ passesOn }: { passesOn: boolean }) {
   const { t } = useTranslation()
   const upstreams = useNames("upstreams")
+  const listeners = useEntities("listeners")
+  const proxies = Object.keys(listeners)
+    .filter((name) => takesWebSocket(listeners[name]?.protocol))
+    .sort()
   const { draft, update } = useDraft()
   const action =
     "redirect" in draft
@@ -626,9 +634,11 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
           ? "files"
           : "subscription" in draft
             ? "subscription"
-            : "split" in draft
-              ? "split"
-              : "upstream"
+            : "proxy" in draft
+              ? "proxy"
+              : "split" in draft
+                ? "split"
+                : "upstream"
   /** Switches to another action, leaving out the settings of the others. */
   function choose(next: string) {
     update((current) => {
@@ -640,6 +650,7 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
         "respond",
         "files",
         "subscription",
+        "proxy",
       ])
       if (next === "split") {
         return { ...rest, split: [] }
@@ -656,6 +667,15 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
       if (next === "subscription") {
         const paths = getIn(rest, "match.paths") ?? ["/sub/"]
         return { ...setIn(rest, "match.paths", paths), subscription: {} }
+      }
+      if (next === "proxy") {
+        const paths = getIn(rest, "match.paths") ?? [
+          `/${randomText(SECRET_PATH)}`,
+        ]
+        return {
+          ...setIn(rest, "match.paths", paths),
+          proxy: proxies[0] ?? "",
+        }
       }
       return rest
     })
@@ -675,6 +695,7 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
                 { value: "respond", label: t("routes.respond") },
                 { value: "files", label: t("routes.files") },
                 { value: "subscription", label: t("routes.subscription") },
+                { value: "proxy", label: t("routes.toProxy") },
               ]),
         ]}
         onChange={choose}
@@ -805,7 +826,26 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
         </>
       )}
       {action === "subscription" && <SubscriptionSettings />}
+      {action === "proxy" && <ProxySetting names={proxies} />}
     </Group>
+  )
+}
+
+/** The proxy whose clients come in through the route, one of `names`. */
+function ProxySetting({ names }: { names: string[] }) {
+  const { t } = useTranslation()
+  const { draft } = useDraft()
+  const known = [...new Set([...names, String(draft.proxy)])]
+  return (
+    <SelectSetting
+      path="proxy"
+      label={t("routes.proxy")}
+      hint={t(names.length === 0 ? "routes.noProxies" : "routes.proxyHint")}
+      options={known.map((name) => ({
+        value: name,
+        label: name || t("form.choose"),
+      }))}
+    />
   )
 }
 

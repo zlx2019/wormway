@@ -257,15 +257,12 @@ fn check_jwt(config: &Config, issues: &mut Vec<Issue>) {
     }
 }
 
-/// Each listener has an address, says whom it trusts if it reads client addresses from proxies,
-/// and its TLS settings name existing certificates.
+/// Each listener has an address, unless its clients can come in through routes, says whom it trusts
+/// if it reads client addresses from proxies, and its TLS settings name existing certificates.
 fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
     for (name, listener) in &config.listeners {
         if listener.listen.is_empty() {
-            issues.push(Issue::new(
-                format!("listeners.{name}.listen"),
-                "must list at least one address",
-            ));
+            proxies::check_without_address(name, listener, issues);
         }
         check_timeouts(
             &format!("listeners.{name}.http"),
@@ -538,16 +535,17 @@ fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Is
         route.respond.is_some(),
         route.files.is_some(),
         route.subscription.is_some(),
+        route.proxy.is_some(),
     ];
     match actions.into_iter().filter(|set| *set).count() {
         0 => issues.push(Issue::new(
             format!("routes.{name}"),
-            "set one of upstream, split, redirect, respond, files and subscription",
+            "set one of upstream, split, redirect, respond, files, subscription and proxy",
         )),
         1 => {}
         _ => issues.push(Issue::new(
             format!("routes.{name}"),
-            "set only one of upstream, split, redirect, respond, files and subscription",
+            "set only one of upstream, split, redirect, respond, files, subscription and proxy",
         )),
     }
     if let Some(upstream) = &route.upstream
@@ -608,6 +606,7 @@ fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Is
         check_files(name, files, issues);
     }
     shares::check_subscription(config, name, route, issues);
+    proxies::check_route(config, name, route, issues);
 }
 
 /// The files of a route come from a directory, with index files that are plain file names, and
@@ -1438,7 +1437,7 @@ mod tests {
         );
         assert_eq!(
             issues[0].message,
-            "set only one of upstream, split, redirect, respond, files and subscription"
+            "set only one of upstream, split, redirect, respond, files, subscription and proxy"
         );
         assert!(
             issues[8]
@@ -1449,7 +1448,7 @@ mod tests {
         );
         assert_eq!(
             issues[10].message,
-            "set one of upstream, split, redirect, respond, files and subscription"
+            "set one of upstream, split, redirect, respond, files, subscription and proxy"
         );
     }
 

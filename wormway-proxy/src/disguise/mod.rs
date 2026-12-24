@@ -2,6 +2,9 @@
 //! clients say who they are and where they want to go in their first bytes. There is nothing to
 //! tell them, not even why they do not get there. Whoever starts with something else gets the
 //! answers of a real web server, the listener that is the `fallback`.
+//!
+//! Clients also come from a real web server, which they have asked for WebSocket. Whoever does not
+//! know a password there is let go.
 
 mod framed;
 mod opening;
@@ -19,7 +22,7 @@ use tokio_rustls::server::TlsStream;
 use wormway_accounts::Account;
 use wormway_core::config::Protocol;
 use wormway_protocols::{Carrier, Framing, vless};
-use wormway_runtime::{Decrypted, Stream, TlsFacts};
+use wormway_runtime::{Duplex, Stream, TlsFacts, Unwrapped};
 
 use self::opening::{Asked, Opening};
 use self::rewound::Rewound;
@@ -49,11 +52,13 @@ enum Granted {
 }
 
 /// Serves a client until it has what it asked for, which is returned with its own connection, or
-/// gets nothing.
-pub(crate) async fn serve(
+/// gets nothing. Whoever does not know a password is for `web`, which gets the connection with what
+/// was read from it. Those who come from a web server already have none, and are let go.
+pub(crate) async fn serve<S: Duplex + 'static>(
     service: Arc<ProxyService>,
-    mut stream: TlsStream<TcpStream>,
+    mut stream: S,
     client: Client,
+    web: Option<impl FnOnce(S, BytesMut)>,
 ) -> Option<Opened> {
     let protocol = service.protocol;
     let deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -71,15 +76,23 @@ pub(crate) async fn serve(
             }
         }
         Opening::Unknown(what) => {
-            passage.refuse(Refusal::unspoken(407, format!("unknown {what}")));
+            let refusal = Refusal::unspoken(407, format!("unknown {what}"));
+            let Some(web) = web else {
+                return let_go(stream, passage, refusal).await;
+            };
+            passage.refuse(refusal);
             drop(passage);
-            hand_over(&service, stream, read, client);
+            web(stream, read);
             return None;
         }
         Opening::Other => {
+            let Some(web) = web else {
+                let reason = "neither a password nor a request that is known";
+                return let_go(stream, passage, Refusal::malformed(reason)).await;
+            };
             // It gets its line there.
             passage.withdraw();
-            hand_over(&service, stream, read, client);
+            web(stream, read);
             return None;
         }
         Opening::Left => {
@@ -89,13 +102,7 @@ pub(crate) async fn serve(
     };
     let granted = match granted {
         Ok(granted) => granted,
-        Err(refusal) => {
-            passage.refuse(refusal);
-            // The rest is not for the access log, which has its line now.
-            drop(passage);
-            let _ = timeout(FAREWELL_TIMEOUT, stream.shutdown()).await;
-            return None;
-        }
+        Err(refusal) => return let_go(stream, passage, refusal).await,
     };
     let stream = match protocol {
         Protocol::Vless => Stream::boxed(vless::answering(stream)),
@@ -119,6 +126,20 @@ pub(crate) async fn serve(
             })
         }
     })
+}
+
+/// Ends the connection of a client that gets nothing because of `refusal`, which only the logs
+/// hear.
+async fn let_go<S: Duplex>(
+    mut stream: S,
+    mut passage: Passage,
+    refusal: Refusal,
+) -> Option<Opened> {
+    passage.refuse(refusal);
+    // The rest is not for the access log, which has its line now.
+    drop(passage);
+    let _ = timeout(FAREWELL_TIMEOUT, stream.shutdown()).await;
+    None
 }
 
 /// Returns what the logs call `protocol`.
@@ -180,7 +201,12 @@ async fn grant(
 
 /// Has the web server that `service` looks like go on with `client`, which has sent what was
 /// `read` so far, or closes the connection if there is none.
-fn hand_over(service: &ProxyService, stream: TlsStream<TcpStream>, read: BytesMut, client: Client) {
+pub(crate) fn hand_over(
+    service: &ProxyService,
+    client: Client,
+    stream: TlsStream<TcpStream>,
+    read: BytesMut,
+) {
     let Some(fallback) = &service.fallback else {
         return;
     };
@@ -188,14 +214,15 @@ fn hand_over(service: &ProxyService, stream: TlsStream<TcpStream>, read: BytesMu
     let version = tls.protocol_version().and_then(|version| version.as_str());
     let cipher = tls.negotiated_cipher_suite();
     let cipher = cipher.and_then(|cipher| cipher.suite().as_str());
-    let conn = Decrypted {
+    let conn = Unwrapped {
         peer: client.address,
+        proxy: client.proxy,
         local: client.local,
-        tls: TlsFacts {
+        tls: Some(TlsFacts {
             version: version.unwrap_or_default(),
             cipher: cipher.unwrap_or_default(),
             http2: tls.alpn_protocol() == Some(HTTP2),
-        },
+        }),
         stream: Box::new(Rewound::new(read.freeze(), stream)),
     };
     if !service.shared.handover.pass(fallback, conn) {
