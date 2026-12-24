@@ -47,11 +47,12 @@ export function formatBytes(bytes: number): string {
   return `${Number(value.toFixed(digits))} ${BYTES[unit]}`
 }
 
-/** Returns the smallest number of bytes at or above `bytes` that is a round one in its unit: 1, 2,
- * 5, 10, 20 and so on up to 500. */
+/** Returns the smallest number of bytes at or above `bytes` that is a round one in its unit, KiB at
+ * least, so that half of it is one that can be written as well: 1, 2, 5, 10, 20 and so on up to
+ * 500. */
 export function roundUpBytes(bytes: number): number {
   const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500]
-  for (let unit = 1; ; unit *= 1024) {
+  for (let unit = 1024; ; unit *= 1024) {
     const round = steps.find((step) => step * unit >= bytes)
     if (round !== undefined) {
       return round * unit
