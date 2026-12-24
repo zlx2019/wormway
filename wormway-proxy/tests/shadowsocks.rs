@@ -539,11 +539,17 @@ async fn keeps_to_the_settings() {
     let dir = tempfile::tempdir().expect("directory");
     let (echo, mirror) = (echo().await, mirror("127.0.0.1:0").await);
     let text = config(METHOD, "udp = false", "");
-    let server = start(&text, dir.path(), None).await;
-    let at = addr(&server, "ss").await;
-    let free = UdpSocket::bind(at).await;
-    assert!(free.is_ok(), "nobody else has the port");
-    drop(free);
+    let mut tries = 0;
+    let (server, at) = loop {
+        let server = start(&text, dir.path(), None).await;
+        let at = addr(&server, "ss").await;
+        if UdpSocket::bind(at).await.is_ok() {
+            break (server, at);
+        }
+        // Another test may have the port by chance.
+        tries += 1;
+        assert!(tries < 5, "the listener has the port over UDP too");
+    };
     let mut client = ask(at, password(METHOD, "alice"), ("site.test", echo.port())).await;
     assert_eq!(exchange(&mut client, b"hello", 5).await, b"hello");
     drop(client);
