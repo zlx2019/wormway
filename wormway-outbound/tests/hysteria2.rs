@@ -554,11 +554,18 @@ async fn waits_for_a_sign_of_the_server() {
     way.turn(None);
     let began = Instant::now();
     connect(&outbound).await.expect("nobody knows yet");
-    assert!(began.elapsed() < Duration::from_millis(200));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let waiting = tokio::spawn(async move { connect(&outbound).await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!waiting.is_finished());
+    // How soon somebody does depends on how fast the server has answered before.
+    let waiting = loop {
+        assert!(began.elapsed() < Duration::from_secs(2), "nobody waits");
+        let outbound = outbound.clone();
+        let mut waiting = tokio::spawn(async move { connect(&outbound).await });
+        let pause = Duration::from_millis(200);
+        match tokio::time::timeout(pause, &mut waiting).await {
+            Ok(connected) => drop(connected.expect("no panic").expect("connected")),
+            Err(_) => break waiting,
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     way.turn(Some(far.address));
     let connected = soon(waiting).await.expect("no panic");
     let mut connected = connected.expect("connected");

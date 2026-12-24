@@ -485,6 +485,11 @@ mod tests {
         // What has failed since the last look does not count for the next one.
         note(&group, 3, Some(200));
         assert_eq!(picked(&group).as_deref(), Some("b"));
+        group.members[0].outbound.recover();
+        note(&group, 0, Some(120));
+        note(&group, 3, Some(90));
+        group.members[1].outbound.fail();
+        assert_eq!(order(&group), "dabc", "wherever they are");
         for index in 0..4 {
             note(&group, index, None);
         }

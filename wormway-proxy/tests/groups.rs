@@ -10,7 +10,7 @@ mod log_file;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -42,8 +42,12 @@ struct Far {
 struct State {
     /// Whether nothing comes from it any longer.
     is_silent: AtomicBool,
+    /// Whether it closes every connection.
+    hangs_up: AtomicBool,
     /// Whether it takes connections only.
     refuses_datagrams: AtomicBool,
+    /// How often it was asked to pass datagrams on.
+    associations: AtomicUsize,
     /// How long it takes to connect, in milliseconds.
     delay: AtomicU64,
 }
@@ -60,6 +64,9 @@ impl State {
     async fn serve(&self, mut stream: TcpStream) -> io::Result<()> {
         let mut greeting = [0; 3];
         stream.read_exact(&mut greeting).await?;
+        if self.hangs_up.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         self.speak().await;
         stream.write_all(&[5, 0]).await?;
         let mut request = vec![0; 512];
@@ -69,6 +76,7 @@ impl State {
             stream.write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0]).await
         };
         if request[1] == 3 {
+            self.associations.fetch_add(1, Ordering::Relaxed);
             if self.refuses_datagrams.load(Ordering::Relaxed) {
                 return refuse(stream, 7).await;
             }
@@ -263,6 +271,50 @@ async fn takes_the_fastest_that_works() {
     assert!(field(&lines, "route").iter().all(|route| *route == "away"));
 }
 
+/// Members that have failed or were too late are left alone at once, long before the next look is
+/// due. Somebody looks at them soon after that, so that they are not left alone for longer than it
+/// takes.
+#[tokio::test]
+async fn remembers_who_has_failed() {
+    let fars = [Far::new(0).await, Far::new(0).await, Far::new(0).await];
+    let dir = tempfile::tempdir().expect("directory");
+    let names = ["one", "two", "three"].into_iter();
+    let members: Vec<_> = names
+        .zip(fars.iter().map(|far| Some(far.address)))
+        .collect();
+    let text = listener("first", &members).await;
+    let text = text.replace("interval = \"1s\"", "interval = \"1h\"");
+    let server = start(&text, dir.path(), None).await;
+    wait(&server, are_up).await;
+    let echo = echo().await;
+    let [one, two, _] = &fars;
+    one.state.hangs_up.store(true, Ordering::Relaxed);
+    let waited = visit(&server, echo).await;
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    let failed = "a connection has failed since the last look".to_owned();
+    let members = wait(&server, |_| true).await;
+    assert_eq!(members[0].state, MemberState::Down(failed.clone()));
+    assert!(members[1].is_picked);
+
+    two.silence(true);
+    let waited = visit(&server, echo).await;
+    assert!(waited >= Duration::from_secs(2), "{waited:?}");
+    let next = visit(&server, echo).await;
+    assert!(next < Duration::from_secs(1), "{next:?}");
+    let members = wait(&server, |_| true).await;
+    assert_eq!(members[1].state, MemberState::Down(failed));
+    assert!(members[2].is_picked);
+
+    one.state.hangs_up.store(false, Ordering::Relaxed);
+    two.silence(false);
+    let deadline = Instant::now() + LIMIT;
+    while !are_up(&server.groups()[0].members) {
+        assert!(Instant::now() < deadline);
+        visit(&server, echo).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A member that is not there costs nobody anything as long as there is another one. When there is
 /// none, the logs know about each of them.
 #[tokio::test]
@@ -369,14 +421,17 @@ async fn sends_datagrams_through_members_that_take_them() {
     let text = listener("first", &members).await;
     let server = start(&text, dir.path(), Some(file.log.clone())).await;
     let mirror = mirror("127.0.0.1:0").await;
-    let client = Client::open(addr(&server, "near").await).await;
-    client.ask(&written(mirror), mirror, b"hello").await;
-    drop(client);
+    for _ in 0..2 {
+        let client = Client::open(addr(&server, "near").await).await;
+        client.ask(&written(mirror), mirror, b"hello").await;
+    }
+    let asked = one.state.associations.load(Ordering::Relaxed);
+    assert_eq!(asked, 1, "it is known by now");
     // Connections are another matter.
     visit(&server, echo().await).await;
-    let lines = file.lines(2).await;
-    assert_eq!(field(&lines, "upstream"), ["two", "one"]);
-    assert_eq!(field(&lines, "status"), [200, 200]);
+    let lines = file.lines(3).await;
+    assert_eq!(field(&lines, "upstream"), ["two", "two", "one"]);
+    assert_eq!(field(&lines, "status"), [200, 200, 200]);
 }
 
 /// Datagrams leave a member that has fallen silent once somebody has noticed, although the client
@@ -394,6 +449,11 @@ async fn moves_datagrams_to_another_member() {
     let client = Client::open(addr(&server, "near").await).await;
     let to = written(mirror);
     let before = client.ask(&to, mirror, b"hello").await;
+    // The client is all that keeps the looks going, for several of them.
+    for _ in 0..25 {
+        assert_eq!(client.ask(&to, mirror, b"hello").await, before);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     one.silence(true);
     let deadline = Instant::now() + LIMIT;
     let answer = loop {

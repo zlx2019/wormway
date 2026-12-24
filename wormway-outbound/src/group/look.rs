@@ -344,7 +344,9 @@ mod tests {
             ("", "no answer in time"),
         ] {
             let site = Site::new(answer, None).await;
+            let began = Instant::now();
             let result = site.fetch(None).through(&straight()).await;
+            assert!(began.elapsed() < INTERVAL * 3, "{answer}");
             assert_eq!(
                 result.clone().err().unwrap_or_default(),
                 expected,
@@ -427,11 +429,13 @@ mod tests {
         group.look(false).await;
         assert!(matches!(state(), MemberState::Up(_)));
 
-        // Nobody looks for a group that is gone.
-        group.note_use();
-        drop(group);
-        let last = site.requests();
+        // Nobody looks for a group that is gone, or waits for it to be used.
         sleep(long).await;
-        assert!(site.requests() <= last + 1);
+        let last = site.requests();
+        let signals = Arc::downgrade(&group.watch.get().unwrap().0);
+        drop(group);
+        sleep(INTERVAL / 2).await;
+        assert!(signals.upgrade().is_none());
+        assert_eq!(site.requests(), last);
     }
 }
