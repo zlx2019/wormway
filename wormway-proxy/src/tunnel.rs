@@ -61,6 +61,10 @@ impl Tunnel {
         if matches!(end, End::Client(_)) {
             // What the client has sent is not all that it wanted to.
             self.upstream.break_off();
+            // A connection that carries several tunnels is closed for the same reason as they are.
+            if let Some(reason) = tally.end_reason() {
+                return Some(reason.into());
+            }
         }
         match end {
             End::Finished => None,

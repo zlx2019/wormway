@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use quinn::{RecvStream, SendStream};
+use quinn::{ConnectionError, ReadError, RecvStream, SendStream, WriteError};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
@@ -63,6 +63,31 @@ impl Stream {
     }
 }
 
+/// Returns `error` with why the connection is gone, if that is what it is about. One that the other
+/// side has closed looks like one over TCP: as a broken pipe.
+fn explain(error: io::Error) -> io::Error {
+    let inner = error.get_ref();
+    let lost = inner.and_then(|inner| {
+        let read = inner.downcast_ref().and_then(|error| match error {
+            ReadError::ConnectionLost(reason) => Some(reason),
+            _ => None,
+        });
+        let written = || match inner.downcast_ref()? {
+            WriteError::ConnectionLost(reason) => Some(reason),
+            _ => None,
+        };
+        read.or_else(written)
+    });
+    match lost {
+        Some(ConnectionError::ApplicationClosed(_) | ConnectionError::ConnectionClosed(_)) => {
+            io::ErrorKind::BrokenPipe.into()
+        }
+        Some(ConnectionError::LocallyClosed) => io::ErrorKind::ConnectionAborted.into(),
+        Some(reason) => reason.clone().into(),
+        None => error,
+    }
+}
+
 impl AsyncRead for Stream {
     /// Reads what the other side has sent.
     fn poll_read(
@@ -70,7 +95,7 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        AsyncRead::poll_read(Pin::new(&mut self.receive), cx, buffer)
+        AsyncRead::poll_read(Pin::new(&mut self.receive), cx, buffer).map_err(explain)
     }
 }
 
@@ -81,7 +106,7 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, bytes)
+        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, bytes).map_err(explain)
     }
 
     /// Nothing is held back.

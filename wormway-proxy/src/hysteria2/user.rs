@@ -26,6 +26,8 @@ use crate::tunnel::Tunnel;
 
 /// How long a client may take until it has said on a stream where it wants to go.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long what is open may take to notice that the connection is over.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Room for the first bytes of a stream, which mostly have some for the destination behind them.
 const ROOM: usize = 4096;
 
@@ -91,8 +93,8 @@ impl User {
         }
     }
 
-    /// Serves everything that comes in on the connection, which gets its bytes at `speed`, until the
-    /// client is gone, the consumer may not stay, or nothing is left once the listener drains.
+    /// Serves everything that comes in on the connection, which gets its bytes at `speed`, until
+    /// the client is gone, the consumer may not stay, or nothing is left once the listener drains.
     pub(super) async fn serve(mut self, speed: Arc<Speed>, shutdown: Shutdown) {
         let Ok(gone) = self.account.watch() else {
             return;
@@ -128,6 +130,12 @@ impl User {
             }
         }
         self.connection.close(NO_ERROR, b"");
+        // Whatever is open notices by itself, and the access log gets to know why it has ended.
+        let ended = async {
+            while streams.join_next().await.is_some() {}
+            while datagrams.join_next().await.is_some() {}
+        };
+        let _ = timeout(CLOSE_TIMEOUT, ended).await;
     }
 }
 

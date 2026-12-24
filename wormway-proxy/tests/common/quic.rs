@@ -10,7 +10,7 @@ use h3::client::SendRequest;
 use h3::error::StreamError;
 use http::{HeaderMap, Request, Response};
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Connection, ConnectionError, Endpoint};
+use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, TransportConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::rustls::{self, RootCertStore};
 use wormway_protocols::hysteria2::{self, Answer, SignIn, Welcome};
@@ -37,7 +37,25 @@ impl Visitor {
         roots: &RootCertStore,
         password: &str,
     ) -> Result<Self, ConnectionError> {
-        let (endpoint, connection) = dial(address, roots, password).await?;
+        Self::on(dial(address, roots, password).await?).await
+    }
+
+    /// Connects as somebody who counts as lost after a second of silence.
+    #[allow(dead_code, reason = "not every test loses clients")]
+    pub async fn connect_briefly(
+        address: SocketAddr,
+        roots: &RootCertStore,
+    ) -> Result<Self, ConnectionError> {
+        let mut config = client_config(roots);
+        let mut transport = TransportConfig::default();
+        let brief = Duration::from_secs(1).try_into().expect("a short time");
+        transport.max_idle_timeout(Some(brief));
+        config.transport_config(Arc::new(transport));
+        Self::on(dial_as(config, address, "").await?).await
+    }
+
+    /// Speaks HTTP/3 on `connection`.
+    async fn on((endpoint, connection): (Endpoint, Connection)) -> Result<Self, ConnectionError> {
         let carrier = h3_quinn::Connection::new(connection.clone());
         let mut builder = h3::client::builder();
         // One with every request here, which is too many for some tests.
@@ -144,13 +162,22 @@ pub async fn dial(
     roots: &RootCertStore,
     password: &str,
 ) -> Result<(Endpoint, Connection), ConnectionError> {
+    dial_as(client_config(roots), address, password).await
+}
+
+/// Does the work of [`dial`], with this `config`.
+async fn dial_as(
+    config: ClientConfig,
+    address: SocketAddr,
+    password: &str,
+) -> Result<(Endpoint, Connection), ConnectionError> {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
     let socket = Socket::new(socket).expect("socket");
     if !password.is_empty() {
         socket.hide(Some(Salamander::new(password.as_bytes())));
     }
     let endpoint = Arc::new(socket).endpoint().expect("endpoint");
-    let connecting = endpoint.connect_with(client_config(roots), address, "site.test");
+    let connecting = endpoint.connect_with(config, address, "site.test");
     let connecting = tokio::time::timeout(LIMIT, connecting.expect("connect"));
     let connection = connecting.await.expect("in time")?;
     Ok((endpoint, connection))

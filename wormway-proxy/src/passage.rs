@@ -342,14 +342,21 @@ impl Tally {
             .map(|session| session.account().name())
     }
 
-    /// Waits until it has to end, and returns why: somebody has asked for it, or the consumer may
-    /// not be connected any longer.
+    /// Waits until it has to end, and returns why.
     pub(crate) async fn ended(&self) -> &'static str {
         self.end.cancelled().await;
-        match &self.session {
-            Some(session) if session.is_over() => CONSUMER_GONE,
-            _ => CLOSED,
-        }
+        self.end_reason().unwrap_or(CLOSED)
+    }
+
+    /// Returns why it has to end, if it has to: somebody has asked for it, or the consumer may not
+    /// be connected any longer.
+    pub(crate) fn end_reason(&self) -> Option<&'static str> {
+        let is_over = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.is_over());
+        let reason = if is_over { CONSUMER_GONE } else { CLOSED };
+        self.end.is_cancelled().then_some(reason)
     }
 }
 

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
@@ -46,8 +46,8 @@ impl Sessions {
         }
     }
 
-    /// Hands datagrams to their sessions until the connection ends, or until there are no sessions
-    /// left once the listener drains.
+    /// Hands datagrams to their sessions until the connection ends and they with it, or until there
+    /// are none left once the listener drains.
     pub(super) async fn run(mut self) {
         let mut drains = pin!(drained(Some(self.shutdown.clone())));
         let mut is_draining = false;
@@ -55,7 +55,7 @@ impl Sessions {
             tokio::select! {
                 received = self.user.connection.read_datagram() => match received {
                     Ok(datagram) => self.sort(&datagram),
-                    Err(_) => return,
+                    Err(_) => break,
                 },
                 Some(ended) = self.open.join_next() => {
                     if let Ok(number) = ended {
@@ -68,6 +68,7 @@ impl Sessions {
                 return;
             }
         }
+        while self.open.join_next().await.is_some() {}
     }
 
     /// Hands `datagram` to its session, which starts if there is none yet.
@@ -109,12 +110,16 @@ impl Sessions {
         let opened = account.open_uncounted(&service.listener)?;
         let tally = Arc::new(Tally::new(service.clone(), Some(opened)));
         let idle = service.idle_timeout;
+        let ending = connection.clone();
         Ok(Association {
             caller: Box::new(Open {
                 connection: connection.clone(),
                 inbox: Reader::new(inbox),
                 batch: Batch::default(),
                 session: Session::new(number),
+                ended: Box::pin(async move {
+                    ending.closed().await;
+                }),
             }),
             datagrams: Datagrams::new(service.clone(), *client, PROTOCOL, tally)?,
             idle: idle.clamp(*SESSION_IDLE.start(), *SESSION_IDLE.end()),
@@ -123,8 +128,8 @@ impl Sessions {
     }
 }
 
-/// Takes the one of the session with this `number` out of `inboxes`, which has ended, unless there is
-/// another session with the same number by now.
+/// Takes the one of the session with this `number` out of `inboxes`, which has ended, unless there
+/// is another session with the same number by now.
 fn forget(inboxes: &mut HashMap<u32, Arc<Inbox<()>>>, number: u32) {
     let ended = inboxes.get(&number);
     if ended.is_some_and(|inbox| inbox.is_closed()) {
@@ -142,6 +147,8 @@ struct Open {
     batch: Batch<()>,
     /// Knows what they say.
     session: Session,
+    /// Is ready once the connection has ended.
+    ended: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 /// Where the payload of a client's datagram is.
@@ -153,7 +160,7 @@ enum Place {
 }
 
 impl Caller for Open {
-    /// Returns the next datagram that is whole and has a destination.
+    /// Returns the next datagram that is whole and has a destination, until the connection ends.
     fn poll_next<'a>(
         &'a mut self,
         cx: &mut Context<'_>,
@@ -161,7 +168,10 @@ impl Caller for Open {
     ) -> Poll<Option<Sent<'a>>> {
         let place = loop {
             let Some((start, datagram, ())) = self.batch.take_next() else {
-                ready!(self.inbox.poll_batch(cx, &mut self.batch));
+                if self.inbox.poll_batch(cx, &mut self.batch).is_pending() {
+                    ready!(self.ended.as_mut().poll(cx));
+                    return Poll::Ready(None);
+                }
                 continue;
             };
             let end = start + datagram.len();

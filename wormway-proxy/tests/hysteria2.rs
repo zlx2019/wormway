@@ -98,6 +98,15 @@ impl Place {
         client
     }
 
+    /// Connects as somebody who counts as lost after a second of silence, and signs in with
+    /// `credentials`.
+    async fn dial_briefly(&self, credentials: &str) -> Visitor {
+        let connecting = Visitor::connect_briefly(self.address, &self.roots);
+        let client = connecting.await.expect("connect");
+        client.sign_in(credentials, 0).await.expect("signed in");
+        client
+    }
+
     /// Returns how many connections are open.
     fn connections(&self) -> usize {
         let everything = ConnectionFilter::default();
@@ -309,7 +318,70 @@ async fn goes_by_the_consumers() {
     let turned_off = "password = \"alice\"\nenabled = false";
     place.change("password = \"alice\"", turned_off).await;
     assert_eq!(code(&alice).await, 0x100);
+    let lines = place.file.lines(4).await;
+    let of_alice = lines.iter().filter(|line| line["consumer"] == "alice");
+    let errors: Vec<_> = of_alice.map(|line| &line["error"]).collect();
+    let (left, gone) = (
+        "client: stream reset by peer: error 0",
+        "the consumer may not be connected any longer",
+    );
+    assert_eq!(errors, [left, gone]);
     assert_eq!(place.connect().await.sign_in("alice", 0).await, Err(404));
+}
+
+/// Whoever is turned off loses everything that is open for that reason, however much that is,
+/// and not because the connection that carries it has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turns_consumers_away() {
+    const MANY: usize = 200;
+    let echo = echo().await.to_string();
+    let mut place = Place::new("", "").await;
+    let alice = place.sign_in("alice").await;
+    let mut open = Vec::new();
+    for _ in 0..MANY {
+        let (answer, stream) = alice.ask(&echo, b"").await;
+        assert_eq!(answer, Answer::Connected);
+        open.push(stream);
+    }
+    let turned_off = "password = \"alice\"\nenabled = false";
+    place.change("password = \"alice\"", turned_off).await;
+    assert_eq!(code(&alice).await, 0x100);
+    for line in place.file.lines(MANY).await {
+        let gone = "the consumer may not be connected any longer";
+        assert_eq!(line["error"], gone);
+    }
+}
+
+/// The log tells whether a client has left by itself or got lost, whatever it still had open.
+#[tokio::test]
+async fn tells_how_clients_leave() {
+    let echo = echo().await.to_string();
+    let mirror = mirror("127.0.0.1:0").await;
+    let place = Place::new("", "").await;
+    let (alice, bob) = (
+        place.sign_in("alice").await,
+        place.dial_briefly("bob").await,
+    );
+    let mut open = Vec::new();
+    for client in [&alice, &bob] {
+        let (_, stream) = client.ask(&echo, b"").await;
+        let mut datagrams = Sender::new(client);
+        datagrams
+            .ask(1, &mirror.to_string(), mirror, b"hello")
+            .await;
+        open.push(stream);
+    }
+    alice.connection.close(0_u32.into(), b"");
+    let lines = place.file.lines(4).await;
+    let error = |consumer: &str, method: &str| {
+        let mut lines = lines.iter();
+        let line = lines.find(|line| line["consumer"] == consumer && line["method"] == method);
+        line.expect("a line")["error"].clone()
+    };
+    assert_eq!(error("alice", "CONNECT"), Value::Null);
+    assert_eq!(error("alice", "UDP"), Value::Null);
+    assert_eq!(error("bob", "CONNECT"), "client: timed out");
+    assert_eq!(error("bob", "UDP"), Value::Null);
 }
 
 /// The datagrams of a client.
@@ -408,7 +480,10 @@ async fn passes_datagrams_on() {
     for line in &lines {
         let told = (&line["protocol"], &line["method"], &line["status"]);
         assert_eq!(told, (&"Hysteria2".into(), &"UDP".into(), &200.into()));
-        assert_eq!(line["consumer"], "alice");
+        assert_eq!(
+            (&line["consumer"], &line["error"]),
+            (&"alice".into(), &Value::Null)
+        );
     }
     let count = |uri: &str| lines.iter().filter(|line| line["uri"] == uri).count();
     assert_eq!((count(&named), count(&two.to_string())), (1, 1));
