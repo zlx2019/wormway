@@ -1,6 +1,7 @@
 //! Two endpoints of quinn with a line in between that is as fast, as long and as bad as a test
 //! wants it to be. The clock of tokio stands still while there is something to do, so that a
-//! minute takes no longer than the work does.
+//! minute takes no longer than the work does. Whatever is random follows from the seed of
+//! `fastrand`: a test that sets it measures the same every time.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -65,6 +66,9 @@ struct Way {
     packets: VecDeque<(Instant, Vec<u8>)>,
     /// What has become of the others.
     counts: Counts,
+    /// Decides what gets lost. The other way has its own, so that what is sent there makes no
+    /// difference.
+    random: fastrand::Rng,
     /// Waits for the next one.
     timer: Pin<Box<Sleep>>,
     /// Wakes who waits for something to be sent.
@@ -81,6 +85,7 @@ impl Way {
             began: Instant::now(),
             packets: VecDeque::new(),
             counts: Counts::default(),
+            random: fastrand::Rng::new(),
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
             waker: None,
         }
@@ -96,7 +101,7 @@ impl Way {
             return;
         }
         self.busy = begins + Duration::from_secs_f64(length / self.line.speed);
-        if fastrand::f64() < self.line.loss || !self.is_allowed(now, length) {
+        if self.random.f64() < self.line.loss || !self.is_allowed(now, length) {
             self.counts.lost += packet.len() as u64;
             return;
         }
@@ -276,7 +281,9 @@ impl Pair {
                 out: out.clone(),
                 back: back.clone(),
             });
-            let (settings, runtime) = (EndpointConfig::default(), Arc::new(TokioRuntime));
+            let (mut settings, runtime) = (EndpointConfig::default(), Arc::new(TokioRuntime));
+            // Quinn skips packet numbers at random, which is enough to change what is measured.
+            settings.rng_seed(Some(std::array::from_fn(|_| fastrand::u8(..))));
             Endpoint::new_with_abstract_socket(settings, config, end, runtime).expect("endpoint")
         };
         let accepting = endpoint(far, near, &down, &up, Some(accepts.clone()));

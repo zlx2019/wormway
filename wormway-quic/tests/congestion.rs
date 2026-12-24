@@ -151,8 +151,9 @@ async fn copes_with_answers_that_come_together() {
         pair.measure(&mut stream, 5 * SECOND).await.unwrap();
         let measured = pair.measure(&mut stream, 8 * SECOND).await.unwrap();
         let measured = measured.of(down.speed);
+        // With other seeds it is as little as 0.83 for 5 ms, and 0.86 for 30 ms.
         assert!(
-            measured.speed > 0.85 && measured.loss < 0.02,
+            measured.speed > 0.8 && measured.loss < 0.02,
             "{rtt} ms, {together:?}: {measured:?}"
         );
     }
@@ -214,7 +215,8 @@ async fn shares_lines() {
             if counts {
                 assert!(one.speed.min(two.speed) > least, "{name}: {one:?} {two:?}");
                 assert!(one.speed + two.speed > 0.9, "{name}: {one:?} {two:?}");
-                assert!(one.loss < 0.03, "{name}: {one:?}");
+                // With other seeds it is as much as 0.04 if both are ours.
+                assert!(one.loss < 0.05, "{name}: {one:?}");
             }
         }
     }
