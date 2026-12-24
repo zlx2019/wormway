@@ -3,6 +3,7 @@
 mod outbounds;
 mod passed_on;
 mod proxies;
+mod shares;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -288,6 +289,7 @@ fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
         }
         passed_on::check_listener(name, listener, issues);
         proxies::check_listener(config, name, listener, issues);
+        shares::check_listener(name, listener, issues);
         let Some(tls) = &listener.tls else { continue };
         if listener.http.h2c() {
             issues.push(Issue::new(
@@ -535,16 +537,17 @@ fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Is
         route.redirect.is_some(),
         route.respond.is_some(),
         route.files.is_some(),
+        route.subscription.is_some(),
     ];
     match actions.into_iter().filter(|set| *set).count() {
         0 => issues.push(Issue::new(
             format!("routes.{name}"),
-            "set one of upstream, split, redirect, respond and files",
+            "set one of upstream, split, redirect, respond, files and subscription",
         )),
         1 => {}
         _ => issues.push(Issue::new(
             format!("routes.{name}"),
-            "set only one of upstream, split, redirect, respond and files",
+            "set only one of upstream, split, redirect, respond, files and subscription",
         )),
     }
     if let Some(upstream) = &route.upstream
@@ -604,6 +607,7 @@ fn check_action(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Is
     if let Some(files) = &route.files {
         check_files(name, files, issues);
     }
+    shares::check_subscription(config, name, route, issues);
 }
 
 /// The files of a route come from a directory, with index files that are plain file names, and
@@ -1434,7 +1438,7 @@ mod tests {
         );
         assert_eq!(
             issues[0].message,
-            "set only one of upstream, split, redirect, respond and files"
+            "set only one of upstream, split, redirect, respond, files and subscription"
         );
         assert!(
             issues[8]
@@ -1445,7 +1449,7 @@ mod tests {
         );
         assert_eq!(
             issues[10].message,
-            "set one of upstream, split, redirect, respond and files"
+            "set one of upstream, split, redirect, respond, files and subscription"
         );
     }
 

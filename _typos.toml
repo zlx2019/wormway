@@ -31,3 +31,5 @@ flate = "flate"
 wrk = "wrk"
 # Pingora's Error::esource, the source of an error
 esource = "esource"
+# Parameter of links to Hysteria 2: the ports that clients change between
+mport = "mport"

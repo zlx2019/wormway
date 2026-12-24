@@ -33,6 +33,7 @@ wormway-core.workspace = true
 wormway-dns.workspace = true
 wormway-outbound.workspace = true
 wormway-runtime.workspace = true
+wormway-share.workspace = true
 wormway-tls.workspace = true
 
 [dev-dependencies]

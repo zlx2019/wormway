@@ -22,6 +22,7 @@ use wormway_gateway::Gateway;
 use wormway_outbound::Outbounds;
 use wormway_proxy::Proxy;
 use wormway_runtime::{AccessLog, ApplyError, Server, Services, Snapshot};
+use wormway_share::Shares;
 use wormway_tls::Certificates;
 
 use crate::acme::AcmeStore;
@@ -133,10 +134,10 @@ fn data_plane(threads: usize) -> std::io::Result<Runtime> {
 
 /// Service factories and engines of the protocols built into this binary, with the static settings
 /// of `config`: the certificates, ACME, which keeps its accounts and certificates in `store`, the
-/// consumers, whose usage is kept there as well, the outbounds, and the proxies and the gateway,
-/// which send connections through them and write to `access_log` if set. `threads` is the number
-/// of data-plane workers; relative paths are resolved against `config_dir`. Returns ACME and the
-/// accounts of the consumers as well, to run them.
+/// consumers, whose usage is kept there as well, what tells them how to get in, the outbounds, and
+/// the proxies and the gateway, which send connections through them and write to `access_log` if
+/// set. `threads` is the number of data-plane workers; relative paths are resolved against
+/// `config_dir`. Returns ACME and the accounts of the consumers as well, to run them.
 fn services(
     threads: usize,
     config: &Config,
@@ -152,6 +153,8 @@ fn services(
     acme.register(&mut services);
     let accounts = Accounts::with_store(config_dir, UsageDatabase(store));
     accounts.register(&mut services);
+    let shares = Shares::new(accounts.clone(), certificates.clone());
+    shares.register(&mut services);
     let resolver = Resolver::new(config.dns.clone());
     let outbounds = Outbounds::new(resolver.clone(), certificates.clone());
     outbounds.register(&mut services);
@@ -161,7 +164,7 @@ fn services(
         resolver,
         outbounds.clone(),
     );
-    let mut gateway = Gateway::new(threads, certificates, accounts.clone(), outbounds)
+    let mut gateway = Gateway::new(threads, certificates, accounts.clone(), shares, outbounds)
         .with_upstream_keepalive_pool_size(config.server.upstream_keepalive_pool_size);
     if let Some(access_log) = access_log {
         proxy = proxy.with_access_log(access_log.clone());

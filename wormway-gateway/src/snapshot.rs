@@ -10,6 +10,7 @@ use wormway_core::config::{Config, HealthCheckKind, Issue, Name, Route, Rule, Up
 use wormway_core::routing::{Request, Router};
 use wormway_outbound::Outbounds;
 use wormway_runtime::{BoxFuture, Engine, HealthReport, Staged, UpstreamReport};
+use wormway_share::{Shares, Subscription};
 use wormway_tls::Certificates;
 
 use crate::auth::Consumers;
@@ -45,14 +46,17 @@ pub(crate) struct GatewaySnapshot {
     pub(crate) all: Arc<Window>,
     /// The accounts of the consumers, the same for every next snapshot.
     accounts: Accounts,
+    /// What tells them how to use the proxies, the same as well.
+    shares: Shares,
 }
 
 impl GatewaySnapshot {
     /// Creates a snapshot without routes and upstreams, whose next ones let the consumers of
-    /// `accounts` in.
-    pub(crate) fn new(accounts: Accounts) -> Self {
+    /// `accounts` in, and have `shares` tell them how to use the proxies.
+    pub(crate) fn new(accounts: Accounts, shares: Shares) -> Self {
         Self {
             accounts,
+            shares,
             ..Self::default()
         }
     }
@@ -176,6 +180,7 @@ impl GatewaySnapshot {
             upstreams: &upstreams,
             consumers: &consumers,
             fetcher: prober.fetcher(),
+            shares: &self.shares,
         };
         let mut routes = Vec::new();
         for (name, route) in &config.routes {
@@ -196,9 +201,22 @@ impl GatewaySnapshot {
                     continue;
                 }
             };
+            let subscription = match &route.subscription {
+                Some(settings) => {
+                    match Subscription::load(name, settings, certificates.base()).await {
+                        Ok(subscription) => Some(subscription),
+                        Err(problems) => {
+                            issues.extend(problems);
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
             let loaded = Loaded {
                 files,
                 error_pages: route_pages.remove(name).unwrap_or_default(),
+                subscription,
             };
             let running = self.routes.get(name).map(|running| &**running);
             let listeners: Vec<&Name> = config
@@ -239,6 +257,7 @@ impl GatewaySnapshot {
             upstreams,
             all: self.all.clone(),
             accounts: self.accounts.clone(),
+            shares: self.shares.clone(),
         })
     }
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-control", "wormway-dns", "wormway-gateway", "wormway-outbound", "wormway-protocols", "wormway-proxy", "wormway-quic", "wormway-tls", "wormway-acme", "wormway-testing", "apps/*", "benches/load"]
+members = ["wormway-core", "wormway-runtime", "wormway-accounts", "wormway-share", "wormway-control", "wormway-dns", "wormway-gateway", "wormway-outbound", "wormway-protocols", "wormway-proxy", "wormway-quic", "wormway-tls", "wormway-acme", "wormway-testing", "apps/*", "benches/load"]
 
 [workspace.package]
 version = "0.0.0"
@@ -24,6 +24,7 @@ wormway-protocols = { path = "wormway-protocols" }
 wormway-proxy = { path = "wormway-proxy" }
 wormway-quic = { path = "wormway-quic" }
 wormway-runtime = { path = "wormway-runtime" }
+wormway-share = { path = "wormway-share" }
 wormway-testing = { path = "wormway-testing" }
 wormway-tls = { path = "wormway-tls" }
 

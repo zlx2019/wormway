@@ -201,6 +201,11 @@ impl Account {
         Ok(())
     }
 
+    /// Returns when the consumer may come in no longer, if that is known.
+    pub fn expires_at(&self) -> Option<SystemTime> {
+        self.settings.load().expires_at
+    }
+
     /// Returns what counts the traffic of the consumer on `listener`.
     pub fn counter(self: &Arc<Self>, listener: &Name) -> Counter {
         let known = self.usages.load().get(listener).cloned();
@@ -277,7 +282,7 @@ impl Account {
     }
 
     /// Reports how the consumer is doing at `now`.
-    pub(crate) fn report(&self, now: SystemTime) -> ConsumerReport {
+    pub fn report(&self, now: SystemTime) -> ConsumerReport {
         let quota = self.settings.load().quota;
         let since = self.since();
         ConsumerReport {

@@ -16,13 +16,16 @@ use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tower::ServiceExt;
 use wormway_control::{Admin, AdminToken, Metrics, Store, UsageRecord};
-use wormway_core::config::{Config, HealthCheckKind, Listener, Name, Protocol, Transport};
+use wormway_core::config::{
+    Config, HealthCheckKind, Listener, Name, Protocol, PublicHost, Transport,
+};
 use wormway_runtime::{
     AccountsReport, AcmeCertificateReport, AcmeReport, BoxError, BoxFuture, CertificateReport,
     Connection, ConsumerReport, ConsumerState, Counted, Direction, Endpoint, GroupReport,
-    GroupsReport, HealthReport, MemberReport, MemberState, OpenConnection, PeriodReport,
-    SeriesReport, Server, Service, ServiceFactory, Services, Shutdown, StatsReport, TargetReport,
-    TargetState, TlsReport, TrafficReport, UpstreamReport, Way,
+    GroupsReport, HealthReport, LinkReport, MemberReport, MemberState, OpenConnection,
+    PeriodReport, QrCode, SeriesReport, Server, Service, ServiceFactory, Services, ShareReport,
+    SharesReport, Shutdown, StatsReport, SubscriptionReport, TargetReport, TargetState, TlsReport,
+    TrafficReport, UpstreamReport, Way,
 };
 
 /// Token of the Admin API in these tests.
@@ -304,6 +307,35 @@ impl StatsReport for Traffic {
     }
 }
 
+/// Tells what consumers need to get in, at the host that is asked for. Nobody is called `nobody`.
+struct Shares;
+
+impl SharesReport for Shares {
+    /// Returns a subscription and a link that is too long for a code.
+    fn share(&self, name: &Name, host: Option<&PublicHost>) -> Option<ShareReport> {
+        let at = host.map(PublicHost::in_url).unwrap_or_default();
+        let report = ShareReport {
+            host: host.cloned(),
+            subscriptions: vec![SubscriptionReport {
+                route: "sub".parse().expect("name"),
+                url: format!("https://{at}/sub/{name}"),
+                code: Some(QrCode {
+                    size: 29,
+                    path: "M4 4h7v1h-7z".to_owned(),
+                }),
+            }],
+            links: vec![LinkReport {
+                listener: "tunnel".parse().expect("name"),
+                protocol: Protocol::Hysteria2,
+                name: "Far away".to_owned(),
+                url: format!("hysteria2://{name}@{at}:443/"),
+                code: None,
+            }],
+        };
+        (name.as_str() != "nobody").then_some(report)
+    }
+}
+
 /// A server and its Admin API on a fresh database.
 struct Harness {
     /// Routes of the Admin API.
@@ -346,6 +378,7 @@ impl Harness {
         };
         services.set_accounts_report(consumers.clone());
         services.set_stats_report(Traffic);
+        services.set_shares_report(Shares);
         let text = format!("version = 1\n[config]\nsource = \"{source}\"\n");
         let mut config = Config::from_toml(&text).expect("configuration");
         if let Some((_, dynamic)) = store.latest_version().await.expect("latest version") {
@@ -466,6 +499,7 @@ async fn requires_the_token() {
         ("/api/v1/stats", None),
         ("/api/v1/status/certificates", None),
         ("/api/v1/status/outbounds", None),
+        ("/api/v1/consumers/alice/links", None),
         ("/api/v1/routes", None),
         ("/api/v1/routes/web", None),
     ] {
@@ -1400,6 +1434,54 @@ async fn reports_consumers_and_resets_their_quotas() {
         assert_eq!((answer, &body["error"]["code"]), (status, &code), "{name}");
     }
     assert_eq!(*harness.consumers.resets.lock().expect("resets"), ["dave"]);
+}
+
+/// What a consumer needs to get in comes with codes for phones, for the host that is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hands_out_links() {
+    let harness = Harness::start("db").await;
+    let links = |name: &str, query: &str| format!("/api/v1/consumers/{name}/links{query}");
+    let uri = links("alice", "?host=%5B2001:db8::1%5D");
+    let (status, headers, body) = harness.call("GET", &uri, None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let expected = json!({
+        "host": "2001:db8::1",
+        "subscriptions": [{
+            "route": "sub", "url": "https://[2001:db8::1]/sub/alice",
+            "code": { "size": 29, "path": "M4 4h7v1h-7z" },
+        }],
+        "links": [{
+            "listener": "tunnel", "protocol": "hysteria2", "name": "Far away",
+            "url": "hysteria2://alice@[2001:db8::1]:443/", "code": null,
+        }],
+    });
+    assert_eq!(body, expected);
+    let (status, body) = harness.get(&links("alice", "")).await;
+    assert_eq!((status, &body["host"]), (StatusCode::OK, &Value::Null));
+
+    for (uri, status, code) in [
+        (links("nobody", ""), StatusCode::NOT_FOUND, "not_found"),
+        (
+            links("not%20a%20name", ""),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            links("alice", "?host=example.com:443"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            links("alice", "?hots=example.com"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+    ] {
+        let (answer, body) = harness.get(&uri).await;
+        assert_eq!(answer, status, "{uri}: {body}");
+        assert_eq!(body["error"]["code"], code, "{uri}");
+    }
 }
 
 /// Usage is saved before it is read, and comes added up by what the request asks for.

@@ -14,12 +14,13 @@ import { Link, useNavigate, useParams } from "react-router"
 import { DraftProvider } from "@/components/draft"
 import { EntityList, useReadOnly } from "@/components/entity"
 import { ErrorAlert } from "@/components/error-alert"
+import { ConsumerLinks } from "@/components/links"
 import { PageHeader } from "@/components/page-header"
 import {
   CopyButton,
-  KnownPassword,
   type NewPassword,
   PasswordFields,
+  SecretText,
 } from "@/components/password"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import {
@@ -355,7 +356,9 @@ function Consumer({ name }: { name: string }) {
         {known !== undefined && (
           <CardContent>
             {typeof known === "string" ? (
-              <KnownPassword text={known} />
+              <div className="max-w-md">
+                <SecretText label={t("consumers.password")} text={known} />
+              </div>
             ) : (
               // It is somewhere else, and only Wormway reads it.
               <code className="text-xs">{JSON.stringify(known)}</code>
@@ -363,6 +366,7 @@ function Consumer({ name }: { name: string }) {
           </CardContent>
         )}
       </Card>
+      <ConsumerLinks name={name} consumer={consumer} />
       <Card className="mb-6">
         <CardHeader>
           <CardTitle>{t("consumers.apiKeys")}</CardTitle>

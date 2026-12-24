@@ -6,14 +6,15 @@
 //! of these protocols, of which that of `http` gives every listener its own Pingora proxy, an
 //! engine that compiles the routes and upstreams of each configuration into a snapshot shared by
 //! all listeners, the report of the health of the upstreams, and the report of the traffic of the
-//! last minute, by route and by upstream. Every request takes the snapshot in effect when it
-//! starts and keeps it until it ends; a connection that is passed on keeps its route and its
-//! upstream. Upstreams may be reached through the [`Outbounds`]. Listeners with TLS present the certificates of [`Certificates`], and HTTP listeners
-//! agree on HTTP/2 or HTTP/1.1 during the handshake; routes with authentication let the
-//! consumers of [`Accounts`] in. With an [`AccessLog`], every request and
-//! every connection that is passed on gets a line in it. They and their attempts at targets are
-//! counted in the metrics of the process-wide recorder of the `metrics` crate. Pingora types do
-//! not appear in the public API.
+//! last minute, by route and by upstream. Every request takes the snapshot in effect when it starts
+//! and keeps it until it ends; a connection that is passed on keeps its route and its upstream.
+//! Upstreams may be reached through the [`Outbounds`]. Listeners with TLS present the certificates
+//! of [`Certificates`], and HTTP listeners agree on HTTP/2 or HTTP/1.1 during the handshake; routes
+//! with authentication let the consumers of [`Accounts`] in, and routes with a subscription have
+//! [`Shares`] tell them how to use the proxies. With an [`AccessLog`], every request and every
+//! connection that is passed on gets a line in it. They and their attempts at targets are counted
+//! in the metrics of the process-wide recorder of the `metrics` crate. Pingora types do not appear
+//! in the public API.
 
 mod auth;
 mod changes;
@@ -35,6 +36,7 @@ mod request;
 mod route;
 mod snapshot;
 mod stats;
+mod subscription;
 mod telemetry;
 mod template;
 mod upstream;
@@ -49,6 +51,7 @@ use wormway_accounts::Accounts;
 use wormway_core::config::Protocol;
 use wormway_outbound::Outbounds;
 use wormway_runtime::{AccessLog, Services};
+use wormway_share::Shares;
 use wormway_tls::Certificates;
 
 use crate::l4::{Recorders, TcpListeners, UdpListeners};
@@ -74,13 +77,14 @@ pub struct Gateway {
 impl Gateway {
     /// Creates a gateway for a data plane with `threads` worker threads, whose listeners with
     /// TLS present `certificates` and whose routes with authentication let the consumers of
-    /// `accounts` in. Upstreams are reached through `outbounds`, whose engine has to be there
-    /// before that of the gateway. The number of threads sizes the pools of idle upstream
-    /// connections.
+    /// `accounts` in, while those with a subscription tell what `shares` knows. Upstreams are
+    /// reached through `outbounds`. The engines of all of them have to be there before that of the
+    /// gateway. The number of threads sizes the pools of idle upstream connections.
     pub fn new(
         threads: usize,
         certificates: Certificates,
         accounts: Accounts,
+        shares: Shares,
         outbounds: Outbounds,
     ) -> Self {
         let conf = ServerConf {
@@ -90,6 +94,7 @@ impl Gateway {
         Self {
             snapshot: Arc::new(ArcSwap::from_pointee(GatewaySnapshot::new(
                 accounts.clone(),
+                shares,
             ))),
             conf,
             certificates,
@@ -114,11 +119,11 @@ impl Gateway {
         self
     }
 
-    /// Registers the gateway with `services`: the service factories of its protocols, the engine
-    /// of its routes and upstreams, and the reports of the health of the upstreams and of the
-    /// traffic. The engines of the certificates, of the accounts and of the outbounds are
-    /// registered on their own, see [`Certificates::register`], [`Accounts::register`] and
-    /// [`Outbounds::register`].
+    /// Registers the gateway with `services`: the service factories of its protocols, the engine of
+    /// its routes and upstreams, and the reports of the health of the upstreams and of the traffic.
+    /// The engines of the certificates, of the accounts, of the shares and of the outbounds are
+    /// registered on their own, see [`Certificates::register`], [`Accounts::register`],
+    /// [`Shares::register`] and [`Outbounds::register`].
     pub fn register(self, services: &mut Services) {
         let routing = Routing::new(
             self.snapshot.clone(),

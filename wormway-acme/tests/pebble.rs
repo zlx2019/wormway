@@ -18,6 +18,7 @@ use wormway_dns::Resolver;
 use wormway_gateway::Gateway;
 use wormway_outbound::Outbounds;
 use wormway_runtime::{Server, Services};
+use wormway_share::Shares;
 use wormway_tls::Certificates;
 
 use crate::common::Memory;
@@ -82,7 +83,8 @@ async fn issues_certificates_through_pebble() {
     let resolver = Resolver::new(config.dns.clone());
     let outbounds = Outbounds::new(resolver, certificates.clone());
     outbounds.register(&mut services);
-    Gateway::new(2, certificates.clone(), accounts, outbounds).register(&mut services);
+    let shares = Shares::new(accounts.clone(), certificates.clone());
+    Gateway::new(2, certificates.clone(), accounts, shares, outbounds).register(&mut services);
     let _server = Server::start(Handle::current(), services, config)
         .await
         .expect("server");

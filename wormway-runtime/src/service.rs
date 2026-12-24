@@ -19,6 +19,7 @@ use crate::groups::GroupsReport;
 use crate::handover::{Decrypted, Handover};
 use crate::health::HealthReport;
 use crate::quic::{Newcomer, QuicSettings};
+use crate::shares::SharesReport;
 use crate::stats::StatsReport;
 use crate::tls::{AcmeReport, TlsReport};
 
@@ -114,7 +115,8 @@ pub trait ServiceFactory: Send + Sync + 'static {
 
 /// Service factories by protocol, the engines that build their shared state, and the reports
 /// of the health of the upstreams, of the groups of outbounds, of the certificates, of ACME, of the
-/// consumers and of the traffic. A listener whose protocol has no factory is rejected.
+/// consumers, of what they need to get in and of the traffic. A listener whose protocol has no
+/// factory is rejected.
 #[derive(Default)]
 pub struct Services {
     /// The factory of each available protocol.
@@ -131,6 +133,8 @@ pub struct Services {
     acme: Option<Arc<dyn AcmeReport>>,
     /// Reports the consumers and resets their quotas on request, if they have accounts.
     accounts: Option<Arc<dyn AccountsReport>>,
+    /// Tells what consumers need to get in, if there are links to the listeners.
+    shares: Option<Arc<dyn SharesReport>>,
     /// Reports the traffic of the last minute, if a service counts it.
     stats: Option<Arc<dyn StatsReport>>,
     /// The connections that services pass on.
@@ -180,6 +184,11 @@ impl Services {
         self.accounts = Some(Arc::new(report));
     }
 
+    /// Sets what tells consumers how to get in, replacing any previous one.
+    pub fn set_shares_report(&mut self, report: impl SharesReport) {
+        self.shares = Some(Arc::new(report));
+    }
+
     /// Sets the report of the traffic of the last minute, replacing any previous one.
     pub fn set_stats_report(&mut self, report: impl StatsReport) {
         self.stats = Some(Arc::new(report));
@@ -223,6 +232,11 @@ impl Services {
     /// Returns the report of the consumers, if any.
     pub(crate) fn accounts_report(&self) -> Option<&Arc<dyn AccountsReport>> {
         self.accounts.as_ref()
+    }
+
+    /// Returns what tells consumers how to get in, if any.
+    pub(crate) fn shares_report(&self) -> Option<&Arc<dyn SharesReport>> {
+        self.shares.as_ref()
     }
 
     /// Returns the report of the traffic of the last minute, if any.

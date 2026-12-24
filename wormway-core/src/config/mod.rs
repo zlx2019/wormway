@@ -28,11 +28,13 @@ mod log_line;
 mod name;
 mod outbound;
 mod proxy;
+mod public;
 mod route;
 mod secret;
 mod settings;
 mod shadowsocks;
 mod size;
+mod subscription;
 mod template;
 mod time_format;
 mod timestamp;
@@ -74,6 +76,7 @@ pub use proxy::{
     DomainName, DomainPattern, InvalidDomainName, InvalidPortRange, PortRange, ProxySettings, Rule,
     RuleMatch, Transport,
 };
+pub use public::{InvalidPublicAddress, InvalidPublicHost, PublicAddress, PublicHost};
 pub use route::{
     HostPattern, InvalidHostPattern, InvalidRegex, PathPattern, ProxyProtocol, Route, RouteMatch,
     TextRegex, ValueCondition,
@@ -85,6 +88,7 @@ pub use settings::{
 };
 pub use shadowsocks::{ShadowsocksMethod, ShadowsocksSettings};
 pub use size::{ByteSize, ParseByteSizeError};
+pub use subscription::Subscription;
 pub use template::{CertField, Part, Placeholder, Template, UnknownPlaceholder};
 pub use time_format::{InvalidTimeFormat, TimeFormat};
 pub use timestamp::{InvalidTimestamp, Timestamp};

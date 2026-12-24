@@ -1,5 +1,5 @@
 import { CopyIcon, DicesIcon, EyeIcon, EyeOffIcon } from "lucide-react"
-import { useId, useState } from "react"
+import { type ReactNode, useId, useState } from "react"
 import { useTranslation } from "react-i18next"
 
 import { Button } from "@/components/ui/button"
@@ -151,23 +151,32 @@ export function PasswordFields({
   )
 }
 
-/** Shows a password that the configuration holds, once somebody asks to see it. */
-export function KnownPassword({ text }: { text: string }) {
-  const { t } = useTranslation()
+/** Shows the secret `text`, such as a password that the configuration holds, once somebody asks to
+ * see it. More buttons can follow. */
+export function SecretText({
+  label,
+  text,
+  children,
+}: {
+  label: string
+  text: string
+  children?: ReactNode
+}) {
   const [shown, setShown] = useState(false)
   return (
-    <div className="flex max-w-md gap-2">
+    <div className="flex gap-2">
       <Input
         readOnly
         type={shown ? "text" : "password"}
         // Not one to sign in with here.
         autoComplete="off"
         className="font-mono text-xs"
-        aria-label={t("consumers.password")}
+        aria-label={label}
         value={text}
         onFocus={(event) => event.target.select()}
       />
       <Reveal shown={shown} onChange={setShown} />
+      {children}
       <CopyButton text={text} />
     </div>
   )

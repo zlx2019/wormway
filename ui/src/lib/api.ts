@@ -187,6 +187,30 @@ export interface ConsumerStatus {
   until: string | null
 }
 
+/** A QR code as a drawing: how many units it is wide and high, border included, and its dark parts
+ * as the path of an SVG image. */
+export interface Code {
+  size: number
+  path: string
+}
+
+/** Answer of `GET /api/v1/consumers/{name}/links`: what the apps of a consumer need. The addresses
+ * are as secret as its password. */
+export interface ConsumerLinks {
+  /** The host that leads to the listeners without a public address; null if nobody knows any. */
+  host: string | null
+  /** Where the apps fetch everything, for each route with a subscription. */
+  subscriptions: { route: string; url: string; code: Code | null }[]
+  /** The links to the listeners that the consumer may use. */
+  links: {
+    listener: string
+    protocol: string
+    name: string
+    url: string
+    code: Code | null
+  }[]
+}
+
 /** What usage is added up by. */
 export type UsageGroup = "hour" | "day" | "month" | "consumer" | "listener"
 
@@ -436,6 +460,11 @@ export const api = {
   /** Has what consumer `name` has used no longer count towards its quota. */
   resetQuota: (name: string) =>
     request<null>(`/consumers/${name}/reset-quota`, { method: "POST" }),
+
+  /** What the apps of consumer `name` need, with `host` for the listeners whose settings do not tell
+   * where clients reach them. */
+  links: (name: string, host?: string) =>
+    request<ConsumerLinks>(`/consumers/${name}/links${query({ host })}`),
 
   /** What was used since `since`, added up by `group`. Days and months start as many seconds
    * before those in UTC as `offset` says. */

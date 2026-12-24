@@ -13,6 +13,7 @@ use wormway_gateway::Gateway;
 use wormway_outbound::Outbounds;
 use wormway_proxy::Proxy;
 use wormway_runtime::{AccessLog, Server, Services};
+use wormway_share::Shares;
 use wormway_tls::Certificates;
 
 /// Starts an upstream that answers `<name> <host> <path>` to every request.
@@ -81,6 +82,8 @@ pub async fn start_counting(
     let mut services = Services::new();
     certificates.register(&mut services);
     accounts.register(&mut services);
+    let shares = Shares::new(accounts.clone(), certificates.clone());
+    shares.register(&mut services);
     let resolver = Resolver::new(config.dns.clone());
     let outbounds = Outbounds::new(resolver.clone(), certificates.clone());
     outbounds.register(&mut services);
@@ -90,7 +93,7 @@ pub async fn start_counting(
         resolver,
         outbounds.clone(),
     );
-    let mut gateway = Gateway::new(2, certificates, accounts, outbounds)
+    let mut gateway = Gateway::new(2, certificates, accounts, shares, outbounds)
         .with_upstream_keepalive_pool_size(config.server.upstream_keepalive_pool_size);
     if let Some(access_log) = access_log {
         proxy = proxy.with_access_log(access_log.clone());

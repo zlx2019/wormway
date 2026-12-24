@@ -36,6 +36,7 @@ use crate::request::{self, Headers};
 use crate::route::{CompiledRoute, FixedResponse, Handler, RedirectTarget, stable_hash};
 use crate::snapshot::GatewaySnapshot;
 use crate::stats;
+use crate::subscription;
 use crate::telemetry::{self, RequestMetrics};
 use crate::template::Facts;
 use crate::upstream::{CompiledUpstream, Inflight, Picked, endpoint};
@@ -294,7 +295,7 @@ impl ProxyHttp for Proxy {
 
     /// Answers the requests that do not go to an upstream: HTTP-01 challenges, 404 without a
     /// route, requests that the limits or the authentication of their route turn away, and the
-    /// redirects, fixed responses and files of routes.
+    /// redirects, fixed responses, files and subscriptions of routes.
     async fn request_filter(
         &self,
         session: &mut Session,
@@ -341,6 +342,18 @@ impl ProxyHttp for Proxy {
                     let headers = refusal.header.into_iter().collect();
                     self.answer_error(session, ctx, refusal.status, headers)
                         .await?;
+                }
+            }
+            Handler::Subscription(sharing) => {
+                let answered = subscription::serve(session, &route, sharing, &ctx.facts()).await?;
+                match answered {
+                    Ok(consumer) => ctx.consumer = Some(consumer.to_string()),
+                    Err(refusal) => {
+                        ctx.turned_away = Some(refusal.reason.into());
+                        let headers = refusal.header.into_iter().collect();
+                        self.answer_error(session, ctx, refusal.status, headers)
+                            .await?;
+                    }
                 }
             }
         }
@@ -1030,6 +1043,11 @@ impl Proxy {
             Some(authority) => Some(authority.as_str().to_owned()),
             None => header("host"),
         };
+        let handler = ctx.route.as_ref().map(|route| &route.handler);
+        let uri = match handler {
+            Some(Handler::Subscription(_)) => subscription::without_token(request),
+            _ => String::from_utf8_lossy(request::target(request)).into_owned(),
+        };
         let tls = session
             .digest()
             .and_then(|digest| digest.ssl_digest.as_ref())
@@ -1041,7 +1059,7 @@ impl Proxy {
             proxy_ip: ctx.client.proxy.as_ref().map(|proxy| proxy.ip),
             method: Some(request.method.as_str().to_owned()),
             host,
-            uri: Some(String::from_utf8_lossy(request::target(request)).into_owned()),
+            uri: Some(uri),
             protocol: protocol(request.version),
             status,
             request_bytes: session.body_bytes_read() as u64,

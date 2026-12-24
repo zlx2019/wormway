@@ -9,6 +9,7 @@ mod credentials;
 mod entity;
 mod error;
 mod groups;
+mod links;
 mod status;
 mod usage;
 
@@ -116,6 +117,7 @@ impl Admin {
                 "/api/v1/consumers/{name}/reset-quota",
                 post(usage::reset_quota),
             )
+            .route("/api/v1/consumers/{name}/links", get(links::links))
             .route("/metrics", get(status::metrics));
         let protected = entity::routes(protected).route_layer(middleware::from_fn_with_state(
             self.clone(),

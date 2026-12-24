@@ -1,4 +1,8 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import {
+  keepPreviousData,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query"
 
 import {
   api,
@@ -70,6 +74,21 @@ export function useConsumers() {
     queryKey: ["consumers"],
     queryFn: api.consumers,
     refetchInterval: STATUS_INTERVAL,
+  })
+}
+
+/** What the apps of consumer `name` need, with `host` for the listeners whose settings do not tell
+ * where clients reach them. Without one, and if nothing else tells, it is the one of this page. */
+export function useLinks(name: string, host: string | undefined) {
+  return useQuery({
+    queryKey: ["links", name, host],
+    queryFn: async () => {
+      const links = await api.links(name, host)
+      return links.host === null
+        ? api.links(name, window.location.hostname)
+        : links
+    },
+    placeholderData: keepPreviousData,
   })
 }
 

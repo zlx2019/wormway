@@ -14,6 +14,7 @@ use wormway_core::config::{
     Respond, Route, RouteTimeouts, SplitPart, Template, TextRegex,
 };
 use wormway_core::net::AccessList;
+use wormway_share::{Shares, Subscription};
 
 use crate::auth::{Authentication, Consumers};
 use crate::errors::ErrorPages;
@@ -24,6 +25,7 @@ use crate::headers::HeaderEdits;
 use crate::limit::{ConcurrencyLimiter, RateLimiter};
 use crate::request;
 use crate::stats::Window;
+use crate::subscription::Sharing;
 use crate::telemetry::{ConnectionMetrics, RequestMetrics};
 use crate::template::{Facts, PathRewrite};
 use crate::upstream::CompiledUpstream;
@@ -100,6 +102,8 @@ pub(crate) struct Shared<'a> {
     pub(crate) consumers: &'a Arc<Consumers>,
     /// What sends the questions to authentication services.
     pub(crate) fetcher: &'a Arc<Fetcher>,
+    /// What tells the consumers how to use the proxies.
+    pub(crate) shares: &'a Shares,
 }
 
 /// What a route needs from the file system.
@@ -109,6 +113,8 @@ pub(crate) struct Loaded {
     pub(crate) files: Option<Arc<FileServer>>,
     /// Its error pages.
     pub(crate) error_pages: ErrorPages,
+    /// Its subscription, if it answers with one.
+    pub(crate) subscription: Option<Subscription>,
 }
 
 /// What a route does with a request.
@@ -123,6 +129,8 @@ pub(crate) enum Handler {
     Respond(FixedResponse),
     /// Answer with a file.
     Files(Arc<FileServer>),
+    /// Answer with what a consumer needs to use the proxies.
+    Subscription(Box<Sharing>),
 }
 
 impl CompiledRoute {
@@ -167,8 +175,16 @@ impl CompiledRoute {
                 Some(files) => Handler::Files(files),
                 None => return Err(Issue::new(at(".files"), "the files were not loaded")),
             },
+            Some(Action::Subscription(_)) => match loaded.subscription {
+                Some(subscription) => Handler::Subscription(Box::new(Sharing {
+                    shares: shared.shares.clone(),
+                    subscription,
+                })),
+                None => return Err(Issue::new(at(".subscription"), "it was not loaded")),
+            },
             None => {
-                let problem = "set exactly one of upstream, split, redirect, respond and files";
+                let problem =
+                    "set exactly one of upstream, split, redirect, respond, files and subscription";
                 return Err(Issue::new(at(""), problem));
             }
         };
@@ -259,7 +275,10 @@ impl CompiledRoute {
         match &self.handler {
             Handler::Upstream(upstream) => Some(upstream),
             Handler::Split(split) => split.pick(draw(split.key.as_ref())),
-            Handler::Redirect(_) | Handler::Respond(_) | Handler::Files(_) => None,
+            Handler::Redirect(_)
+            | Handler::Respond(_)
+            | Handler::Files(_)
+            | Handler::Subscription(_) => None,
         }
     }
 
@@ -272,7 +291,10 @@ impl CompiledRoute {
                 let mut taking = split.parts.iter().filter(|(_, weight)| *weight > 0);
                 taking.find_map(|(upstream, _)| Some(upstream).filter(is_it))
             }
-            Handler::Redirect(_) | Handler::Respond(_) | Handler::Files(_) => None,
+            Handler::Redirect(_)
+            | Handler::Respond(_)
+            | Handler::Files(_)
+            | Handler::Subscription(_) => None,
         }
     }
 }

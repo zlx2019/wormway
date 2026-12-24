@@ -181,6 +181,12 @@ fallback = "websecure"
 # then, so there is no fallback.
 hysteria2 = { max_send = "100MiB", max_receive = "100MiB", ignore_client_bandwidth = false }
 proxy = { udp = true }                   # as above, but for auth, udp_ports and udp_address
+# Where clients reach a listener, if that is another host or port than in listen, such as behind
+# address translation or a relay. Each address goes into the links and the subscriptions of the
+# consumers, under the name of the listener unless it has one of its own. Clients of "hysteria2"
+# change between the ports that follow the first one, all of which a firewall has to pass on to
+# this listener.
+public = ["hy.example.com:443,20000-30000", { address = "relay.example.com:20443", name = "Relay" }]
 
 # Where the connections of the proxies go: outbound is "direct", "block" or one of [outbounds].
 # Of the rules that match, the one with the highest priority decides, then the first by name;
@@ -363,6 +369,23 @@ access_log = false                       # default true; leaves the route out of
 match = { hosts = ["www.example.com"] }
 files = { root = "dist", index = ["index.html"], extensions = ["html"], fallback = "/index.html", precompressed = false }
 response_headers = { set = { "Cache-Control" = "no-cache" } }
+
+# Or with a subscription: the apps of the consumers fetch what they need to use the proxies, and
+# keep up with changes. Each app gets the form that it takes: links, or a whole configuration for
+# those made of mihomo (Clash) or sing-box; browsers get a page with codes to scan. A token follows
+# the path, as in https://www.example.com/sub/<token>: the dashboard shows it on the page of each
+# consumer, along with the links. It comes from the password, and changes with it, so the
+# password itself has to be known, or a uuid for "vless". The answers hold passwords: use TLS.
+[routes.subscription]
+listeners = ["websecure"]
+match = { paths = ["/sub/"] }
+subscription = { title = "Example", listeners = ["hysteria", "trojan", "vless", "shadowsocks"], host = "www.example.com", update_interval = "24h" }
+                                         # listeners: default all that encrypt by themselves, so not
+                                         # "socks5", "http_proxy" and "mixed"; host: where those are
+                                         # without public, default the host that it is asked for at
+# With rules and groups of your own, relative to this file: the proxies are added to them. Groups
+# take them with include-all: true in the one, and where they name the outbound "*" in the other.
+# subscription = { clash = "templates/clash.yaml", sing_box = "templates/sing-box.json" }
 
 # Several upstreams can share the requests of a route by weight, for example to try a new version
 # on a few of them. Requests with the same split_key ("client_ip", "uri", { header = "..." } or

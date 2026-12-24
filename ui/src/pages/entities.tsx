@@ -105,7 +105,8 @@ function patterns(conditions: Json | undefined): string {
 }
 
 /** Shows what `route` does: the upstream it passes requests to, or several with their weights,
- * where it redirects them, the status it answers with, or the directory of its files. */
+ * where it redirects them, the status it answers with, the directory of its files, or that it hands
+ * out subscriptions. */
 function action(route: JsonObject, t: TFunction): string {
   if (isObject(route.redirect)) {
     return `${t("routes.redirect")} ${String(route.redirect.to)}`
@@ -115,6 +116,9 @@ function action(route: JsonObject, t: TFunction): string {
   }
   if (isObject(route.files)) {
     return `${t("routes.files")} ${String(route.files.root)}`
+  }
+  if (isObject(route.subscription)) {
+    return t("routes.subscription")
   }
   if (Array.isArray(route.split)) {
     const parts = route.split.filter(isObject)

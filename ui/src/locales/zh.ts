@@ -300,6 +300,25 @@ export const zh: Messages = {
     actionKind: "路由做什么",
     toUpstream: "转发到上游",
     toSplit: "按比例分给多个上游",
+    subscription: "订阅",
+    subscriptionHint:
+      "调用方的客户端从这里取得使用代理所需的一切，并跟上变化：链接，或者给 Clash 与 sing-box 类客户端的完整配置；浏览器得到带二维码的网页。路径须是 /sub/ 这样的前缀，后面跟调用方的令牌，各调用方的页面上有完整地址。应答里含有密码，请使用 TLS。",
+    subscriptionTitle: "名称",
+    subscriptionTitleHint: "客户端里显示的名称。留空则用访问时的主机名。",
+    subscriptionListeners: "包含的代理",
+    subscriptionListenersHint:
+      "调用方只会得到自己能用的那些。都不选则包含所有自带加密的代理；SOCKS5 与 HTTP 不加密，要选上才会包含。",
+    subscriptionHost: "服务器地址",
+    subscriptionHostHint:
+      "没有写公开地址的代理用它：能访问到它们的域名或 IP 地址。留空则用访问订阅时的主机名。",
+    subscriptionInterval: "更新间隔",
+    subscriptionIntervalHint: "客户端按整小时计，如 12h。",
+    subscriptionClash: "Clash 模板",
+    subscriptionClashHint:
+      "YAML 文件，写你自己的规则和分组，相对配置文件所在目录。节点会加进去，分组用 include-all: true 取得它们。",
+    subscriptionSingBox: "sing-box 模板",
+    subscriptionSingBoxHint:
+      'JSON 文件，相对配置文件所在目录。节点会加到 outbounds 里，分组中写 "*" 的地方换成全部节点。',
     split: "上游",
     splitHint:
       "按权重分配请求，如 5 与 95，让少量请求试用新版本。把以后要放大比例的那个放在最前面。",
@@ -494,6 +513,14 @@ export const zh: Messages = {
     alpnHint:
       "每行一个，例如监听器后面是 gRPC 服务时写 h2：握手时协商的协议（ALPN）。留空则不协商。",
     tlsPassed: "TLS（透传）",
+    public: "公开地址",
+    publicHint:
+      "客户端实际访问的地址，在主机或端口与上面不同时填写，例如经过端口映射或中转。每个地址都会写进调用方的链接，没有单独取名时用监听器的名称。留空则用索取链接时的主机名和上面的端口。",
+    publicPortsHint:
+      "客户端实际访问的地址，在主机或端口与上面不同时填写，每个都会写进调用方的链接。后面可以再跟端口，如 hy.example.com:443,20000-30000：客户端在这些端口间轮换，需要防火墙把它们都转发到这个监听器。",
+    publicHttpHint:
+      "浏览器和客户端实际访问的地址，在主机或端口与上面不同时填写。面板用它显示订阅地址。",
+    publicName: "在客户端里的名称",
     protocolHints: {
       http: "HTTP/1.1 与 HTTP/2，每个请求按路由处理。",
       tcp: "任意协议的连接，由选了这个监听器的路由转发。",
@@ -708,6 +735,30 @@ export const zh: Messages = {
     week: "每周，从周一开始",
     month: "每月",
     total: "总量",
+  },
+  links: {
+    title: "接入方式",
+    hint: "这个调用方的客户端使用代理所需的一切。每一条都含有密码，请像密码一样小心转交。",
+    hashed:
+      "Wormway 只保存了密码的哈希，写不出带密码的链接。请重新设置密码并保存原文，或者为 VLESS 设置 UUID。",
+    noPassword: "链接里含有调用方的密码：请先设置密码，并保存原文。",
+    host: "服务器地址",
+    hostHint:
+      "能访问到这台服务器的域名或 IP 地址，没有写公开地址的监听器用它。",
+    localHost:
+      "这个地址只会指向客户端自己所在的设备。请填写其他设备访问这台服务器用的域名或 IP 地址。",
+    invalidHost: "既不是域名，也不是 IP 地址。",
+    useHost: "使用",
+    subscriptions: "订阅",
+    subscriptionsHint:
+      "客户端从这里取得全部节点，并跟上之后的变化；用浏览器打开是带二维码的网页。",
+    noSubscriptions: "还没有提供订阅的路由，新建一条动作为「订阅」的路由即可：",
+    links: "链接",
+    linksHint: "每个监听器一条，给不支持订阅的客户端用。",
+    noLinks: "没有这个调用方能从别处使用的监听器；只监听本机地址的不算在内。",
+    code: "二维码",
+    codeHint: "用手机上的客户端扫码。",
+    open: "打开",
   },
   rules: {
     title: "代理规则",

@@ -3,6 +3,15 @@
 use pingora::http::{HMap, RequestHeader};
 use wormway_core::routing::{self, RequestHeaders};
 
+/// Returns the host and the port of a request as sent: from the request target in absolute form or
+/// the `:authority` of HTTP/2, otherwise from the `Host` header.
+pub(crate) fn authority(request: &RequestHeader) -> Option<&str> {
+    match request.uri.authority() {
+        Some(authority) => Some(authority.as_str()),
+        None => request.headers.get("host")?.to_str().ok(),
+    }
+}
+
 /// Returns the host name of a request: from the request target in absolute form or the
 /// `:authority` of HTTP/2, otherwise from the `Host` header.
 pub(crate) fn host(request: &RequestHeader) -> Option<&str> {

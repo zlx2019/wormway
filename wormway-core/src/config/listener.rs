@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AccessRules, Duration, ErrorPages, HeaderName, Hysteria2Settings, IpNet, Name, ProxySettings,
-    ShadowsocksSettings, Transport,
+    PublicAddress, ShadowsocksSettings, Transport,
 };
 
 /// A set of addresses served with one protocol.
@@ -22,6 +22,17 @@ pub struct Listener {
     pub listen: Vec<SocketAddr>,
     /// Protocol served on these addresses.
     pub protocol: Protocol,
+    /// Where clients reach the listener, for the links and the subscriptions of the consumers, if
+    /// that is somewhere else than in `listen`, as behind address translation or a relay:
+    /// `["proxy.example.com:8443"]`, or
+    /// `["proxy.example.com", { address = "relay.example.com:20443", name = "Relay" }]` for several,
+    /// of which clients get each. With `hysteria2`, more ports can follow, such as
+    /// `"hy.example.com:443,20000-30000"`: clients change between them, for networks that slow down
+    /// whoever stays on one, and a firewall has to pass all of them on to the listener. Only with
+    /// protocol `http` and the proxies. Default: the host that a subscription is asked for at, with
+    /// the port in `listen`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public: Vec<PublicAddress>,
     /// Networks of the proxies in front of Wormway, such as `["10.0.0.0/8"]` for the load balancers
     /// of a cloud or the addresses of a CDN: what they tell about the client, in `http` headers
     /// or with the PROXY protocol, is believed. Every other address is taken for the client

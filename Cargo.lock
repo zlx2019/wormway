@@ -4961,6 +4961,7 @@ dependencies = [
  "wormway-outbound",
  "wormway-proxy",
  "wormway-runtime",
+ "wormway-share",
  "wormway-tls",
 ]
 
@@ -5006,6 +5007,7 @@ dependencies = [
  "wormway-gateway",
  "wormway-outbound",
  "wormway-runtime",
+ "wormway-share",
  "wormway-tls",
 ]
 
@@ -5105,6 +5107,7 @@ dependencies = [
  "wormway-proxy",
  "wormway-quic",
  "wormway-runtime",
+ "wormway-share",
  "wormway-testing",
  "wormway-tls",
 ]
@@ -5234,6 +5237,28 @@ dependencies = [
  "wormway-core",
  "wormway-quic",
  "wormway-testing",
+]
+
+[[package]]
+name = "wormway-share"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "http",
+ "rcgen",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "wormway-accounts",
+ "wormway-core",
+ "wormway-protocols",
+ "wormway-runtime",
+ "wormway-tls",
 ]
 
 [[package]]

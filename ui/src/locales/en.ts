@@ -315,6 +315,26 @@ export const en = {
     actionKind: "What the route does",
     toUpstream: "Pass on to an upstream",
     toSplit: "Share between upstreams",
+    subscription: "Subscription",
+    subscriptionHint:
+      "The apps of the consumers fetch what they need to use the proxies, and keep up with changes: links, or a whole configuration for those made of Clash or sing-box. Browsers get a page with codes to scan. The path has to be a prefix such as /sub/, which the token of a consumer follows; the page of each consumer shows its address. The answers hold passwords, so use TLS.",
+    subscriptionTitle: "Title",
+    subscriptionTitleHint:
+      "What the apps call it. Empty: the host name that they ask at.",
+    subscriptionListeners: "Proxies to tell of",
+    subscriptionListenersHint:
+      "Each consumer is told of those that it may use. None chosen: all that encrypt by themselves, which SOCKS5 and HTTP do not.",
+    subscriptionHost: "Server address",
+    subscriptionHostHint:
+      "The host name or the IP address that leads to the proxies without a public address. Empty: the one that the subscription is asked for at.",
+    subscriptionInterval: "Ask again after",
+    subscriptionIntervalHint: "In whole hours, such as 12h.",
+    subscriptionClash: "Template for Clash",
+    subscriptionClashHint:
+      "A YAML file with rules and groups of your own, relative to the configuration file. The proxies are added to it; its groups take them with include-all: true.",
+    subscriptionSingBox: "Template for sing-box",
+    subscriptionSingBoxHint:
+      'A JSON file, relative to the configuration file. The proxies are added to its outbounds; its groups take them where they name "*".',
     split: "Upstreams",
     splitHint:
       "Each gets a share of the requests by its weight, such as 5 and 95 to try a new version on a few of them. Put the one that is to grow first.",
@@ -508,6 +528,14 @@ export const en = {
       "One per line, an IP address with a port, such as 0.0.0.0:443 or [::]:443.",
     protocol: "Protocol",
     tlsPassed: "TLS, passed on",
+    public: "Public addresses",
+    publicHint:
+      "Where clients reach this listener, if that is another host or port than here, as behind address translation or a relay. Each goes into the links of the consumers, under the name of the listener unless it has one of its own. Empty: the host that the links are asked for at, with the port above.",
+    publicPortsHint:
+      "Where clients reach this listener, if that is another host or port than here. Each goes into the links of the consumers. More ports can follow, as in hy.example.com:443,20000-30000: clients change between them, and a firewall has to pass all of them on to this listener.",
+    publicHttpHint:
+      "Where browsers and apps reach this listener, if that is another host or port than here. The dashboard shows the addresses of subscriptions with it.",
+    publicName: "Name in the apps",
     protocolHints: {
       http: "HTTP/1.1 and HTTP/2; each request goes by the routes.",
       tcp: "Connections of any protocol, passed on by routes that choose this listener.",
@@ -755,6 +783,33 @@ export const en = {
     week: "A week, from Monday on",
     month: "A month",
     total: "In total",
+  },
+  links: {
+    title: "Ways in",
+    hint: "What the apps of this consumer need to use the proxies. All of it holds the password, so hand it on with the same care.",
+    hashed:
+      "Wormway keeps only a hash of the password, so it cannot write links with it. Set a password and keep it itself, or give the consumer a UUID for VLESS.",
+    noPassword:
+      "Links hold the password of the consumer: set one first, and keep the password itself.",
+    host: "Server address",
+    hostHint:
+      "The host name or the IP address that leads to this server, for the listeners without a public address.",
+    localHost:
+      "This one leads to the computer that asks. Give the host name or the IP address that other devices reach this server at.",
+    invalidHost: "This is neither a host name nor an IP address.",
+    useHost: "Use",
+    subscriptions: "Subscriptions",
+    subscriptionsHint:
+      "Apps fetch everything here and keep up with changes. Browsers get a page with codes to scan.",
+    noSubscriptions:
+      'No route hands out subscriptions yet. Add one with the action "Subscription":',
+    links: "Links",
+    linksHint: "One for each listener, for apps that take no subscriptions.",
+    noLinks:
+      "There is no listener that this consumer can use from elsewhere. Those that listen on this computer only do not count.",
+    code: "QR code",
+    codeHint: "Scan it with the app on the phone.",
+    open: "Open",
   },
   rules: {
     title: "Proxy rules",

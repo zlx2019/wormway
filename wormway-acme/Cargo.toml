@@ -35,6 +35,7 @@ wormway-accounts.workspace = true
 wormway-dns.workspace = true
 wormway-gateway.workspace = true
 wormway-outbound.workspace = true
+wormway-share.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 
 [lints]

@@ -274,6 +274,20 @@ impl Accounts {
         Ok(account)
     }
 
+    /// Returns what `find` finds for a client at the address `from` that shows something made from
+    /// a password. To find nothing counts as a wrong password, and after several of those from an
+    /// address, nothing is looked for any more for a while.
+    pub fn look_up<T>(&self, from: IpAddr, find: impl FnOnce() -> Option<T>) -> Result<T, Refusal> {
+        let guesses = &self.shared.guesses;
+        if guesses.refuse(from, Instant::now()) {
+            return Err(Refusal::TooManyGuesses);
+        }
+        find().ok_or_else(|| {
+            guesses.add(from, Instant::now());
+            Refusal::UnknownConsumer
+        })
+    }
+
     /// Returns the account of the consumer called `name` if `password` is the one of the consumer,
     /// who may come in. After several wrong passwords from the address `from`, no more are
     /// checked for a while but those that have been right before.
@@ -743,6 +757,23 @@ mod tests {
             sign_in("bob", "secret", elsewhere).await,
             Ok("bob".to_owned())
         );
+    }
+
+    /// Whatever stands for a password counts as a wrong one if nobody has it, together with those.
+    #[tokio::test]
+    async fn stops_guesses_at_what_stands_for_passwords() {
+        let accounts = Accounts::new("");
+        for _ in 0..9 {
+            assert_eq!(accounts.look_up(HERE, || Some(7)), Ok(7));
+            let refused = accounts.look_up(HERE, || None::<u8>);
+            assert_eq!(refused, Err(Refusal::UnknownConsumer));
+        }
+        let refused = name(accounts.sign_in("alice", b"secret", HERE).await);
+        assert_eq!(refused, Err(Refusal::UnknownConsumer));
+        let refused = accounts.look_up(HERE, || Some(7));
+        assert_eq!(refused, Err(Refusal::TooManyGuesses));
+        let elsewhere = "192.0.2.1".parse().unwrap();
+        assert_eq!(accounts.look_up(elsewhere, || Some(7)), Ok(7));
     }
 
     /// The accounts are looked at while they are in use, and forgotten with the last clone.

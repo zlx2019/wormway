@@ -19,6 +19,7 @@ import {
 import { useEntities, useNames } from "@/components/entity"
 import { randomKey } from "@/components/password"
 import { FieldGroup } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import type { Json, JsonObject } from "@/lib/api"
 import { getIn, isObject, setIn, without } from "@/lib/draft"
@@ -26,9 +27,18 @@ import { getIn, isObject, setIn, without } from "@/lib/draft"
 /** The protocols of listeners, and the settings that each one does not have. */
 const PROTOCOLS = {
   http: ["proxy", "shadowsocks", "hysteria2", "fallback"],
-  tcp: ["http", "proxy", "shadowsocks", "hysteria2", "fallback"],
-  tls: ["http", "proxy", "shadowsocks", "hysteria2", "fallback", "tls"],
+  tcp: ["public", "http", "proxy", "shadowsocks", "hysteria2", "fallback"],
+  tls: [
+    "public",
+    "http",
+    "proxy",
+    "shadowsocks",
+    "hysteria2",
+    "fallback",
+    "tls",
+  ],
   udp: [
+    "public",
     "http",
     "proxy",
     "shadowsocks",
@@ -337,6 +347,55 @@ function ProxySettings({ protocol }: { protocol: Protocol }) {
   )
 }
 
+/** Where clients reach a listener with `protocol`, for the links of the consumers: each an address,
+ * with what they call it if that is another name than the one of the listener. */
+function PublicSetting({ protocol }: { protocol: Protocol }) {
+  const { t } = useTranslation()
+  return (
+    <RowsSetting
+      path="public"
+      label={t("listeners.public")}
+      hint={t(
+        protocol === "http"
+          ? "listeners.publicHttpHint"
+          : protocol === "hysteria2"
+            ? "listeners.publicPortsHint"
+            : "listeners.publicHint"
+      )}
+      fresh=""
+      render={(item, change, readOnly) => {
+        const table = isObject(item) ? item : { address: item }
+        const [address, name] = [table.address, table.name ?? ""].map(String)
+        /** Writes the short form as long as there is no name. */
+        const write = (address: string, name: string) =>
+          change(name === "" ? address : { address, name })
+        return (
+          <>
+            <Input
+              value={address}
+              className="font-mono"
+              placeholder="proxy.example.com:8443"
+              disabled={readOnly}
+              aria-label={t("listeners.public")}
+              onChange={(event) => write(event.target.value, name)}
+            />
+            {protocol !== "http" && (
+              <Input
+                value={name}
+                className="w-2/5 shrink-0"
+                placeholder={t("listeners.publicName")}
+                disabled={readOnly}
+                aria-label={t("listeners.publicName")}
+                onChange={(event) => write(address, event.target.value)}
+              />
+            )}
+          </>
+        )
+      }}
+    />
+  )
+}
+
 /** The form of a listener. */
 export function ListenerForm() {
   const { t } = useTranslation()
@@ -361,6 +420,7 @@ export function ListenerForm() {
         keep={true}
       />
       <ProtocolSetting protocol={protocol} />
+      {has("public") && <PublicSetting protocol={protocol} />}
       {has("tls") && (
         <Section
           path="tls"

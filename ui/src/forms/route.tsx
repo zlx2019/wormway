@@ -34,7 +34,7 @@ import { Switch } from "@/components/ui/switch"
 import { isProxy } from "@/forms/listener"
 import { KeySetting } from "@/forms/upstream"
 import type { Json, JsonObject } from "@/lib/api"
-import { isObject, without } from "@/lib/draft"
+import { getIn, isObject, setIn, without } from "@/lib/draft"
 
 /** The protocols of the listeners that the route names. Other than on "http", there are no
  * requests to go by or to change: whole connections are passed on, or flows of datagrams. */
@@ -611,7 +611,8 @@ function ConditionsSetting({
 }
 
 /** What the route does: pass requests on to an upstream or to one of several, redirect them,
- * answer them, or answer them with files. Connections can only be passed on. */
+ * answer them, answer them with files, or hand out subscriptions. Connections can only be passed
+ * on. */
 function ActionSetting({ passesOn }: { passesOn: boolean }) {
   const { t } = useTranslation()
   const upstreams = useNames("upstreams")
@@ -623,9 +624,11 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
         ? "respond"
         : "files" in draft
           ? "files"
-          : "split" in draft
-            ? "split"
-            : "upstream"
+          : "subscription" in draft
+            ? "subscription"
+            : "split" in draft
+              ? "split"
+              : "upstream"
   /** Switches to another action, leaving out the settings of the others. */
   function choose(next: string) {
     update((current) => {
@@ -636,6 +639,7 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
         "redirect",
         "respond",
         "files",
+        "subscription",
       ])
       if (next === "split") {
         return { ...rest, split: [] }
@@ -648,6 +652,10 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
       }
       if (next === "files") {
         return { ...rest, files: { root: "" } }
+      }
+      if (next === "subscription") {
+        const paths = getIn(rest, "match.paths") ?? ["/sub/"]
+        return { ...setIn(rest, "match.paths", paths), subscription: {} }
       }
       return rest
     })
@@ -666,6 +674,7 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
                 { value: "redirect", label: t("routes.redirect") },
                 { value: "respond", label: t("routes.respond") },
                 { value: "files", label: t("routes.files") },
+                { value: "subscription", label: t("routes.subscription") },
               ]),
         ]}
         onChange={choose}
@@ -795,7 +804,57 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
           />
         </>
       )}
+      {action === "subscription" && <SubscriptionSettings />}
     </Group>
+  )
+}
+
+/** What a route with a subscription tells the apps of the consumers. */
+function SubscriptionSettings() {
+  const { t } = useTranslation()
+  const listeners = useEntities("listeners")
+  const proxies = Object.keys(listeners).filter((name) =>
+    isProxy(listeners[name]?.protocol)
+  )
+  return (
+    <>
+      <FieldDescription>{t("routes.subscriptionHint")}</FieldDescription>
+      <TextSetting
+        path="subscription.title"
+        label={t("routes.subscriptionTitle")}
+        hint={t("routes.subscriptionTitleHint")}
+      />
+      <NamesSetting
+        path="subscription.listeners"
+        label={t("routes.subscriptionListeners")}
+        hint={t("routes.subscriptionListenersHint")}
+        names={proxies}
+      />
+      <TextSetting
+        path="subscription.host"
+        label={t("routes.subscriptionHost")}
+        hint={t("routes.subscriptionHostHint")}
+        placeholder="proxy.example.com"
+      />
+      <TextSetting
+        path="subscription.update_interval"
+        label={t("routes.subscriptionInterval")}
+        hint={t("routes.subscriptionIntervalHint")}
+        placeholder="24h"
+      />
+      <TextSetting
+        path="subscription.clash"
+        label={t("routes.subscriptionClash")}
+        hint={t("routes.subscriptionClashHint")}
+        placeholder="templates/clash.yaml"
+      />
+      <TextSetting
+        path="subscription.sing_box"
+        label={t("routes.subscriptionSingBox")}
+        hint={t("routes.subscriptionSingBoxHint")}
+        placeholder="templates/sing-box.json"
+      />
+    </>
   )
 }
 

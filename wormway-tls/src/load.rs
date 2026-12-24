@@ -9,8 +9,11 @@ use rustls::sign::CertifiedKey;
 use rustls::{Error as TlsError, InconsistentKeys};
 use rustls_pki_types::pem::{self, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use wormway_core::config::{Issue, Name};
+use sha2::{Digest, Sha256};
+use wormway_core::config::{Fingerprint, Issue, Name};
 use x509_parser::extensions::GeneralName;
+
+use crate::client::fingerprint;
 
 /// A certificate ready for handshakes, with its details.
 #[derive(Debug)]
@@ -42,9 +45,27 @@ pub struct CertificateInfo {
     pub not_before: i64,
     /// End of the validity, in seconds since the Unix epoch.
     pub not_after: i64,
+    /// The SHA-256 of the certificate.
+    pub fingerprint: Fingerprint,
+    /// The SHA-256 of its public key with the algorithm, by which clients can know it as well.
+    pub public_key: [u8; 32],
 }
 
 impl CertificateInfo {
+    /// Whether nobody else vouches for the certificate, so that clients have to know it.
+    pub fn is_self_signed(&self) -> bool {
+        self.subject == self.issuer
+    }
+
+    /// Whether the certificate covers the host name `host`, in lowercase.
+    pub fn covers(&self, host: &str) -> bool {
+        let parent = host.split_once('.').map(|(_, parent)| parent);
+        self.names.iter().any(|name| match name.strip_prefix("*.") {
+            Some(wildcard) => parent == Some(wildcard),
+            None => name == host,
+        })
+    }
+
     /// Reads the details of the leaf certificate `der`.
     fn parse(der: &CertificateDer<'_>) -> Result<Self, String> {
         let (_, leaf) = x509_parser::parse_x509_certificate(der)
@@ -69,6 +90,8 @@ impl CertificateInfo {
             issuer: leaf.issuer().to_string(),
             not_before: validity.not_before.timestamp(),
             not_after: validity.not_after.timestamp(),
+            fingerprint: fingerprint(der),
+            public_key: Sha256::digest(leaf.public_key().raw).into(),
         })
     }
 }
@@ -234,7 +257,7 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use rcgen::{CertificateParams, KeyPair};
+    use rcgen::{CertificateParams, KeyPair, PublicKeyData};
     use tempfile::TempDir;
     use wormway_core::config::Certificate;
 
@@ -288,6 +311,48 @@ pub(crate) mod tests {
         };
         let elsewhere = TempDir::new().unwrap();
         assert!(load_from(&elsewhere, &absolute).is_ok());
+    }
+
+    /// The details tell what pins the certificate, whether it signs itself, and which hosts it
+    /// covers: a wildcard stands for one label.
+    #[test]
+    fn tells_what_clients_have_to_know() {
+        let authority = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Test CA");
+        let issuer = rcgen::Issuer::new(params, authority);
+        let key = KeyPair::generate().unwrap();
+        let mut params =
+            CertificateParams::new(vec!["example.com".to_owned(), "*.example.org".to_owned()])
+                .unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "example.com");
+        let own = params.self_signed(&key).unwrap();
+        let signed = params.signed_by(&key, &issuer).unwrap();
+        let [own_info, info] =
+            [&own, &signed].map(|cert| CertificateInfo::parse(cert.der()).unwrap());
+        assert!(own_info.is_self_signed());
+        assert!(!info.is_self_signed());
+        assert_eq!(info.fingerprint, fingerprint(signed.der()));
+        assert_ne!(info.fingerprint, own_info.fingerprint);
+        let public_key: [u8; 32] = Sha256::digest(key.subject_public_key_info()).into();
+        assert_eq!(
+            (info.public_key, own_info.public_key),
+            (public_key, public_key)
+        );
+        for (host, covered) in [
+            ("example.com", true),
+            ("www.example.com", false),
+            ("a.example.org", true),
+            ("example.org", false),
+            ("a.b.example.org", false),
+            ("com", false),
+        ] {
+            assert_eq!(info.covers(host), covered, "{host}");
+        }
     }
 
     /// Missing and malformed files, and a key of another certificate, are reported at their

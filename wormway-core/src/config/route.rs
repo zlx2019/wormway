@@ -13,12 +13,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::{
     AccessRules, Action, BandwidthLimit, ByteSize, ConcurrencyLimit, Config, ErrorPages, Files,
     HashKey, HeaderName, HeaderRules, IpNet, Listener, Method, Name, Protocol, RateLimit, Redirect,
-    Respond, Rewrite, RouteAuth, RouteTimeouts, SplitPart,
+    Respond, Rewrite, RouteAuth, RouteTimeouts, SplitPart, Subscription,
 };
 
 /// A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of
-/// several, or get a redirect, a fixed response or files. Exactly one of `upstream`, `split`,
-/// `redirect`, `respond` and `files` is set.
+/// several, or get a redirect, a fixed response, files or a subscription. Exactly one of
+/// `upstream`, `split`, `redirect`, `respond`, `files` and `subscription` is set.
 ///
 /// On listeners with protocol `tcp`, `tls` or `udp`, which the route names in `listeners`, it takes
 /// whole connections, or flows of datagrams, instead of requests, by their client address and,
@@ -74,6 +74,10 @@ pub struct Route {
     /// `{ root = "dist", fallback = "/index.html" }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Files>,
+    /// What the consumers need to use the proxies, for their apps to fetch, such as `{}` or
+    /// `{ title = "My proxies" }`. It takes a path to itself, such as `paths = ["/sub/"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<Subscription>,
     /// Changes to the path of the requests sent to the upstream, or of the files looked up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite: Option<Rewrite>,
@@ -161,7 +165,7 @@ pub enum ProxyProtocol {
 
 impl Route {
     /// Returns what the route does, or `None` unless exactly one of `upstream`, `split`,
-    /// `redirect`, `respond` and `files` is set, which validation rules out.
+    /// `redirect`, `respond`, `files` and `subscription` is set, which validation rules out.
     pub fn action(&self) -> Option<Action<'_>> {
         let split = (!self.split.is_empty()).then_some(Action::Split(&self.split));
         let mut set = [
@@ -170,6 +174,7 @@ impl Route {
             self.redirect.as_ref().map(Action::Redirect),
             self.respond.as_ref().map(Action::Respond),
             self.files.as_ref().map(Action::Files),
+            self.subscription.as_ref().map(Action::Subscription),
         ]
         .into_iter()
         .flatten();

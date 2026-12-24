@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::task::TaskTracker;
-use wormway_core::config::{Config, ConfigError, Listener, Name, Protocol};
+use wormway_core::config::{Config, ConfigError, Listener, Name, Protocol, PublicHost};
 
 use crate::connections::Connections;
 use crate::consumers::ConsumerReport;
@@ -20,6 +20,7 @@ use crate::groups::GroupReport;
 use crate::health::UpstreamReport;
 use crate::host::Host;
 use crate::service::{BoxError, ServiceFactory, Services};
+use crate::shares::ShareReport;
 use crate::snapshot::Snapshot;
 use crate::socket::{self, Bound, Kind, Socket, SocketOptions};
 use crate::stats::TrafficReport;
@@ -255,6 +256,12 @@ impl Server {
             Some(report) => report.reset_quota(name).await,
             None => Ok(false),
         }
+    }
+
+    /// Returns what consumer `name` needs to get in, or `None` if there is no such consumer.
+    /// `host` leads to the listeners whose settings do not tell where clients reach them.
+    pub fn share(&self, name: &Name, host: Option<&PublicHost>) -> Option<ShareReport> {
+        self.services.shares_report()?.share(name, host)
     }
 
     /// Returns the traffic of the last minute, if a service counts it.

@@ -168,7 +168,7 @@ fn needs_connections(upstream: &Upstream) -> Option<&'static str> {
 }
 
 /// Returns the settings of a route that need HTTP, and whether `route` has them.
-fn http_settings(route: &Route) -> [(&'static str, bool); 16] {
+fn http_settings(route: &Route) -> [(&'static str, bool); 17] {
     let conditions = &route.r#match;
     [
         ("match.paths", !conditions.paths.is_empty()),
@@ -178,6 +178,7 @@ fn http_settings(route: &Route) -> [(&'static str, bool); 16] {
         ("redirect", route.redirect.is_some()),
         ("respond", route.respond.is_some()),
         ("files", route.files.is_some()),
+        ("subscription", route.subscription.is_some()),
         ("rewrite", route.rewrite.is_some()),
         ("request_headers", !route.request_headers.is_empty()),
         ("response_headers", !route.response_headers.is_empty()),

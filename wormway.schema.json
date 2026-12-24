@@ -1286,6 +1286,13 @@
             "null"
           ]
         },
+        "public": {
+          "description": "Where clients reach the listener, for the links and the subscriptions of the consumers, if\nthat is somewhere else than in `listen`, as behind address translation or a relay:\n`[\"proxy.example.com:8443\"]`, or\n`[\"proxy.example.com\", { address = \"relay.example.com:20443\", name = \"Relay\" }]` for several,\nof which clients get each. With `hysteria2`, more ports can follow, such as\n`\"hy.example.com:443,20000-30000\"`: clients change between them, for networks that slow down\nwhoever stays on one, and a firewall has to pass all of them on to the listener. Only with\nprotocol `http` and the proxies. Default: the host that a subscription is asked for at, with\nthe port in `listen`.",
+          "items": {
+            "$ref": "#/definitions/PublicAddress"
+          },
+          "type": "array"
+        },
         "shadowsocks": {
           "anyOf": [
             {
@@ -1851,6 +1858,31 @@
       },
       "type": "object"
     },
+    "PublicAddress": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "address": {
+              "description": "The host and the port.",
+              "type": "string"
+            },
+            "name": {
+              "description": "What clients call it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "address"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Where clients reach a listener: a host, which a port follows if it is another one than in listen, such as \"proxy.example.com\" or \"203.0.113.7:8443\", or a table with what clients call it as well."
+    },
     "Quota": {
       "additionalProperties": false,
       "description": "The traffic that a consumer may have in a period: what it sends and what it gets, which on\nroutes for HTTP is the content of its requests and of the responses. Once it is used up, its\nrequests get 429 and its connections end, until the next period starts.",
@@ -2026,7 +2058,7 @@
     },
     "Route": {
       "additionalProperties": false,
-      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of\nseveral, or get a redirect, a fixed response or files. Exactly one of `upstream`, `split`,\n`redirect`, `respond` and `files` is set.\n\nOn listeners with protocol `tcp`, `tls` or `udp`, which the route names in `listeners`, it takes\nwhole connections, or flows of datagrams, instead of requests, by their client address and,\nwith TLS, by the host name that the client asks for, and passes them on to `upstream` or\n`split`. Settings that need HTTP are for HTTP listeners only.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more conditions on headers, parameters of the query and client addresses;\n6. the route name in alphabetical order.",
+      "description": "A rule of the HTTP listeners: the requests it matches go to its upstream, or to one of\nseveral, or get a redirect, a fixed response, files or a subscription. Exactly one of\n`upstream`, `split`, `redirect`, `respond`, `files` and `subscription` is set.\n\nOn listeners with protocol `tcp`, `tls` or `udp`, which the route names in `listeners`, it takes\nwhole connections, or flows of datagrams, instead of requests, by their client address and,\nwith TLS, by the host name that the client asks for, and passes them on to `upstream` or\n`split`. Settings that need HTTP are for HTTP listeners only.\n\nWhen several routes match a request, they are compared in this order, and the first\ndifference decides:\n\n1. the higher `priority`;\n2. an exact host, then a wildcard host, then any host;\n3. an exact path, then a regular expression, then a path prefix, longer prefixes first, then\n   any path;\n4. a route with methods before one without;\n5. the route with more conditions on headers, parameters of the query and client addresses;\n6. the route name in alphabetical order.",
       "properties": {
         "access": {
           "allOf": [
@@ -2237,6 +2269,17 @@
             }
           ],
           "description": "What keeps requests on the same side of `split`: those with the same key, written like\n`hash_key` of upstreams, go to the same upstream, also when the weights grow. A request\nwithout the key goes by its client IP address. Default: each request goes on its own."
+        },
+        "subscription": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Subscription"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the consumers need to use the proxies, for their apps to fetch, such as `{}` or\n`{ title = \"My proxies\" }`. It takes a path to itself, such as `paths = [\"/sub/\"]`."
         },
         "timeouts": {
           "allOf": [
@@ -2668,6 +2711,58 @@
           "default": "data",
           "description": "Directory for the database and runtime state. A relative path is resolved against the\ndirectory of the configuration file.",
           "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "Subscription": {
+      "additionalProperties": false,
+      "description": "What a consumer needs to use the proxies, for its apps to fetch and to ask for again from time\nto time: links to the listeners, or a whole configuration for apps that are made of mihomo\n(Clash) or sing-box, and a page with all of it for browsers. The last segment of the path is the\ntoken of a consumer, as in `https://example.com/sub/<token>`; the dashboard shows it. It comes\nfrom the password, and changes with it. The answer holds the password, so serve it over TLS\nonly.\n\nApps get what they take, going by what they say that they are. `?format=` with `links`,\n`base64`, `clash`, `sing-box` or `page` asks for one of them.",
+      "properties": {
+        "clash": {
+          "description": "A YAML file with settings for mihomo (Clash), relative to the configuration file, such as\nrules and groups of your own. The proxies are added to it, so it goes without `proxies`, and\nits groups take them with `include-all: true`. Default: everything goes through the\nquickest, or the one that the user picks, but for private networks.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "The host name or the IP address that leads to the listeners without `public`. Default: the\nhost name that the subscription is asked for at.",
+          "maxLength": 254,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "listeners": {
+          "description": "The listeners to tell of, in this order; consumers are told of those that they may use.\nThose with protocol `socks5`, `http_proxy` and `mixed` have to be named here, as they do not\nencrypt by themselves. Default: every one with protocol `shadowsocks`, `trojan`, `vless` or\n`hysteria2`.",
+          "items": {
+            "pattern": "^[a-z0-9_-]{1,64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sing_box": {
+          "description": "A JSON file with settings for sing-box, relative to the configuration file. The proxies are\nadded to its `outbounds`, and its groups take them where they name the outbound `\"*\"`.\nDefault: the same as with `clash`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "What apps call it. Default: the host name that it is asked for at.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "update_interval": {
+          "description": "How often apps should ask again. They count in whole hours. Default: `\"24h\"`.",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"

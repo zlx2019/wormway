@@ -172,6 +172,12 @@ impl Certificates {
             .collect()
     }
 
+    /// Returns the details of certificate `name`, if it is in effect.
+    pub fn info(&self, name: &Name) -> Option<CertificateInfo> {
+        let snapshot = self.published.snapshot.load();
+        Some(snapshot.certificates.get(name)?.info.clone())
+    }
+
     /// Reads a certificate chain and its private key from PEM text, as ACME issues them, and
     /// checks that the key belongs to the leaf certificate. It parses the key, which takes some
     /// CPU time.

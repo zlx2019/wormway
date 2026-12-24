@@ -3,14 +3,15 @@
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use super::Admin;
 use super::error::ApiError;
 
-/// Lets a request through only if it carries `Authorization: Bearer <token>`.
+/// Lets a request through only if it carries `Authorization: Bearer <token>`. Browsers do not keep
+/// the answers: there are passwords and keys in them.
 pub(crate) async fn authorize(
     State(admin): State<Arc<Admin>>,
     request: Request,
@@ -22,7 +23,12 @@ pub(crate) async fn authorize(
         .and_then(|value| value.to_str().ok())
         .and_then(bearer);
     if presented.is_some_and(|token| admin.token.matches(token)) {
-        next.run(request).await
+        let mut response = next.run(request).await;
+        let no_store = HeaderValue::from_static("no-store");
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, no_store);
+        response
     } else {
         ApiError::new(
             StatusCode::UNAUTHORIZED,

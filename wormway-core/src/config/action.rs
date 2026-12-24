@@ -1,12 +1,13 @@
 //! What a route does with the requests it takes: forward them to an upstream, redirect them,
-//! answer them or serve files, and the changes made to requests and responses on the way.
+//! answer them, serve files or subscriptions, and the changes made to requests and responses on the
+//! way.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{HeaderName, HeaderValue, Name, Template, TextRegex};
+use super::{HeaderName, HeaderValue, Name, Subscription, Template, TextRegex};
 
 /// What a route does with a request, from [`super::Route::action`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub enum Action<'a> {
     Respond(&'a Respond),
     /// Answer it with a file from a directory.
     Files(&'a Files),
+    /// Answer it with what a consumer needs to use the proxies.
+    Subscription(&'a Subscription),
 }
 
 /// An upstream that shares the requests of a route with others.
