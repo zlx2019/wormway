@@ -661,8 +661,9 @@ async fn keeps_to_the_speed_of_the_server() {
     let both = async { tokio::join!(writer.write_all(&much), reader.read_exact(&mut answer)) };
     let (written, read) = soon(both).await;
     assert!(written.is_ok() && read.is_ok() && answer == much);
+    // Not the second and a half that it takes at that speed: some may leave at once.
     assert!(
-        began.elapsed() > Duration::from_millis(1300),
+        began.elapsed() > Duration::from_secs(1),
         "{:?}",
         began.elapsed()
     );
