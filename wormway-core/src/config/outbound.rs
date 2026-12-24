@@ -5,18 +5,23 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Hysteria2Client, Secret, ShadowsocksMethod, TargetAddress, UpstreamTls};
+use super::{
+    Hysteria2Client, OutboundGroup, Secret, ShadowsocksMethod, TargetAddress, UpstreamTls,
+};
 
-/// A way out for connections, which rules and upstreams name: through another proxy, or from
-/// certain addresses of this machine.
+/// A way out for connections, which rules and upstreams name: through another proxy, from certain
+/// addresses of this machine, or through whichever of several others works best.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Outbound {
     /// How connections get out: `"socks5"`, `"http_proxy"`, `"shadowsocks"`, `"trojan"`, `"vless"` or
-    /// `"hysteria2"` for another proxy that speaks it, or `"direct"` for straight to their
-    /// destination, from the addresses in `bind`.
+    /// `"hysteria2"` for another proxy that speaks it, `"direct"` for straight to their
+    /// destination, from the addresses in `bind`, or `"group"` for one of the outbounds in `group`.
     pub protocol: OutboundProtocol,
+    /// The outbounds to choose from, and how, for `"group"`, which has no other settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<OutboundGroup>,
     /// The other proxy, such as `"proxy.example.com:1080"`. It looks up the names of destinations
     /// itself, and decides who gets where. If it is a listener of this same Wormway, the rules
     /// have to keep what comes in there from going out this way again.
@@ -70,7 +75,8 @@ impl Outbound {
     /// Whether datagrams go out this way.
     pub fn udp(&self) -> bool {
         match self.protocol {
-            OutboundProtocol::Direct => true,
+            // Groups choose one of those that take them.
+            OutboundProtocol::Direct | OutboundProtocol::Group => true,
             OutboundProtocol::Socks5 => self.udp.unwrap_or(self.tls.is_none()),
             OutboundProtocol::HttpProxy => false,
             OutboundProtocol::Shadowsocks
@@ -115,6 +121,8 @@ pub enum OutboundProtocol {
     Vless,
     /// Through a Hysteria 2 server, over QUIC: one connection carries everything.
     Hysteria2,
+    /// Through one of several other outbounds.
+    Group,
 }
 
 impl OutboundProtocol {
@@ -138,6 +146,7 @@ impl fmt::Display for OutboundProtocol {
             Self::Trojan => "trojan",
             Self::Vless => "vless",
             Self::Hysteria2 => "hysteria2",
+            Self::Group => "group",
         })
     }
 }
@@ -181,6 +190,10 @@ mod tests {
                 "protocol = \"hysteria2\"\nhysteria2 = { send = \"5MiB\" }\n",
                 true,
             ),
+            (
+                "protocol = \"group\"\ngroup = { members = [\"a\"] }\n",
+                true,
+            ),
         ] {
             let outbound: Outbound = toml::from_str(text).unwrap();
             assert_eq!(outbound.udp(), datagrams, "{text}");
@@ -190,6 +203,7 @@ mod tests {
             ("shadowsocks", false),
             ("trojan", true),
             ("hysteria2", true),
+            ("group", false),
         ] {
             let outbound = format!("protocol = \"{protocol}\"\n");
             let outbound: Outbound = toml::from_str(&outbound).unwrap();

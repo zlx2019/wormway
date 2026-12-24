@@ -8,6 +8,7 @@ mod connections;
 mod credentials;
 mod entity;
 mod error;
+mod groups;
 mod status;
 mod usage;
 
@@ -80,6 +81,7 @@ impl Admin {
         let protected = Router::new()
             .route("/api/v1/status", get(status::status))
             .route("/api/v1/status/upstreams", get(status::upstreams))
+            .route("/api/v1/status/outbounds", get(groups::status))
             .route("/api/v1/status/certificates", get(certificates::status))
             .route("/api/v1/status/consumers", get(usage::consumers))
             .route("/api/v1/stats", get(status::stats))
@@ -101,6 +103,7 @@ impl Admin {
                 "/api/v1/certificates/{name}/renew",
                 post(certificates::renew),
             )
+            .route("/api/v1/outbounds/{name}/check", post(groups::check))
             .route(
                 "/api/v1/consumers/{name}/password",
                 put(credentials::set_password),

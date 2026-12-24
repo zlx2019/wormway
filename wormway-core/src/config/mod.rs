@@ -19,6 +19,7 @@ mod duration;
 mod error;
 mod error_pages;
 mod fingerprint;
+mod group;
 mod http;
 mod hysteria2;
 mod limit;
@@ -59,6 +60,7 @@ pub use duration::{Duration, ParseDurationError};
 pub use error::{ConfigError, Issue, ParseError, Position};
 pub use error_pages::{ErrorPages, ErrorStatus, InvalidErrorStatus};
 pub use fingerprint::{Fingerprint, InvalidFingerprint};
+pub use group::{CheckUrl, GroupPick, InvalidCheckUrl, OutboundGroup};
 pub use http::{
     HeaderName, HeaderValue, InvalidHeaderName, InvalidHeaderValue, InvalidMethod, Method,
 };

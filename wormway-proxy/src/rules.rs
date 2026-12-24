@@ -109,7 +109,7 @@ impl Rules {
     pub(crate) async fn decide(
         &self,
         asked: &Asked<'_>,
-        addresses: &mut Addresses<'_>,
+        addresses: &Addresses<'_>,
     ) -> (&Arc<Outbound>, Option<&Name>) {
         for rule in self.rules.iter().filter(|rule| rule.matches(asked)) {
             if let Some(networks) = &rule.ips {
@@ -321,8 +321,8 @@ mod tests {
             destination: &destination,
             transport: Transport::Tcp,
         };
-        let mut addresses = Addresses::new(&resolver, &destination.host);
-        let (outbound, rule) = rules.decide(&asked, &mut addresses).await;
+        let addresses = Addresses::new(&resolver, &destination.host);
+        let (outbound, rule) = rules.decide(&asked, &addresses).await;
         let rule = rule.map_or_else(|| "-".to_owned(), Name::to_string);
         (rule, outbound.name().to_string())
     }

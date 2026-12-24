@@ -19,6 +19,7 @@ mod connections;
 mod consumers;
 mod datagram;
 mod engine;
+mod groups;
 mod handover;
 mod health;
 mod host;
@@ -45,6 +46,7 @@ pub use datagram::{
     send_datagram, send_datagram_to,
 };
 pub use engine::{Engine, Staged};
+pub use groups::{GroupReport, GroupsReport, MemberReport, MemberState};
 pub use handover::{Decrypted, Handover, Inside, TlsFacts};
 pub use health::{HealthReport, TargetReport, TargetState, UpstreamReport};
 pub use inbox::{Batch, Inbox, Reader};

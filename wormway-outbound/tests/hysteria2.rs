@@ -22,7 +22,7 @@ use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use wormway_core::config::{Config, DnsSettings, Transport};
 use wormway_dns::Resolver;
-use wormway_outbound::{Connected, Destination, Exit, Outbound, Outbounds, Trail};
+use wormway_outbound::{Addresses, Connected, Destination, Exit, Outbound, Outbounds, Trail};
 use wormway_protocols::hysteria2::{Answer, Request, SignIn, Welcome};
 use wormway_quic::{Speed, Stream};
 use wormway_runtime::Engine;
@@ -289,7 +289,10 @@ async fn connect(outbound: &Outbound) -> Result<Connected, String> {
 /// Does the same with this `port`, for something that has gone through `trail` already.
 async fn connect_after(outbound: &Outbound, port: u16, trail: &Trail) -> Result<Connected, String> {
     let destination = Destination::parse(&format!("site.test:{port}")).expect("a destination");
-    let connecting = soon(outbound.connect(&destination, &[], trail)).await;
+    // Nobody looks it up here.
+    let resolver = Resolver::new(DnsSettings::default());
+    let addresses = Addresses::new(&resolver, &destination.host);
+    let connecting = soon(outbound.connect(&destination, &addresses, trail)).await;
     connecting.map_err(|error| error.to_string())
 }
 
@@ -307,7 +310,7 @@ async fn echo(connected: &mut Connected, bytes: &[u8]) -> io::Result<()> {
 
 /// Opens the way for the datagrams of a client through `outbound`.
 async fn open_datagrams(outbound: &Outbound) -> Result<Exit, String> {
-    let opened = soon(outbound.open_datagrams(&Trail::default())).await;
+    let opened = outbound.open_datagrams(&Trail::default(), LIMIT).await;
     opened.map_err(|error| error.to_string())
 }
 
@@ -536,6 +539,30 @@ async fn leaves_what_the_server_has_forgotten() {
         passed > Duration::from_secs(8) && passed < Duration::from_secs(14),
         "{passed:?}"
     );
+}
+
+/// While a server is silent, nobody gets a connection that may lead nowhere, but for those who come
+/// before anybody can know: the others wait for a sign of it.
+#[tokio::test]
+async fn waits_for_a_sign_of_the_server() {
+    let near = Near::new();
+    let far = Far::start(near.dir.path(), Manner::default());
+    let way = Way::to(far.address).await;
+    let outbound = near.outbound(way.address, "").await;
+    let mut before = connect(&outbound).await.expect("connected");
+    echo(&mut before, b"hello").await.expect("echo");
+    way.turn(None);
+    let began = Instant::now();
+    connect(&outbound).await.expect("nobody knows yet");
+    assert!(began.elapsed() < Duration::from_millis(200));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let waiting = tokio::spawn(async move { connect(&outbound).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished());
+    way.turn(Some(far.address));
+    let connected = soon(waiting).await.expect("no panic");
+    let mut connected = connected.expect("connected");
+    echo(&mut connected, b"hello").await.expect("echo");
 }
 
 /// What is on a connection goes on after there was no way to the server for a while, even though

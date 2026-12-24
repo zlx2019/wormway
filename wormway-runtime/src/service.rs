@@ -15,6 +15,7 @@ use crate::connections::Connections;
 use crate::consumers::AccountsReport;
 use crate::datagram::{DatagramClient, StartedFlow};
 use crate::engine::Engine;
+use crate::groups::GroupsReport;
 use crate::handover::{Decrypted, Handover};
 use crate::health::HealthReport;
 use crate::quic::{Newcomer, QuicSettings};
@@ -112,8 +113,8 @@ pub trait ServiceFactory: Send + Sync + 'static {
 }
 
 /// Service factories by protocol, the engines that build their shared state, and the reports
-/// of the health of the upstreams, of the certificates, of ACME, of the consumers and of the
-/// traffic. A listener whose protocol has no factory is rejected.
+/// of the health of the upstreams, of the groups of outbounds, of the certificates, of ACME, of the
+/// consumers and of the traffic. A listener whose protocol has no factory is rejected.
 #[derive(Default)]
 pub struct Services {
     /// The factory of each available protocol.
@@ -122,6 +123,8 @@ pub struct Services {
     engines: Vec<Arc<dyn Engine>>,
     /// Reports the health of the upstreams, if a service has upstreams.
     health: Option<Arc<dyn HealthReport>>,
+    /// Reports the groups of outbounds and looks at them on request, if there are outbounds.
+    groups: Option<Arc<dyn GroupsReport>>,
     /// Reports the certificates in effect, if a service has certificates.
     tls: Option<Arc<dyn TlsReport>>,
     /// Reports the certificates that ACME manages and renews them on request, if ACME runs.
@@ -155,6 +158,11 @@ impl Services {
     /// Sets the report of the health of the upstreams, replacing any previous one.
     pub fn set_health_report(&mut self, report: impl HealthReport) {
         self.health = Some(Arc::new(report));
+    }
+
+    /// Sets the report of the groups of outbounds, replacing any previous one.
+    pub fn set_groups_report(&mut self, report: impl GroupsReport) {
+        self.groups = Some(Arc::new(report));
     }
 
     /// Sets the report of the certificates in effect, replacing any previous one.
@@ -195,6 +203,11 @@ impl Services {
     /// Returns the report of the health of the upstreams, if any.
     pub(crate) fn health_report(&self) -> Option<&Arc<dyn HealthReport>> {
         self.health.as_ref()
+    }
+
+    /// Returns the report of the groups of outbounds, if any.
+    pub(crate) fn groups_report(&self) -> Option<&Arc<dyn GroupsReport>> {
+        self.groups.as_ref()
     }
 
     /// Returns the report of the certificates in effect, if any.

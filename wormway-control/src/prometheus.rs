@@ -4,7 +4,9 @@ use std::fmt::Write;
 use std::time::{Duration, UNIX_EPOCH};
 
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
-use wormway_runtime::{CertificateReport, ConsumerReport, TargetState, UpstreamReport};
+use wormway_runtime::{
+    CertificateReport, ConsumerReport, GroupReport, MemberState, TargetState, UpstreamReport,
+};
 
 /// Upper bounds of the buckets of every histogram, in seconds: from 5 milliseconds to a minute.
 const BUCKETS: [f64; 13] = [
@@ -106,6 +108,46 @@ pub(crate) fn write_state(
                 "{name}{{certificate=\"{}\"}} {expiry}",
                 certificate.name
             );
+        }
+        out.push('\n');
+    }
+}
+
+/// Returns a number for the state of a member of a group, if it has one.
+type Reading = fn(&MemberState) -> Option<f64>;
+
+/// Writes how the members of each of `groups` are doing in the Prometheus text format, as
+/// [`write_state`] does.
+pub(crate) fn write_groups(out: &mut String, groups: &[GroupReport]) {
+    let families: [(&str, &str, Reading); 2] = [
+        (
+            "wormway_outbound_healthy",
+            "Whether an outbound of a group works: 1 when it has answered or nobody has looked yet, 0 when it has not.",
+            |state| Some(f64::from(u8::from(!matches!(state, MemberState::Down(_))))),
+        ),
+        (
+            "wormway_outbound_latency_seconds",
+            "How long an answer took the last time through an outbound of a group that works.",
+            |state| match state {
+                MemberState::Up(latency) => Some(latency.as_secs_f64()),
+                _ => None,
+            },
+        ),
+    ];
+    for (name, help, number) in families {
+        let numbers = groups.iter().flat_map(|group| {
+            let members = group.members.iter();
+            let numbers = members.filter_map(|member| Some((member, number(&member.state)?)));
+            numbers.map(|(member, number)| (&group.name, &member.name, number))
+        });
+        let mut numbers = numbers.peekable();
+        if numbers.peek().is_none() {
+            continue;
+        }
+        write_family(out, name, "gauge", help);
+        for (group, member, number) in numbers {
+            let labels = format!("group=\"{group}\",outbound=\"{member}\"");
+            let _ = writeln!(out, "{name}{{{labels}}} {number}");
         }
         out.push('\n');
     }

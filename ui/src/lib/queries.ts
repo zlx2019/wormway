@@ -46,6 +46,15 @@ export function useHealth() {
   })
 }
 
+/** The groups of outbounds and how their members are doing, refreshed while shown. */
+export function useGroups() {
+  return useQuery({
+    queryKey: ["groups"],
+    queryFn: api.groups,
+    refetchInterval: STATUS_INTERVAL,
+  })
+}
+
 /** The certificates and how they are doing, refreshed while shown. */
 export function useCertificates() {
   return useQuery({

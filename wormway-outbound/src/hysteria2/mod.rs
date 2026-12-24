@@ -55,7 +55,8 @@ impl Hysteria2 {
 
     /// Connects to `destination` through `server`, which speaks this, for something that goes through
     /// `trail`. It does not wait for the answer of the server, so that a client that has something to
-    /// say does not have to either. If there is no connection, reading from this one fails.
+    /// say does not have to either, unless the server has fallen silent. If there is no connection,
+    /// reading from this one fails.
     pub(crate) async fn connect(
         &self,
         server: &Arc<Server>,
@@ -65,12 +66,15 @@ impl Hysteria2 {
         let request = Request(destination.clone()).write();
         for _ in 0..CHANCES {
             let link = self.link(server, trail).await?;
-            if let Some(stream) = link.open(&request).await {
+            if let Some(stream) = link.open(&request).await
+                && link.is_there().await
+            {
                 return Ok(Connected {
                     stream: Stream::boxed(Answered::new(stream)),
                     peer: link.peer(),
                     // The link has it.
                     noted: None,
+                    member: None,
                 });
             }
         }
@@ -88,7 +92,7 @@ impl Hysteria2 {
             let link = self.link(server, trail).await?;
             if !link.takes_datagrams() {
                 let problem = format!("the proxy {} takes no datagrams", server.at);
-                return Err(ConnectError::outbound(problem));
+                return Err(ConnectError::no_datagrams(problem));
             }
             if let Some(session) = Session::open(&link) {
                 return Ok(session);

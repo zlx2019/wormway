@@ -41,10 +41,16 @@ const MAX_PEERS: usize = 1024;
 const MAX_ROUTES: usize = 4096;
 /// How many datagrams wait for their destination to be found.
 const WAITING: usize = 8;
+/// How long a way through an outbound of a group may take to open before another one is chosen.
+const NEXT_OUTBOUND: Duration = Duration::from_secs(4);
+/// How long datagrams go on through that one until the group is asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// Room for the largest datagram.
 const MAX_LEN: usize = 64 * 1024;
 /// Why destinations end that another proxy no longer leads to.
 const WAY_CLOSED: &str = "the next proxy closed the way";
+/// Why destinations end that there is a better way to.
+const WAY_LEFT: &str = "the next proxy does not work any longer, but another one does";
 
 thread_local! {
     /// What the datagrams of this thread are received into, so that no client holds room of its
@@ -133,6 +139,8 @@ struct Peer {
     _listing: Option<Listing>,
     /// When something last did.
     heard: Instant,
+    /// The group that has chosen the way, and when it was asked last.
+    group: Option<(Arc<Outbound>, Instant)>,
 }
 
 /// What was found out about a destination.
@@ -143,6 +151,8 @@ struct LookedUp {
     destination: Destination,
     /// Where it is.
     found: Result<Found, Refusal>,
+    /// The IDs of outbounds of a group that turned out not to lead there.
+    tried: Vec<u64>,
 }
 
 /// What became of a way that was to be opened.
@@ -237,13 +247,18 @@ impl Datagrams {
         };
         let waiting = vec![payload.into()];
         self.routes.insert(written.into(), Route::Unknown(waiting));
+        self.look_up(written.into(), destination, Vec::new())
+    }
+
+    /// Looks up where `destination` is, which the client writes as `written`, and how to get there
+    /// if not through the outbounds with the IDs `tried`.
+    fn look_up(&mut self, written: Mark, destination: Destination, tried: Vec<u64>) -> Pass {
         let lookup = look_up(
             self.service.clone(),
             self.rules.clone(),
             self.client.address.ip(),
             self.consumer.clone(),
-            written.into(),
-            destination,
+            (written, destination, tried),
         );
         // Most of the time there is nothing to wait for.
         match ready_or_spawn(&mut self.lookups, lookup) {
@@ -256,10 +271,10 @@ impl Datagrams {
     /// way there is open.
     fn arrive(&mut self, looked_up: LookedUp) -> Pass {
         let found = looked_up.found.as_ref().ok();
-        let found = found.filter(|found| found.addresses.is_ok());
-        let Some(outbound) = found.map(|found| found.outbound.clone()) else {
+        let Some(found) = found.filter(|found| found.addresses.is_ok()) else {
             return self.settle(looked_up);
         };
+        let (outbound, has_others) = (found.outbound.clone(), found.group.is_some());
         let id = outbound.id();
         match self.ways.iter_mut().find(|way| way.id == id) {
             Some(way) => match &mut way.state {
@@ -272,6 +287,11 @@ impl Datagrams {
             None => {
                 self.ways.push(Way::opening(&outbound, looked_up));
                 let limit = self.service.connect_timeout;
+                let limit = if has_others {
+                    limit.min(NEXT_OUTBOUND)
+                } else {
+                    limit
+                };
                 let opening = open(outbound, self.trail.clone(), limit);
                 match ready_or_spawn(&mut self.openings, opening) {
                     Some(opened) => self.enter(opened),
@@ -303,6 +323,13 @@ impl Datagrams {
         for mut looked_up in waiting {
             if let (Ok(found), Some(refusal)) = (&mut looked_up.found, &refusal) {
                 found.addresses = Err(refusal.clone());
+                looked_up.tried.push(opened.id);
+                let (to, tried) = (&looked_up.destination, &looked_up.tried);
+                let group = found.group.as_ref();
+                if group.is_some_and(|group| group.choose(to, tried).is_some()) {
+                    pass = self.look_up(looked_up.written, looked_up.destination, looked_up.tried);
+                    continue;
+                }
             }
             pass = self.settle(looked_up);
         }
@@ -315,6 +342,7 @@ impl Datagrams {
             written,
             destination,
             found,
+            ..
         } = looked_up;
         let Some(Route::Unknown(waiting)) = self.routes.remove(&written) else {
             return Pass::On;
@@ -332,9 +360,9 @@ impl Datagrams {
             let way = self.ways.iter_mut().find(|way| way.id == id);
             let way = way.ok_or_else(|| Refusal::no_answer(WAY_CLOSED.to_owned()))?;
             let target = way.reach(&written, &addresses, destination.port, first)?;
-            Ok((id, target))
+            Ok((id, target, found.group))
         });
-        let (id, target) = match reached {
+        let (id, target, group) = match reached {
             Ok(reached) => reached,
             Err(refusal) => {
                 let wait = match refusal.status {
@@ -349,7 +377,7 @@ impl Datagrams {
         };
         let peer = target.written.clone();
         self.routes.insert(written, Route::To(id, peer.clone()));
-        self.greet(id, target, passage);
+        self.greet(id, target, group, passage);
         let Some(way) = self.ways.iter_mut().find(|way| way.id == id) else {
             return Pass::On;
         };
@@ -360,15 +388,23 @@ impl Datagrams {
         pass.unwrap_or(Pass::On)
     }
 
-    /// Keeps track of the peer at `target`, through the way with this ID, unless it is known by
-    /// another name already. `passage` is its line in the access log.
-    fn greet(&mut self, id: u64, target: Target, mut passage: Passage) {
+    /// Keeps track of the peer at `target`, through the way with this ID, which `group` has chosen
+    /// if there is one, unless it is known by another name already. `passage` is its line in the
+    /// access log.
+    fn greet(
+        &mut self,
+        id: u64,
+        target: Target,
+        group: Option<Arc<Outbound>>,
+        mut passage: Passage,
+    ) {
         let known = |way: &Way| way.id == id && way.peers.contains_key(&target.written);
         if self.ways.iter().any(known) {
             passage.withdraw();
             return;
         }
         self.make_room();
+        let now = Instant::now();
         passage.target = Some(target.address);
         passage.status = 200;
         passage.error = Some(CUT.into());
@@ -376,8 +412,9 @@ impl Datagrams {
             tally: passage.count_with(self.whole.part()),
             _listing: passage.list(),
             passage,
-            heard: Instant::now(),
+            heard: now,
             target,
+            group: group.map(|group| (group, now)),
         };
         if let Some(way) = self.ways.iter_mut().find(|way| way.id == id) {
             way.peers.insert(peer.target.written.clone(), peer);
@@ -397,7 +434,7 @@ impl Datagrams {
             Some((heard, way, key))
         });
         if let Some((_, way, key)) = oldest.min_by_key(|(heard, ..)| *heard) {
-            way.forget(&key);
+            way.forget(&key, None);
         }
     }
 
@@ -540,8 +577,14 @@ impl Way {
     }
 
     /// Sends `payload` to the peer that is marked `peer`, and counts it. Returns `None` if there
-    /// is none.
+    /// is none, or if it had better be reached in another way by now.
     fn send(&mut self, peer: &[u8], payload: &[u8]) -> Option<Pass> {
+        if self.peers.get_mut(peer)?.is_left(self.id) {
+            self.forget(peer, Some(WAY_LEFT));
+            // Once the proxy is back, it may not know this one any longer.
+            self.stale = true;
+            return None;
+        }
         let peer = self.peers.get_mut(peer)?;
         if let WayState::Open(exit) = &mut self.state {
             let _ = exit.send(&peer.target, payload);
@@ -574,13 +617,13 @@ impl Way {
         Some(peer.count(direction, bytes))
     }
 
-    /// Forgets the peer that is marked `key`.
-    fn forget(&mut self, key: &[u8]) {
+    /// Forgets the peer that is marked `key`, because of `error` if there is one.
+    fn forget(&mut self, key: &[u8], error: Option<&'static str>) {
         if let Some(aliases) = &mut self.aliases {
             aliases.retain(|_, peer| **peer != *key);
         }
         if let Some(peer) = self.peers.remove(key) {
-            peer.end(None);
+            peer.end(error);
         }
     }
 
@@ -607,6 +650,19 @@ impl Way {
 }
 
 impl Peer {
+    /// Whether the group that has chosen the way with the ID `way` would have datagrams go another
+    /// way by now, as far as it was asked just now.
+    fn is_left(&mut self, way: u64) -> bool {
+        let Some((group, asked)) = &mut self.group else {
+            return false;
+        };
+        if asked.elapsed() < ASK_AGAIN {
+            return false;
+        }
+        *asked = Instant::now();
+        group.leaves(way)
+    }
+
     /// Counts `bytes` that went `direction`.
     fn count(&mut self, direction: Direction, bytes: usize) -> Pass {
         self.heard = Instant::now();
@@ -641,25 +697,22 @@ fn ready_or_spawn<T: Send + 'static>(
 /// Opens the way through `outbound` for what has gone through `trail` before, unless it takes longer
 /// than `limit`.
 async fn open(outbound: Arc<Outbound>, trail: Trail, limit: Duration) -> Opened {
-    let opened = tokio::time::timeout(limit, outbound.open_datagrams(&trail)).await;
+    let opened = outbound.open_datagrams(&trail, limit).await;
     Opened {
         id: outbound.id(),
-        exit: match opened {
-            Ok(opened) => opened.map_err(Refusal::from),
-            Err(_) => Err(Refusal::timed_out()),
-        },
+        exit: opened.map_err(Refusal::from),
     }
 }
 
 /// Finds out where `destination` is that a client at `client`, who is `consumer`, writes as
-/// `written`, and whether it may go there by `rules`.
+/// `written`, and whether it may go there by `rules`. The outbounds with the IDs `tried` do not
+/// count.
 async fn look_up(
     service: Arc<ProxyService>,
     rules: Arc<Rules>,
     client: IpAddr,
     consumer: Option<Name>,
-    written: Mark,
-    destination: Destination,
+    (written, destination, tried): (Mark, Destination, Vec<u64>),
 ) -> LookedUp {
     let asked = Asked {
         listener: &service.listener,
@@ -668,11 +721,12 @@ async fn look_up(
         destination: &destination,
         transport: Transport::Udp,
     };
-    let finding = service.find(&rules, &asked);
+    let finding = service.find(&rules, &asked, &tried);
     let found = tokio::time::timeout(service.connect_timeout, finding).await;
     LookedUp {
         found: found.map_err(|_| Refusal::timed_out()),
         written,
         destination,
+        tried,
     }
 }

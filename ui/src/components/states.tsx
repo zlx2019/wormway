@@ -1,8 +1,9 @@
+import { CircleDashedIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
 import { State } from "@/components/charts"
-import type { CertificateStatus, TargetHealth } from "@/lib/api"
-import { daysUntil, formatTime } from "@/lib/format"
+import type { CertificateStatus, MemberHealth, TargetHealth } from "@/lib/api"
+import { daysUntil, formatSeconds, formatTime } from "@/lib/format"
 
 /** Days before the end of its validity from which a certificate is shown as expiring. */
 export const EXPIRING_DAYS = 14
@@ -47,6 +48,42 @@ export function TargetState({ target }: { target: TargetHealth }) {
         {t(`health.${target.state}`)}
         {target.backup && ` · ${t("upstreams.backup")}`}
       </span>
+    </State>
+  )
+}
+
+/** A member of a group of outbounds with its state; the reason and the time of the last look show on
+ * hover. */
+export function MemberState({ member }: { member: MemberHealth }) {
+  const { t, i18n } = useTranslation()
+  const state = t(`groups.${member.state}`)
+  const time =
+    member.checked === null ? null : formatTime(member.checked, i18n.language)
+  const details = [state, member.reason, time && t("groups.checked", { time })]
+  const title = details.filter(Boolean).join(" · ")
+  const words = (
+    <>
+      <span className="font-mono text-xs">{member.name}</span>
+      <span className="text-muted-foreground text-xs">
+        {member.latency === null ? state : formatSeconds(member.latency)}
+        {member.picked && ` · ${t("groups.picked")}`}
+      </span>
+    </>
+  )
+  if (member.state === "unknown") {
+    return (
+      <span className="inline-flex items-center gap-1" title={title}>
+        <CircleDashedIcon
+          className="size-4 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
+        {words}
+      </span>
+    )
+  }
+  return (
+    <State level={member.state === "up" ? "good" : "critical"} title={title}>
+      {words}
     </State>
   )
 }

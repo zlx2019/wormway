@@ -662,6 +662,31 @@
       ],
       "type": "object"
     },
+    "GroupPick": {
+      "description": "Which member of an [`OutboundGroup`] connections go through.",
+      "oneOf": [
+        {
+          "const": "fastest",
+          "description": "The one that answers in the shortest time. Another one has to be 50 ms faster to take its\nplace, so that connections do not change sides all the time.",
+          "type": "string"
+        },
+        {
+          "const": "first",
+          "description": "The first one in the list. Those behind it are for when it does not work.",
+          "type": "string"
+        },
+        {
+          "const": "round_robin",
+          "description": "One after the other.",
+          "type": "string"
+        },
+        {
+          "const": "consistent_hash",
+          "description": "The same one for everything that goes to the same site, which then sees one address only.",
+          "type": "string"
+        }
+      ]
+    },
     "HashKey": {
       "description": "What `consistent_hash` hashes: `\"client_ip\"`, `\"uri\"`, `{ header = \"X-User\" }` or\n`{ cookie = \"session\" }`.",
       "oneOf": [
@@ -1411,7 +1436,7 @@
     },
     "Outbound": {
       "additionalProperties": false,
-      "description": "A way out for connections, which rules and upstreams name: through another proxy, or from\ncertain addresses of this machine.",
+      "description": "A way out for connections, which rules and upstreams name: through another proxy, from certain\naddresses of this machine, or through whichever of several others works best.",
       "properties": {
         "address": {
           "description": "The other proxy, such as `\"proxy.example.com:1080\"`. It looks up the names of destinations\nitself, and decides who gets where. If it is a listener of this same Wormway, the rules\nhave to keep what comes in there from going out this way again.",
@@ -1427,6 +1452,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "group": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/OutboundGroup"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The outbounds to choose from, and how, for `\"group\"`, which has no other settings."
         },
         "hysteria2": {
           "allOf": [
@@ -1471,7 +1507,7 @@
               "$ref": "#/definitions/OutboundProtocol"
             }
           ],
-          "description": "How connections get out: `\"socks5\"`, `\"http_proxy\"`, `\"shadowsocks\"`, `\"trojan\"`, `\"vless\"` or\n`\"hysteria2\"` for another proxy that speaks it, or `\"direct\"` for straight to their\ndestination, from the addresses in `bind`."
+          "description": "How connections get out: `\"socks5\"`, `\"http_proxy\"`, `\"shadowsocks\"`, `\"trojan\"`, `\"vless\"` or\n`\"hysteria2\"` for another proxy that speaks it, `\"direct\"` for straight to their\ndestination, from the addresses in `bind`, or `\"group\"` for one of the outbounds in `group`."
         },
         "tls": {
           "anyOf": [
@@ -1501,6 +1537,58 @@
       },
       "required": [
         "protocol"
+      ],
+      "type": "object"
+    },
+    "OutboundGroup": {
+      "additionalProperties": false,
+      "description": "Settings of an outbound with protocol `group`: several others, one of which each connection goes\nthrough.",
+      "properties": {
+        "interval": {
+          "description": "How often that happens, for as long as something goes through the group. Members that do not\nwork are tried again every 30 seconds. Default: `\"5m\"`.",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "members": {
+          "description": "The names of the outbounds, among which there may be other groups and `\"direct\"`. A\nconnection that does not get out through the one that was picked tries the others.",
+          "items": {
+            "pattern": "^[a-z0-9_-]{1,64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "pick": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GroupPick"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which one connections go through, among those that work. Default: `\"fastest\"`."
+        },
+        "timeout": {
+          "description": "How long it may take. Default: `\"5s\"`.",
+          "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "What is fetched through every member to find out which of them work, and how long they take:\nan address with `http://` or `https://`, which has to answer with a status from 200 to 399.\nDefault: `\"https://www.gstatic.com/generate_204\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "members"
       ],
       "type": "object"
     },
@@ -1540,6 +1628,11 @@
         {
           "const": "hysteria2",
           "description": "Through a Hysteria 2 server, over QUIC: one connection carries everything.",
+          "type": "string"
+        },
+        {
+          "const": "group",
+          "description": "Through one of several other outbounds.",
           "type": "string"
         }
       ]

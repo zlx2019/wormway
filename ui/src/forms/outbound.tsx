@@ -1,22 +1,27 @@
 import { useId } from "react"
 import { useTranslation } from "react-i18next"
+import { useParams } from "react-router"
 
 import {
   Choice,
   Group,
   LinesSetting,
+  RowsSetting,
   SecretSetting,
   SelectSetting,
   SwitchSetting,
   TextSetting,
   useDraft,
+  useSetting,
 } from "@/components/draft"
+import { useNames } from "@/components/entity"
 import {
   Field,
   FieldDescription,
   FieldGroup,
   FieldLabel,
 } from "@/components/ui/field"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Switch } from "@/components/ui/switch"
 import { DEFAULT_METHOD, METHODS } from "@/forms/listener"
 import { TlsSection } from "@/forms/upstream"
@@ -26,23 +31,27 @@ import { without } from "@/lib/draft"
 /** What it takes to sign in to another proxy that knows its clients by a name. */
 const CREDENTIALS = ["username", "password"]
 
+/** What outbounds that do not lead to another proxy have nothing to do with. */
+const OF_PROXIES = [
+  "address",
+  ...CREDENTIALS,
+  "method",
+  "hysteria2",
+  "tls",
+  "udp",
+  "pipelining",
+]
+
 /** The protocols of outbounds, and the settings that each one does not have. */
 const PROTOCOLS = {
-  socks5: ["method", "hysteria2"],
-  http_proxy: ["method", "hysteria2", "udp", "pipelining"],
-  shadowsocks: ["username", "hysteria2", "tls", "pipelining"],
-  trojan: ["username", "method", "hysteria2", "pipelining"],
-  vless: ["username", "method", "hysteria2", "pipelining"],
-  hysteria2: ["username", "method", "pipelining"],
-  direct: [
-    "address",
-    ...CREDENTIALS,
-    "method",
-    "hysteria2",
-    "tls",
-    "udp",
-    "pipelining",
-  ],
+  socks5: ["group", "method", "hysteria2"],
+  http_proxy: ["group", "method", "hysteria2", "udp", "pipelining"],
+  shadowsocks: ["group", "username", "hysteria2", "tls", "pipelining"],
+  trojan: ["group", "username", "method", "hysteria2", "pipelining"],
+  vless: ["group", "username", "method", "hysteria2", "pipelining"],
+  hysteria2: ["group", "username", "method", "pipelining"],
+  direct: ["group", ...OF_PROXIES],
+  group: ["bind", ...OF_PROXIES],
 } as const
 
 /** A protocol of an outbound. */
@@ -72,7 +81,9 @@ export function OutboundForm() {
     update((current) => {
       const rest = without(current, PROTOCOLS[next])
       const changed: JsonObject = { ...rest, protocol: next }
-      if (isSealed(next)) {
+      if (next === "group") {
+        changed.group ??= { members: [] }
+      } else if (isSealed(next)) {
         changed.password ??= { env: "" }
       } else if (changed.username === undefined) {
         // One without a name is for the other protocols.
@@ -81,13 +92,16 @@ export function OutboundForm() {
       return changed
     })
   }
+  const hints = {
+    direct: t("outbounds.directHint"),
+    group: t("outbounds.groupHint"),
+  }
+  const isProxy = protocol !== "direct" && protocol !== "group"
   return (
     <FieldGroup>
       <Choice
         label={t("outbounds.protocol")}
-        hint={t(
-          protocol === "direct" ? "outbounds.directHint" : "outbounds.proxyHint"
-        )}
+        hint={isProxy ? t("outbounds.proxyHint") : hints[protocol]}
         value={protocol}
         options={[
           { value: "socks5", label: t("outbounds.socks5") },
@@ -97,10 +111,12 @@ export function OutboundForm() {
           { value: "vless", label: t("outbounds.vless") },
           { value: "hysteria2", label: t("outbounds.hysteria2") },
           { value: "direct", label: t("outbounds.direct") },
+          { value: "group", label: t("outbounds.group") },
         ]}
         onChange={(next) => choose(next as Protocol)}
       />
-      {protocol !== "direct" && (
+      {protocol === "group" && <GroupSettings />}
+      {isProxy && (
         <>
           <TextSetting
             path="address"
@@ -120,7 +136,7 @@ export function OutboundForm() {
         </>
       )}
       {protocol === "hysteria2" && <Hysteria2Settings />}
-      {protocol !== "direct" && protocol !== "http_proxy" && (
+      {isProxy && protocol !== "http_proxy" && (
         <SwitchSetting
           path="udp"
           label={t("outbounds.udp")}
@@ -135,12 +151,14 @@ export function OutboundForm() {
           hint={t("outbounds.pipeliningHint")}
         />
       )}
-      <LinesSetting
-        path="bind"
-        label={t("outbounds.bind")}
-        hint={t("outbounds.bindHint")}
-        placeholder="192.0.2.10"
-      />
+      {protocol !== "group" && (
+        <LinesSetting
+          path="bind"
+          label={t("outbounds.bind")}
+          hint={t("outbounds.bindHint")}
+          placeholder="192.0.2.10"
+        />
+      )}
       {(protocol === "socks5" || protocol === "http_proxy") && (
         <TlsSection hint={t("outbounds.tlsHint")} />
       )}
@@ -151,6 +169,78 @@ export function OutboundForm() {
         <TlsSection hint={t("outbounds.tlsQuicHint")} needed={true} />
       )}
     </FieldGroup>
+  )
+}
+
+/** The ways in which a group chooses among its members. */
+const PICKS = ["fastest", "first", "round_robin", "consistent_hash"] as const
+
+/** The members of a group, how it chooses among them, and how it finds out which of them work. */
+function GroupSettings() {
+  const { t } = useTranslation()
+  // A group is no member of itself.
+  const { name: own } = useParams()
+  const names = useNames("outbounds").filter((name) => name !== own)
+  const outbounds = [...names, "direct"]
+  const { value } = useSetting("group.members")
+  const chosen = Array.isArray(value) ? value : []
+  const pick = useSetting("group.pick").value
+  const current = PICKS.find((known) => known === pick) ?? "fastest"
+  return (
+    <>
+      <RowsSetting
+        path="group.members"
+        label={t("outbounds.members")}
+        hint={t("outbounds.membersHint")}
+        fresh={outbounds.find((name) => !chosen.includes(name)) ?? "direct"}
+        keep={true}
+        render={(item, change, readOnly) => (
+          <NativeSelect
+            value={String(item)}
+            className="w-full"
+            disabled={readOnly}
+            aria-label={t("outbounds.member")}
+            onChange={(event) => change(event.target.value)}
+          >
+            {[...new Set([...outbounds, String(item)])].map((name) => (
+              <NativeSelectOption key={name} value={name}>
+                {name === "direct" ? t("rules.direct") : name}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        )}
+      />
+      <SelectSetting
+        path="group.pick"
+        label={t("outbounds.pick")}
+        hint={t(`outbounds.pickHints.${current}`)}
+        options={PICKS.map((value) => ({
+          value,
+          label: t(`outbounds.picks.${value}`),
+        }))}
+        implied="fastest"
+      />
+      <Group title={t("outbounds.checks")} hint={t("outbounds.checksHint")}>
+        <TextSetting
+          path="group.url"
+          label={t("outbounds.url")}
+          hint={t("outbounds.urlHint")}
+          placeholder="https://www.gstatic.com/generate_204"
+        />
+        <TextSetting
+          path="group.interval"
+          label={t("outbounds.interval")}
+          hint={t("outbounds.intervalHint")}
+          placeholder="5m"
+        />
+        <TextSetting
+          path="group.timeout"
+          label={t("outbounds.timeout")}
+          hint={t("outbounds.timeoutHint")}
+          placeholder="5s"
+        />
+      </Group>
+    </>
   )
 }
 

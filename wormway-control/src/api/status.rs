@@ -288,11 +288,12 @@ pub(crate) async fn upstreams(State(admin): State<Arc<Admin>>) -> Json<Upstreams
 }
 
 /// `GET /metrics`: metrics in the Prometheus text format, with the state of the upstreams, the
-/// certificates and the consumers as it is now.
+/// groups of outbounds, the certificates and the consumers as it is now.
 pub(crate) async fn metrics(State(admin): State<Arc<Admin>>) -> impl IntoResponse {
     let mut text = admin.metrics.render();
     let (upstreams, certificates) = (admin.server.upstreams(), admin.server.certificates());
     prometheus::write_state(&mut text, &upstreams, &certificates);
+    prometheus::write_groups(&mut text, &admin.server.groups());
     prometheus::write_consumers(&mut text, &admin.server.consumers());
     (
         [(

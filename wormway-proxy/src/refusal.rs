@@ -156,6 +156,9 @@ impl From<ConnectError> for Refusal {
     /// Clients get to know what it is about their destination, and nothing about the way there.
     fn from(error: ConnectError) -> Self {
         let (status, reply, reason) = match error.failure {
+            // The logs need nothing else either.
+            Failure::Blocked => return Self::forbidden("blocked by a rule"),
+            Failure::NotPublic => return Self::forbidden("the destination is not on the internet"),
             Failure::NoSuchHost => (502, Reply::HostUnreachable, "no such host"),
             Failure::NotLookedUp => (
                 502,
@@ -167,6 +170,7 @@ impl From<ConnectError> for Refusal {
             Failure::HostUnreachable => (502, Reply::HostUnreachable, "host unreachable"),
             Failure::TimedOut => (504, Reply::HostUnreachable, "connecting timed out"),
             Failure::NotAllowed => (403, Reply::NotAllowed, "the next proxy does not allow it"),
+            Failure::NoDatagrams => (502, Reply::Failed, "the next proxy takes no datagrams"),
             Failure::Outbound | Failure::Other => (502, Reply::Failed, "connecting failed"),
         };
         Self {
@@ -192,6 +196,7 @@ mod tests {
             (Failure::HostUnreachable, 502, Reply::HostUnreachable),
             (Failure::TimedOut, 504, Reply::HostUnreachable),
             (Failure::NotAllowed, 403, Reply::NotAllowed),
+            (Failure::NoDatagrams, 502, Reply::Failed),
             (Failure::Outbound, 502, Reply::Failed),
             (Failure::Other, 502, Reply::Failed),
         ] {
@@ -201,6 +206,14 @@ mod tests {
             assert_eq!(told, (status, reply), "{failure:?}");
             assert!(!refusal.reason.contains("10.0.0.53"));
             assert_eq!(refusal.into_error(), "10.0.0.53 is down");
+        }
+        for (failure, reason) in [
+            (Failure::Blocked, "blocked by a rule"),
+            (Failure::NotPublic, "the destination is not on the internet"),
+        ] {
+            let detail = "outbound \"block\": leads nowhere".to_owned();
+            let refusal = Refusal::from(ConnectError { failure, detail });
+            assert_eq!(refusal, Refusal::forbidden(reason));
         }
     }
 

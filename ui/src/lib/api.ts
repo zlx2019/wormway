@@ -133,6 +133,25 @@ export interface UpstreamsHealth {
   }[]
 }
 
+/** How a member of a group of outbounds is doing. */
+export interface MemberHealth {
+  name: string
+  state: "up" | "down" | "unknown"
+  /** How long an answer took the last time, in seconds; null unless it is up. */
+  latency: number | null
+  /** When somebody has looked last; null when nobody has. */
+  checked: string | null
+  reason: string | null
+  /** Whether everything goes through this one. */
+  picked: boolean
+}
+
+/** A group of outbounds and how its members are doing. */
+export interface GroupHealth {
+  name: string
+  members: MemberHealth[]
+}
+
 /** A certificate of the configuration, the one presented and how ACME is doing with it. */
 export interface CertificateStatus {
   name: string
@@ -392,6 +411,13 @@ export const api = {
 
   /** The upstreams in effect and the health of their targets. */
   health: () => request<UpstreamsHealth>("/status/upstreams"),
+
+  /** The groups of outbounds in effect and how their members are doing. */
+  groups: () => request<{ groups: GroupHealth[] }>("/status/outbounds"),
+
+  /** Looks at every member of the group `name`, and returns what has come of it. */
+  checkGroup: (name: string) =>
+    request<GroupHealth>(`/outbounds/${name}/check`, { method: "POST" }),
 
   /** The certificates of the configuration in effect and how they are doing. */
   certificates: () =>

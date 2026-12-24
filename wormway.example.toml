@@ -197,11 +197,12 @@ match = { domains = ["corp.example.com"], ips = ["10.8.0.0/16"] }
 outbound = "office"
 
 # Ways out for connections, for rules and upstreams to name: through another proxy, "socks5",
-# "http_proxy" (which takes CONNECT), "shadowsocks", "trojan", "vless" or "hysteria2", or "direct"
-# from addresses of this machine. Another proxy looks names up itself and decides who gets where, so
-# private_networks of the listener does not hold for it. Datagrams go there as well, but not
-# through HTTP proxies, and are dropped by outbounds without them. What leads back to a listener
-# of this same file is stopped before it goes out the same way again.
+# "http_proxy" (which takes CONNECT), "shadowsocks", "trojan", "vless" or "hysteria2", "direct"
+# from addresses of this machine, or through one of a "group" of others. Another proxy looks names
+# up itself and decides who gets where, so private_networks of the listener does not hold for it.
+# Datagrams go there as well, but not through HTTP proxies, and are dropped by outbounds without
+# them. What leads back to a listener of this same file is stopped before it goes out the same way
+# again.
 [outbounds.office]
 protocol = "socks5"
 address = "10.8.0.1:1080"
@@ -244,6 +245,22 @@ hysteria2 = { send = "5MiB", receive = "25MiB" }   # salamander = "password" if 
 protocol = "direct"
 bind = ["192.0.2.10"]                    # addresses to connect from, in turn; destinations are
                                          # reached with the versions of IP among them only
+
+# Each connection goes through one of the members, which may be "direct" and other groups too. If
+# that one does not work, another one steps in at once.
+[outbounds.auto]
+protocol = "group"
+
+[outbounds.auto.group]
+members = ["fast", "far", "hidden"]
+pick = "fastest"                         # default; "first" takes the first one that works, "round_robin"
+                                         # one after the other, "consistent_hash" the same one for
+                                         # everything that goes to the same site
+url = "https://www.gstatic.com/generate_204"   # default; fetched through every member to see whether it
+                                         # works (status 200 to 399), and how long it takes
+interval = "5m"                          # default; as long as something goes through the group, and
+                                         # every 30 seconds through members that do not work
+timeout = "5s"                           # default
 
 # Requests go to the matching route with the highest priority; among equal ones, the most
 # specific: exact host, then wildcard host, then any host; then exact path, then regex, then the

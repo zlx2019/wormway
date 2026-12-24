@@ -17,7 +17,7 @@ use tokio_rustls::server::TlsStream;
 use wormway_accounts::{Account, Accounts, Counter};
 use wormway_core::config::{Listener, Name, PortRange, Protocol, Transport};
 use wormway_dns::Resolver;
-use wormway_outbound::{Addresses, ConnectError, Destination, Kind, Outbound, Trails};
+use wormway_outbound::{Addresses, Destination, Kind, Outbound, Trails};
 use wormway_protocols::shadowsocks::Replays;
 use wormway_runtime::{
     AccessLog, BoxError, BoxFuture, Connection, Connections, DatagramClient, Handover, Newcomer,
@@ -409,18 +409,22 @@ impl ProxyService {
         passage: &mut Passage,
     ) -> Result<Stream, Refusal> {
         let rules = self.rules()?;
-        let found = self
-            .find(&rules, &passage.asks(&self.listener, destination))
-            .await;
-        passage.rule = found.rule;
-        let outbound = passage.outbound.insert(found.outbound);
+        let guard = self.guard(&rules, destination.port, Transport::Tcp);
+        let addresses = Addresses::new(&self.shared.resolver, &destination.host);
+        let addresses = addresses.guarded(&guard);
+        let asked = passage.asks(&self.listener, destination);
+        let (outbound, rule) = rules.decide(&asked, &addresses).await;
+        passage.rule = rule.cloned();
+        passage.outbound = Some(outbound.clone());
         let transport = match self.protocol {
             Protocol::Hysteria2 => Transport::Udp,
             _ => Transport::Tcp,
         };
         let trail = passage.client.trail(&self.shared.trails, transport);
-        let addresses = found.addresses?;
         let connected = outbound.connect(destination, &addresses, &trail).await?;
+        if connected.member.is_some() {
+            passage.outbound = connected.member;
+        }
         passage.target = Some(connected.peer);
         passage.noted = connected.noted;
         Ok(connected.stream)
@@ -451,38 +455,42 @@ impl ProxyService {
         rules.ok_or_else(|| Refusal::no_answer("no rules yet".to_owned()))
     }
 
-    /// Finds out where what `asked` describes goes, by `rules`, and at which addresses its
-    /// destination is.
-    pub(crate) async fn find(&self, rules: &Rules, asked: &Asked<'_>) -> Found {
+    /// Returns what tells the addresses that clients may get to from others, for what goes to `port`
+    /// over `transport`. The ports of Wormway itself are those in `rules`.
+    fn guard<'a>(
+        &'a self,
+        rules: &'a Rules,
+        port: u16,
+        transport: Transport,
+    ) -> impl Fn(IpAddr) -> bool + 'a {
+        let own_ports = rules.own_ports(transport);
+        move |ip| self.private_networks || self.shared.guard.admits(ip, port, own_ports)
+    }
+
+    /// Finds out where the datagrams go that `asked` describes, by `rules`, and at which addresses
+    /// their destination is. If there are several outbounds to choose from, it is none with an ID
+    /// in `tried`.
+    pub(crate) async fn find(&self, rules: &Rules, asked: &Asked<'_>, tried: &[u64]) -> Found {
         let Destination { host, port } = asked.destination;
-        let mut addresses = Addresses::new(&self.shared.resolver, host);
-        let (outbound, rule) = rules.decide(asked, &mut addresses).await;
-        let (outbound, rule) = (outbound.clone(), rule.cloned());
+        let guard = self.guard(rules, *port, asked.transport);
+        let addresses = Addresses::new(&self.shared.resolver, host).guarded(&guard);
+        let (decided, rule) = rules.decide(asked, &addresses).await;
+        let chosen = decided.choose(asked.destination, tried);
+        let outbound = chosen.unwrap_or_else(|| decided.clone());
         let addresses = match outbound.kind() {
             Kind::Block => Err(Refusal::forbidden("blocked by a rule")),
-            _ if asked.transport == Transport::Udp && !outbound.takes_datagrams() => {
+            _ if !outbound.takes_datagrams() => {
                 Err(Refusal::forbidden("the outbound takes no datagrams"))
             }
             // What is there, and who may get to it, is up to the other proxy.
             Kind::Proxy => Ok(Vec::new()),
-            Kind::Direct => match addresses.get().await {
-                Ok(found) if self.private_networks => Ok(found.clone()),
-                Ok(found) => {
-                    let (guard, own_ports) = (&self.shared.guard, rules.own_ports(asked.transport));
-                    let mut found = found.clone();
-                    found.retain(|ip| guard.admits(*ip, *port, own_ports));
-                    if found.is_empty() {
-                        Err(Refusal::forbidden("the destination is not on the internet"))
-                    } else {
-                        Ok(found)
-                    }
-                }
-                Err(error) => Err(ConnectError::from(error.clone()).into()),
-            },
+            Kind::Direct => addresses.open().await.map_err(Refusal::from),
+            Kind::Group => Err(Refusal::no_answer("no outbound is left to try".to_owned())),
         };
         Found {
+            group: (decided.kind() == Kind::Group).then(|| decided.clone()),
             outbound,
-            rule,
+            rule: rule.cloned(),
             addresses,
         }
     }
@@ -490,8 +498,10 @@ impl ProxyService {
 
 /// Where a destination is, and how to get there.
 pub(crate) struct Found {
-    /// Where the rules send what goes there.
+    /// The outbound that leads there.
     pub(crate) outbound: Arc<Outbound>,
+    /// The group that has chosen it, if the rules leave that to one.
+    pub(crate) group: Option<Arc<Outbound>>,
     /// The rule that says so.
     pub(crate) rule: Option<Name>,
     /// Its addresses in the order to try them, at least one if it is reached straight, or why the

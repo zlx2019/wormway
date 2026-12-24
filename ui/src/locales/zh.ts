@@ -133,6 +133,14 @@ export const zh: Messages = {
     since: "自 {{time}}",
     until: "到 {{time}}",
   },
+  groups: {
+    up: "可用",
+    down: "不可用",
+    unknown: "尚未检查",
+    picked: "使用中",
+    checked: "检查于 {{time}}",
+    check: "立即检查",
+  },
   config: {
     title: "配置",
     description: "当前生效的动态配置。",
@@ -739,7 +747,7 @@ export const zh: Messages = {
   outbounds: {
     title: "出站",
     description:
-      "连接出去的方式，供代理规则和上游选用：经别的代理，或从本机指定的地址。",
+      "连接出去的方式，供代理规则和上游选用：经别的代理、从本机指定的地址，或在几个出站里自动选用最合适的一个。",
     new: "新建出站",
     protocol: "类型",
     socks5: "别的代理，SOCKS5",
@@ -749,9 +757,38 @@ export const zh: Messages = {
     vless: "别的代理，VLESS",
     hysteria2: "别的代理，Hysteria 2",
     direct: "直连，从指定的地址",
+    group: "由其他出站组成的分组",
+    leadsTo: "通往",
     proxyHint:
       "域名由对方代理解析，能去哪里也由它决定：监听器的内网限制对它不起作用。",
     directHint: "从下面的地址直连目的地。",
+    groupHint: "每个连接走其中一个成员，它不可用时立即换另一个。",
+    members: "成员",
+    member: "成员",
+    membersHint:
+      "其他出站（也可以是分组）或直连。按顺序使用第一个可用的成员时，次序有意义。",
+    pick: "选用",
+    picks: {
+      fastest: "最快的",
+      first: "第一个可用的",
+      round_robin: "轮流",
+      consistent_hash: "每个站点固定一个",
+    },
+    pickHints: {
+      fastest: "应答最快的成员。别的成员要快出 50 毫秒才会取代它。",
+      first: "排在后面的只在它不可用时使用。",
+      round_robin: "连接平均分给可用的成员。",
+      consistent_hash:
+        "去同一个站点的连接都走同一个成员，站点只会看到一个地址。",
+    },
+    checks: "检查",
+    checksHint: "定期经每个成员访问一个地址，了解哪些可用、各要多久。",
+    url: "访问的地址",
+    urlHint: "以 http:// 或 https:// 开头，应答的状态码须为 200 到 399。",
+    interval: "间隔",
+    intervalHint: "只在分组有流量时检查。不可用的成员每 30 秒重试一次。",
+    timeout: "时限",
+    timeoutHint: "超过时限的成员视为不可用。",
     address: "地址",
     addressHint: "对方代理的主机名或 IP 地址，带端口。",
     signIn: "登录",

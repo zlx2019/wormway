@@ -2,6 +2,7 @@
 //! resolved again in the background, and the settings that every request to it follows.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -30,7 +31,10 @@ use wormway_core::config::{
     Balance, HashKey, Name, RouteTimeouts, Target, TargetAddress, Timeouts, Upstream,
     UpstreamProtocol,
 };
-use wormway_outbound::{ConnectError, Destination, Failure, Host, Kind, Outbound, Trail};
+use wormway_dns::Resolver;
+use wormway_outbound::{
+    Addresses, ConnectError, Destination, Failure, Host, Kind, Outbound, Trail,
+};
 use wormway_runtime::{
     Counted, Endpoint, Stream, TargetReport, TargetState, UpstreamReport, keep_alive,
     open_datagrams, relay,
@@ -199,7 +203,7 @@ pub(crate) struct Connect {
     /// Whose turn it is among `bind`.
     turn: AtomicUsize,
     /// The outbound that connections go through, unless they go straight to the targets.
-    outbound: Option<Arc<Outbound>>,
+    outbound: Option<Exit>,
     /// Keeps connections that differ in trust or in the way that they take apart in the pool of
     /// Pingora, which does not tell them apart itself.
     group_key: u64,
@@ -212,7 +216,7 @@ impl Connect {
         protocol: UpstreamProtocol,
         tls: Option<PeerTls>,
         bind: &[IpAddr],
-        outbound: Option<Arc<Outbound>>,
+        outbound: Option<Exit>,
     ) -> Self {
         let group_key = if tls.is_none() && bind.is_empty() && outbound.is_none() {
             0
@@ -220,7 +224,7 @@ impl Connect {
             let mut hasher = DefaultHasher::new();
             tls.as_ref().map(PeerTls::group_key).hash(&mut hasher);
             bind.hash(&mut hasher);
-            let outbound = outbound.as_ref().map(|outbound| outbound.id());
+            let outbound = outbound.as_ref().map(|exit| exit.outbound.id());
             outbound.hash(&mut hasher);
             hasher.finish()
         };
@@ -234,10 +238,9 @@ impl Connect {
         }
     }
 
-    /// Whether another proxy looks up the host names of the targets.
+    /// Whether the outbound looks up the host names of the targets.
     pub(crate) fn names_are_remote(&self) -> bool {
-        let outbound = self.outbound.as_ref();
-        outbound.is_some_and(|outbound| outbound.kind() == Kind::Proxy)
+        self.outbound.as_ref().is_some_and(Exit::takes_names)
     }
 
     /// Returns a peer that reaches `target`, without time limits. Fails only for a target
@@ -249,7 +252,7 @@ impl Connect {
             .map(|tls| tls.sni(target))
             .unwrap_or_default();
         let mut peer = match (&self.outbound, &target.addr) {
-            (Some(outbound), _) => through(outbound, target, sni, self.group_key)?,
+            (Some(exit), _) => through(exit, target, sni, self.group_key)?,
             (None, PeerAddr::Inet(address)) => {
                 let mut peer = HttpPeer::new(*address, false, sni)?;
                 peer.group_key = self.group_key;
@@ -298,8 +301,8 @@ impl Connect {
 
     /// Opens a connection to `target`, without the TLS that may be spoken there.
     pub(crate) async fn reach(&self, target: &Backend) -> pingora::Result<Stream> {
-        if let Some(outbound) = &self.outbound {
-            return Through::new(outbound, target)?.connect().await;
+        if let Some(exit) = &self.outbound {
+            return Through::new(exit, target)?.connect().await;
         }
         Ok(match &target.addr {
             PeerAddr::Inet(address) => {
@@ -361,42 +364,60 @@ impl Connect {
     }
 }
 
+/// An outbound that leads to the targets of an upstream.
+#[derive(Clone)]
+pub(crate) struct Exit {
+    /// The outbound.
+    pub(crate) outbound: Arc<Outbound>,
+    /// Looks up the names of targets that a group has go straight there.
+    pub(crate) resolver: Resolver,
+}
+
+impl Exit {
+    /// Whether it takes the names of targets, which somebody else looks up then: another proxy, or
+    /// each member of a group.
+    pub(crate) fn takes_names(&self) -> bool {
+        matches!(self.outbound.kind(), Kind::Proxy | Kind::Group)
+    }
+}
+
 /// The way to a target through an outbound.
-#[derive(Debug)]
 struct Through {
     /// The outbound.
-    outbound: Arc<Outbound>,
+    exit: Exit,
     /// The target.
     destination: Destination,
 }
 
+impl fmt::Debug for Through {
+    /// Writes where it leads.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} through {:?}", self.destination, self.exit.outbound)
+    }
+}
+
 impl Through {
-    /// The way to `target` through `outbound`.
-    fn new(outbound: &Arc<Outbound>, target: &Backend) -> pingora::Result<Self> {
+    /// The way to `target` through `exit`.
+    fn new(exit: &Exit, target: &Backend) -> pingora::Result<Self> {
         let destination = destination(target).ok_or_else(|| {
             // Validation rules them out.
             let problem = "a Unix socket, which no outbound leads to";
             Error::explain(ErrorType::SocketError, problem)
         })?;
         Ok(Self {
-            outbound: outbound.clone(),
+            exit: exit.clone(),
             destination,
         })
     }
 
     /// Opens a connection to the target.
     async fn connect(&self) -> pingora::Result<Stream> {
-        let address = match self.destination.host {
-            Host::Ip(ip) => Some(ip),
-            // Only other proxies get names, and look them up themselves.
-            Host::Name(_) => None,
-        };
+        let Exit { outbound, resolver } = &self.exit;
+        let addresses = Addresses::new(resolver, &self.destination.host);
         // Requests have gone through no outbound yet. If this one leads to a proxy of the same
         // process, whose rules send them the same way, that one stops them.
         let trail = Trail::default();
-        let connected = self
-            .outbound
-            .connect(&self.destination, address.as_slice(), &trail);
+        let connected = outbound.connect(&self.destination, &addresses, &trail);
         connected
             .await
             .map(|connected| connected.stream)
@@ -437,15 +458,15 @@ impl L4Connect for Through {
     }
 }
 
-/// Returns a peer that reaches `target` through `outbound`. The name `sni` is for the TLS that is
+/// Returns a peer that reaches `target` through `exit`. The name `sni` is for the TLS that is
 /// spoken there, and `group_key` keeps it apart from peers with other settings.
 fn through(
-    outbound: &Arc<Outbound>,
+    exit: &Exit,
     target: &Backend,
     sni: String,
     group_key: u64,
 ) -> pingora::Result<HttpPeer> {
-    let way = Through::new(outbound, target)?;
+    let way = Through::new(exit, target)?;
     // Before it takes a connection from its pool, Pingora makes sure that it leads to the address
     // of the peer, which those through another proxy do not. It leaves this address out.
     let anywhere = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), way.destination.port);

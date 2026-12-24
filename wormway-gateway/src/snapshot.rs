@@ -8,7 +8,7 @@ use arc_swap::ArcSwap;
 use wormway_accounts::Accounts;
 use wormway_core::config::{Config, HealthCheckKind, Issue, Name, Route, Rule, Upstream};
 use wormway_core::routing::{Request, Router};
-use wormway_outbound::{Kind, Outbound, Outbounds};
+use wormway_outbound::Outbounds;
 use wormway_runtime::{BoxFuture, Engine, HealthReport, Staged, UpstreamReport};
 use wormway_tls::Certificates;
 
@@ -20,7 +20,7 @@ use crate::health::UpstreamHealth;
 use crate::probe::Prober;
 use crate::route::{CompiledRoute, Loaded, Shared};
 use crate::stats::Window;
-use crate::upstream::{self, CompiledUpstream, Connect, UpstreamRuntime};
+use crate::upstream::{self, CompiledUpstream, Connect, Exit, UpstreamRuntime};
 use crate::upstream_tls::PeerTls;
 
 /// Most targets of one upstream: Pingora's load balancer indexes them with 16 bits.
@@ -113,8 +113,8 @@ impl GatewaySnapshot {
             .collect();
         let mut upstreams = BTreeMap::new();
         for (name, settings) in &config.upstreams {
-            let outbound = match outbound(name, settings, outbounds) {
-                Ok(outbound) => outbound,
+            let exit = match exit(name, settings, outbounds) {
+                Ok(exit) => exit,
                 Err(problem) => {
                     issues.push(problem);
                     continue;
@@ -131,11 +131,11 @@ impl GatewaySnapshot {
             let connect = match tls {
                 Ok(tls) => {
                     let (protocol, bind) = (settings.protocol(), &settings.bind);
-                    Arc::new(Connect::new(protocol, tls, bind, outbound))
+                    Arc::new(Connect::new(protocol, tls, bind, exit))
                 }
                 Err(problems) => {
                     // Report the targets that do not resolve as well.
-                    let remote = outbound.is_some_and(|outbound| outbound.kind() == Kind::Proxy);
+                    let remote = exit.is_some_and(|exit| exit.takes_names());
                     if let Err(targets) = upstream::resolve(&settings.targets, remote).await {
                         issues.extend(target_issues(name, targets));
                     }
@@ -287,11 +287,7 @@ impl GatewaySnapshot {
 
 /// Returns the outbound among `outbounds` that upstream `name` with `settings` is reached through,
 /// or `None` if it is reached straight.
-fn outbound(
-    name: &Name,
-    settings: &Upstream,
-    outbounds: &Outbounds,
-) -> Result<Option<Arc<Outbound>>, Issue> {
+fn exit(name: &Name, settings: &Upstream, outbounds: &Outbounds) -> Result<Option<Exit>, Issue> {
     let named = settings.outbound.as_ref().map(Name::as_str);
     let Some(named) = named.filter(|named| *named != Rule::DIRECT) else {
         return Ok(None);
@@ -301,7 +297,10 @@ fn outbound(
         let at = format!("upstreams.{name}.outbound");
         Issue::new(at, format!("unknown outbound \"{named}\""))
     };
-    outbounds.find(named).map(Some).ok_or_else(unknown)
+    Ok(Some(Exit {
+        outbound: outbounds.find(named).ok_or_else(unknown)?,
+        resolver: outbounds.resolver().clone(),
+    }))
 }
 
 /// Error pages by the name of their listener or route.

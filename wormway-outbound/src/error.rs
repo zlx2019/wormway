@@ -32,6 +32,12 @@ pub enum Failure {
     TimedOut,
     /// The other proxy does not let connections get there.
     NotAllowed,
+    /// The other proxy takes no datagrams.
+    NoDatagrams,
+    /// The destination is only at addresses that clients may not get to.
+    NotPublic,
+    /// Nothing goes out this way.
+    Blocked,
     /// The other proxy cannot be reached, or does not do what it is there for.
     Outbound,
     /// Something else.
@@ -43,6 +49,14 @@ impl ConnectError {
     pub(crate) fn outbound(detail: impl Into<String>) -> Self {
         Self {
             failure: Failure::Outbound,
+            detail: detail.into(),
+        }
+    }
+
+    /// The other proxy is there, but takes no datagrams, because of `detail`.
+    pub(crate) fn no_datagrams(detail: impl Into<String>) -> Self {
+        Self {
+            failure: Failure::NoDatagrams,
             detail: detail.into(),
         }
     }

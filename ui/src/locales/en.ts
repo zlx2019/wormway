@@ -131,6 +131,14 @@ export const en = {
     since: "since {{time}}",
     until: "until {{time}}",
   },
+  groups: {
+    up: "works",
+    down: "does not work",
+    unknown: "not checked yet",
+    picked: "in use",
+    checked: "checked {{time}}",
+    check: "Check now",
+  },
   config: {
     title: "Configuration",
     description: "The dynamic settings in effect.",
@@ -789,7 +797,7 @@ export const en = {
   outbounds: {
     title: "Outbounds",
     description:
-      "Ways out for connections, which proxy rules and upstreams choose: through another proxy, or from certain addresses of this machine.",
+      "Ways out for connections, which proxy rules and upstreams choose: through another proxy, from certain addresses of this machine, or through whichever of several others works best.",
     new: "New outbound",
     protocol: "Kind",
     socks5: "Another proxy, with SOCKS5",
@@ -799,10 +807,44 @@ export const en = {
     vless: "Another proxy, with VLESS",
     hysteria2: "Another proxy, with Hysteria 2",
     direct: "Straight, from certain addresses",
+    group: "A group of other outbounds",
+    leadsTo: "Leads to",
     proxyHint:
       "The other proxy looks names up itself, and decides who gets where: the private networks setting of listeners does not hold for it.",
     directHint:
       "Connections go straight to their destination, from the addresses below.",
+    groupHint:
+      "Each connection goes through one of the members. When that one does not work, another one steps in at once.",
+    members: "Members",
+    member: "Member",
+    membersHint:
+      "Other outbounds, groups included, or straight. The order counts where the first one that works is used.",
+    pick: "Use",
+    picks: {
+      fastest: "The fastest one",
+      first: "The first one that works",
+      round_robin: "One after the other",
+      consistent_hash: "One for each site",
+    },
+    pickHints: {
+      fastest:
+        "The one that answers in the shortest time. Another one takes its place when it is 50 ms faster.",
+      first: "Those further down are for when it does not work.",
+      round_robin: "Connections are spread evenly over those that work.",
+      consistent_hash:
+        "Everything that goes to the same site goes through the same one, so that the site sees one address only.",
+    },
+    checks: "Checks",
+    checksHint:
+      "Something is fetched through every member now and then, to find out which of them work and how long they take.",
+    url: "Address",
+    urlHint:
+      "Starts with http:// or https://. The answer has to have a status from 200 to 399.",
+    interval: "Every",
+    intervalHint:
+      "For as long as something goes through the group. Members that do not work are tried again every 30 seconds.",
+    timeout: "Time limit",
+    timeoutHint: "Members that take longer do not count as working.",
     address: "Address",
     addressHint:
       "The host name or IP address of the other proxy, with its port.",

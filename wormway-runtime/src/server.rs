@@ -16,6 +16,7 @@ use wormway_core::config::{Config, ConfigError, Listener, Name, Protocol};
 use crate::connections::Connections;
 use crate::consumers::ConsumerReport;
 use crate::engine::Staged;
+use crate::groups::GroupReport;
 use crate::health::UpstreamReport;
 use crate::host::Host;
 use crate::service::{BoxError, ServiceFactory, Services};
@@ -187,6 +188,20 @@ impl Server {
             .health_report()
             .map(|report| report.upstreams())
             .unwrap_or_default()
+    }
+
+    /// Returns the groups of outbounds and how their members are doing; none without outbounds.
+    pub fn groups(&self) -> Vec<GroupReport> {
+        self.services
+            .groups_report()
+            .map(|report| report.groups())
+            .unwrap_or_default()
+    }
+
+    /// Has every member of the group of outbounds called `name` looked at, and returns what has come
+    /// of it, or `None` if there is no such group.
+    pub async fn look_at_group(&self, name: &Name) -> Option<GroupReport> {
+        self.services.groups_report()?.look(name).await
     }
 
     /// Returns the certificates in effect; none without a certificate report.

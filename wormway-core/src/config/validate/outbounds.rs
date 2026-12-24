@@ -1,6 +1,10 @@
 //! Rules of the outbounds, and of what names them.
 
-use super::super::{Config, Issue, Name, Outbound, OutboundProtocol, Rule, TargetAddress};
+use std::collections::HashSet;
+
+use super::super::{
+    Config, Duration, Issue, Name, Outbound, OutboundGroup, OutboundProtocol, Rule, TargetAddress,
+};
 use super::{check_bind, check_client_tls};
 
 /// The longest name and the longest password that SOCKS5 can carry.
@@ -14,6 +18,14 @@ pub(super) fn check_outbounds(config: &Config, issues: &mut Vec<Issue>) {
             issues.push(Issue::new(format!("outbounds.{name}"), problem));
         }
         check_outbound(name, outbound, issues);
+        match (&outbound.group, outbound.protocol) {
+            (Some(group), OutboundProtocol::Group) => check_group(config, name, group, issues),
+            (None, OutboundProtocol::Group) => {
+                let at = format!("outbounds.{name}.group");
+                issues.push(Issue::new(at, "needed to know the members"));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -22,6 +34,8 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
     let at = |field: &str| format!("outbounds.{name}.{field}");
     check_bind(&format!("outbounds.{name}"), &outbound.bind, issues);
     for (field, set) in [
+        ("group", outbound.group.is_some()),
+        ("bind", !outbound.bind.is_empty()),
         ("address", outbound.address.is_some()),
         ("username", outbound.username.is_some()),
         ("password", outbound.password.is_some()),
@@ -35,7 +49,7 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
             issues.push(Issue::new(at(field), problem));
         }
     }
-    if outbound.protocol == OutboundProtocol::Direct {
+    if [OutboundProtocol::Direct, OutboundProtocol::Group].contains(&outbound.protocol) {
         return;
     }
     match &outbound.address {
@@ -61,8 +75,12 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
 
 /// Returns why outbounds with `protocol` do not have the setting `field`, if they do not.
 fn unused(protocol: OutboundProtocol, field: &str) -> Option<&'static str> {
-    use OutboundProtocol::{Direct, HttpProxy, Hysteria2, Shadowsocks, Socks5};
+    use OutboundProtocol::{Direct, Group, HttpProxy, Hysteria2, Shadowsocks, Socks5};
     Some(match (field, protocol) {
+        ("group", protocol) if protocol != Group => "only for protocol \"group\"",
+        ("group", _) => return None,
+        (_, Group) => "not with protocol \"group\": the members have settings of their own",
+        ("bind", _) => return None,
         (_, Direct) => "only for other proxies, not with protocol \"direct\"",
         ("username", protocol) if protocol.needs_password() => {
             "only for protocols \"socks5\" and \"http_proxy\": the password is enough here"
@@ -75,6 +93,66 @@ fn unused(protocol: OutboundProtocol, field: &str) -> Option<&'static str> {
             "only for protocol \"socks5\": the others get everything at once anyway"
         }
         _ => return None,
+    })
+}
+
+/// The members of the `group` called `name` exist, and none of them leads back to it.
+fn check_group(config: &Config, name: &Name, group: &OutboundGroup, issues: &mut Vec<Issue>) {
+    let at = |field: &str| format!("outbounds.{name}.group.{field}");
+    if group.members.is_empty() {
+        issues.push(Issue::new(at("members"), "needs at least one"));
+    }
+    let mut seen = HashSet::new();
+    for (index, member) in group.members.iter().enumerate() {
+        let problem = if !seen.insert(member) {
+            "is there twice".to_owned()
+        } else if member.as_str() == Rule::DIRECT {
+            continue;
+        } else if member.as_str() == Rule::BLOCK {
+            "leads nowhere: a group without a member that works does not either".to_owned()
+        } else if !config.outbounds.contains_key(member) {
+            format!("unknown outbound \"{member}\"")
+        } else if within(config, member).contains(name) {
+            "leads back to this group".to_owned()
+        } else {
+            continue;
+        };
+        issues.push(Issue::new(at(&format!("members[{index}]")), problem));
+    }
+    for (field, time, least) in [
+        ("interval", group.interval, Duration::from_secs(1)),
+        ("timeout", group.timeout, Duration::from_secs(1)),
+    ] {
+        if time.is_some_and(|time| time < least) {
+            issues.push(Issue::new(at(field), format!("must be at least {least}")));
+        }
+    }
+}
+
+/// Returns the outbound called `name`, and all that it leads to if it is a group, whatever they
+/// are.
+fn within<'a>(config: &'a Config, name: &'a Name) -> HashSet<&'a Name> {
+    let (mut found, mut left) = (HashSet::new(), vec![name]);
+    while let Some(name) = left.pop() {
+        if found.insert(name)
+            && let Some(outbound) = config.outbounds.get(name)
+            && let Some(group) = &outbound.group
+        {
+            left.extend(&group.members);
+        }
+    }
+    found
+}
+
+/// Whether datagrams get out through the outbound called `name`, for groups through one of the
+/// members.
+fn takes_datagrams(config: &Config, name: &Name) -> bool {
+    within(config, name).into_iter().any(|name| {
+        let outbound = config.outbounds.get(name);
+        name.as_str() == Rule::DIRECT
+            || outbound.is_some_and(|outbound| {
+                outbound.protocol != OutboundProtocol::Group && outbound.udp()
+            })
     })
 }
 
@@ -118,7 +196,7 @@ pub(super) fn check_reference(
     }
     match config.outbounds.get(name) {
         None => issues.push(Issue::new(at, format!("unknown outbound \"{name}\""))),
-        Some(outbound) if needs_datagrams && !outbound.udp() => {
+        Some(_) if needs_datagrams && !takes_datagrams(config, name) => {
             let problem = format!("outbound \"{name}\" takes no datagrams");
             issues.push(Issue::new(at, problem));
         }
@@ -173,6 +251,12 @@ mod tests {
             address = "hysteria.example.com:443"
             password = "alice:correct horse"
             hysteria2 = { salamander = { env = "NOISE" }, send = "5MiB", receive = "20MiB" }
+            [outbounds.any]
+            protocol = "group"
+            group = { members = ["far", "best", "direct"], pick = "first" }
+            [outbounds.best]
+            protocol = "group"
+            group = { members = ["office", "ss"], interval = "1m", timeout = "1s" }
             [rules.a]
             match = { transports = ["udp"] }
             outbound = "office"
@@ -181,6 +265,9 @@ mod tests {
             [rules.c]
             priority = -1
             outbound = "second"
+            [rules.d]
+            match = { transports = ["udp"] }
+            outbound = "any"
             [upstreams.app]
             targets = ["10.8.0.7:80"]
             outbound = "office"
@@ -242,6 +329,28 @@ mod tests {
             address = "10.8.0.1:443"
             password = "correct horse"
             hysteria2 = { salamander = "noise" }
+            [outbounds.h]
+            protocol = "group"
+            address = "10.8.0.1:443"
+            bind = ["192.0.2.10"]
+            [outbounds.i]
+            protocol = "group"
+            group = { members = ["i", "c", "j", "none", "block", "c"], interval = "0s", timeout = "1ms" }
+            [outbounds.j]
+            protocol = "group"
+            group = { members = ["i"] }
+            [outbounds.k]
+            protocol = "group"
+            group = { members = [] }
+            [outbounds.l]
+            protocol = "direct"
+            group = { members = ["c"] }
+            [outbounds.m]
+            protocol = "group"
+            group = { members = ["c"] }
+            [rules.q]
+            match = { transports = ["udp"] }
+            outbound = "m"
             [rules.r]
             match = { transports = ["udp"] }
             outbound = "c"
@@ -285,6 +394,20 @@ mod tests {
             "outbounds.f.hysteria2.send",
             "outbounds.f.hysteria2.receive",
             "outbounds.g.hysteria2",
+            "outbounds.h.bind",
+            "outbounds.h.address",
+            "outbounds.h.group",
+            "outbounds.i.group.members[0]",
+            "outbounds.i.group.members[2]",
+            "outbounds.i.group.members[3]",
+            "outbounds.i.group.members[4]",
+            "outbounds.i.group.members[5]",
+            "outbounds.i.group.interval",
+            "outbounds.i.group.timeout",
+            "outbounds.j.group.members[0]",
+            "outbounds.k.group.members",
+            "outbounds.l.group",
+            "rules.q.outbound",
             "rules.r.outbound",
             "rules.s.outbound",
         ];

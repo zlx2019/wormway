@@ -8,6 +8,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use crate::common::{LIMIT, connect, exchange};
 
 /// How long nothing is waited for.
+#[allow(dead_code, reason = "not every test expects nothing")]
 pub const MOMENT: Duration = Duration::from_millis(150);
 
 /// Starts a server that answers every datagram with the port that it comes from, a space, and

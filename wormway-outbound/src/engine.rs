@@ -2,7 +2,7 @@
 //! authorities and certificates.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
 use quinn::crypto::rustls::QuicClientConfig;
@@ -10,17 +10,19 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 use wormway_core::config::{
-    self, ByteSize, Config, Issue, Name, OutboundProtocol, Rule, Secret, TargetAddress,
+    self, ByteSize, Config, Issue, Name, OutboundGroup, OutboundProtocol, Rule, Secret,
+    TargetAddress,
 };
 use wormway_dns::Resolver;
 use wormway_protocols::hysteria2::SignIn;
 use wormway_protocols::shadowsocks::Password;
 use wormway_protocols::{Destination, Host, trojan, vless};
 use wormway_quic::Salamander;
-use wormway_runtime::{BoxFuture, Engine, Services, Staged};
+use wormway_runtime::{BoxFuture, Engine, GroupReport, GroupsReport, Services, Staged};
 use wormway_tls::{Certificates, ClientSettings, client_config};
 
 use crate::dial::Sources;
+use crate::group::{Fetch, Group};
 use crate::hysteria2::{self, Hysteria2};
 use crate::server::{Credentials, Server, Speaks};
 use crate::socks5::MAX_CREDENTIAL;
@@ -56,6 +58,8 @@ struct Shared {
     prepared: ArcSwap<BTreeMap<Name, Arc<Outbound>>>,
     /// What has left for other proxies.
     trails: Trails,
+    /// The TLS with the servers that have what groups fetch, once there is a group that needs it.
+    checks: OnceLock<TlsConnector>,
 }
 
 /// Outbounds by their name, with what they were built from.
@@ -98,14 +102,16 @@ impl Outbounds {
                 current: ArcSwap::default(),
                 prepared: ArcSwap::default(),
                 trails: Trails::default(),
+                checks: OnceLock::new(),
             }),
         }
     }
 
     /// Adds the engine that builds the outbounds of each configuration, ahead of those that ask
-    /// for them with [`Outbounds::find`].
+    /// for them with [`Outbounds::find`], and the report of the groups.
     pub fn register(&self, services: &mut Services) {
         services.add_engine(self.clone());
+        services.set_groups_report(self.clone());
     }
 
     /// Returns the outbound called `name` for an engine that prepares the same configuration. It
@@ -130,6 +136,12 @@ impl Outbounds {
         direct.clone()
     }
 
+    /// Returns what looks up the names of other proxies, and those of the destinations of members
+    /// that go straight there, for whoever has nothing else to look them up with.
+    pub fn resolver(&self) -> &Resolver {
+        &self.shared.resolver
+    }
+
     /// Returns the outbound called `name` as `loaded` says, the running one if that is the same.
     /// It may read the authorities of the system.
     fn build(&self, name: &Name, loaded: Loaded) -> Result<(Arc<Loaded>, Arc<Outbound>), Issue> {
@@ -144,6 +156,75 @@ impl Outbounds {
         Ok((Arc::new(loaded), outbound))
     }
 
+    /// Returns the `group` called `name` that has these `members`, the running one if nothing about
+    /// it has changed, with its `settings`. It may read the authorities of the system.
+    fn build_group(
+        &self,
+        name: &Name,
+        settings: &config::Outbound,
+        group: &OutboundGroup,
+        members: Vec<Arc<Outbound>>,
+    ) -> Result<(Arc<Loaded>, Arc<Outbound>), Issue> {
+        let current = self.shared.current.load();
+        let running = current.get(name).and_then(|(loaded, outbound)| {
+            let group = outbound.group()?;
+            Some((loaded, outbound, group))
+        });
+        if let Some((loaded, outbound, group)) = running
+            && loaded.settings == *settings
+            && group.consists_of(&members)
+        {
+            return Ok((loaded.clone(), outbound.clone()));
+        }
+        let fetch = self.fetch(group).map_err(|problem| {
+            let at = format!("outbounds.{name}.group.url");
+            Issue::new(at, problem)
+        })?;
+        let last = running.map(|(_, _, group)| &**group);
+        let group = Group::new(members, group.pick(), Arc::new(fetch), last);
+        let outbound = Outbound::new(name.clone(), Way::Group(Arc::new(group)));
+        let loaded = Loaded {
+            settings: settings.clone(),
+            password: None,
+            salamander: None,
+            tls: None,
+        };
+        Ok((Arc::new(loaded), Arc::new(outbound)))
+    }
+
+    /// Returns what the members of `group` are looked at with.
+    fn fetch(&self, group: &OutboundGroup) -> Result<Fetch, String> {
+        let url = group.url();
+        let server = destination(&url.server).ok_or("no such host or port")?;
+        let tls = if url.is_https {
+            let name = Server::tls_name(&server.host, None)?;
+            Some((self.checks()?, name))
+        } else {
+            None
+        };
+        Ok(Fetch {
+            url,
+            server,
+            tls,
+            interval: group.interval().get(),
+            limit: group.timeout().get(),
+            resolver: self.shared.resolver.clone(),
+        })
+    }
+
+    /// Returns what makes the TLS handshake with the servers that have what groups fetch.
+    fn checks(&self) -> Result<TlsConnector, String> {
+        if let Some(checks) = self.shared.checks.get() {
+            return Ok(checks.clone());
+        }
+        let checks = client_config(&ClientSettings {
+            alpn: vec![HTTP1.to_vec()],
+            ..ClientSettings::default()
+        });
+        let checks = TlsConnector::from(checks?);
+        Ok(self.shared.checks.get_or_init(|| checks).clone())
+    }
+
     /// Returns where the outbound called `name` leads, as `loaded` says.
     fn way(&self, name: &Name, loaded: &Loaded) -> Result<Way, Issue> {
         let settings = &loaded.settings;
@@ -153,13 +234,7 @@ impl Outbounds {
         if settings.protocol == OutboundProtocol::Direct {
             return Ok(Way::Direct(Arc::new(sources)));
         }
-        let (host, port) = match &settings.address {
-            Some(TargetAddress::Ip(address)) => (Some(address.ip().into()), address.port()),
-            Some(TargetAddress::Name { host, port }) => (Host::parse(host), *port),
-            // Validation rules them out.
-            Some(TargetAddress::Unix(_)) | None => (None, 0),
-        };
-        let server = host.and_then(|host| Destination::new(host, port));
+        let server = settings.address.as_ref().and_then(destination);
         let server = server.ok_or_else(|| issue("address", "no such host or port".to_owned()))?;
         let tls = loaded.tls.as_ref().map(|client| {
             let sni = settings.tls.as_ref().and_then(|tls| tls.sni.as_deref());
@@ -228,26 +303,53 @@ impl Outbounds {
     /// Builds the outbounds with `settings`, for others to find. All problems are returned.
     fn build_all(&self, settings: &BTreeMap<Name, config::Outbound>) -> Result<Table, Vec<Issue>> {
         let mut table = Table::new();
-        let mut prepared = BTreeMap::new();
+        let mut prepared = BTreeMap::from([(self.direct().name.clone(), self.direct())]);
         let mut issues = Vec::new();
-        for (name, settings) in settings {
-            let loaded = self.load(name, settings);
-            let built = loaded.and_then(|loaded| {
-                let built = self.build(name, loaded);
-                built.map_err(|issue| vec![issue])
-            });
-            let outbound = match built {
-                Ok((loaded, outbound)) => {
-                    table.insert(name.clone(), (loaded, outbound.clone()));
-                    outbound
-                }
-                Err(problems) => {
-                    issues.extend(problems);
-                    // The configuration is turned down for them, not for those who miss it.
-                    Arc::new(Outbound::new(name.clone(), Way::Block))
-                }
+        let mut left: Vec<_> = settings.iter().collect();
+        // Those that lead back to themselves, or to nobody, would be left over, but validation
+        // rules them out.
+        while !left.is_empty() {
+            // Groups have to wait for their members.
+            let is_ready = |(_, settings): &(&Name, &config::Outbound)| {
+                let mut members = settings.group.iter().flat_map(|group| &group.members);
+                members.all(|member| prepared.contains_key(member))
             };
-            prepared.insert(name.clone(), outbound);
+            let (ready, waiting): (Vec<_>, Vec<_>) = left.into_iter().partition(is_ready);
+            if ready.is_empty() {
+                let unknown = |(name, _): &(&Name, _)| {
+                    let at = format!("outbounds.{name}.group.members");
+                    Issue::new(at, "not outbounds that lead somewhere else")
+                };
+                issues.extend(waiting.iter().map(unknown));
+                break;
+            }
+            left = waiting;
+            for (name, settings) in ready {
+                let built = match &settings.group {
+                    Some(group) => {
+                        let members = group.members.iter();
+                        let members = members.filter_map(|name| prepared.get(name).cloned());
+                        let built = self.build_group(name, settings, group, members.collect());
+                        built.map_err(|issue| vec![issue])
+                    }
+                    None => self.load(name, settings).and_then(|loaded| {
+                        let built = self.build(name, loaded);
+                        built.map_err(|issue| vec![issue])
+                    }),
+                };
+                let outbound = match built {
+                    Ok((loaded, outbound)) => {
+                        table.insert(name.clone(), (loaded, outbound.clone()));
+                        outbound
+                    }
+                    Err(problems) => {
+                        issues.extend(problems);
+                        // The configuration is turned down for them, not for those who miss it.
+                        Arc::new(Outbound::new(name.clone(), Way::Block))
+                    }
+                };
+                prepared.insert(name.clone(), outbound);
+            }
         }
         self.shared.prepared.store(Arc::new(prepared));
         if issues.is_empty() {
@@ -255,6 +357,16 @@ impl Outbounds {
         } else {
             Err(issues)
         }
+    }
+}
+
+/// Returns the destination that is at `address`, if there can be one.
+fn destination(address: &TargetAddress) -> Option<Destination> {
+    match address {
+        TargetAddress::Ip(address) => Destination::new(address.ip().into(), address.port()),
+        TargetAddress::Name { host, port } => Destination::new(Host::parse(host)?, *port),
+        // Validation rules them out.
+        TargetAddress::Unix(_) => None,
     }
 }
 
@@ -273,7 +385,9 @@ fn speaks(loaded: &Loaded, tls: Option<&Tls>) -> Result<Speaks, (&'static str, S
         })
     };
     Ok(match settings.protocol {
-        OutboundProtocol::Direct => return Err(("protocol", "not that of a proxy".to_owned())),
+        OutboundProtocol::Direct | OutboundProtocol::Group => {
+            return Err(("protocol", "not that of a proxy".to_owned()));
+        }
         OutboundProtocol::Socks5 => Speaks::Socks5 {
             credentials: credentials(),
             pipelining: settings.pipelining(),
@@ -353,10 +467,42 @@ struct Built {
 }
 
 impl Staged for Built {
-    /// Keeps those that do not change in the next configuration. Whoever uses them has got them
-    /// already.
+    /// Keeps those that do not change in the next configuration, and has the members of groups
+    /// looked at. Whoever uses them has got them already.
     fn commit(self: Box<Self>) {
+        for (_, outbound) in self.table.values() {
+            if let Some(group) = outbound.group() {
+                group.start();
+            }
+        }
         self.outbounds.shared.current.store(self.table);
+    }
+}
+
+impl GroupsReport for Outbounds {
+    /// Returns the groups in effect.
+    fn groups(&self) -> Vec<GroupReport> {
+        let current = self.shared.current.load();
+        let groups = current.iter().filter_map(|(name, (_, outbound))| {
+            Some(GroupReport {
+                name: name.clone(),
+                members: outbound.group()?.report(),
+            })
+        });
+        groups.collect()
+    }
+
+    /// Looks at every member of the group in effect called `name`.
+    fn look<'a>(&'a self, name: &'a Name) -> BoxFuture<'a, Option<GroupReport>> {
+        Box::pin(async move {
+            let (_, outbound) = self.shared.current.load().get(name)?.clone();
+            let group = outbound.group()?;
+            group.look(true).await;
+            Some(GroupReport {
+                name: name.clone(),
+                members: group.report(),
+            })
+        })
     }
 }
 
@@ -447,6 +593,72 @@ mod tests {
         assert!(![office, changed].contains(&again));
         let [_, own_changed] = apply(&OFFICE.replace("127.0.0.1", "::1")).await;
         assert_ne!(own_changed, own);
+    }
+
+    /// Groups get their members wherever those are in the configuration, and stay as long as
+    /// neither their settings nor the members change. What they know about members that stay is not
+    /// lost with them.
+    #[tokio::test]
+    async fn groups_what_belongs_together() {
+        const GROUPS: &str = r#"
+            [outbounds.any]
+            protocol = "group"
+            group = { members = ["best", "direct"], pick = "first", url = "http://127.0.0.1:1/" }
+            [outbounds.best]
+            protocol = "group"
+            group = { members = ["office", "own"], url = "http://127.0.0.1:1/", timeout = "1s" }
+        "#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("password"), "secret").unwrap();
+        write_authority(dir.path(), "authority.pem");
+        let outbounds = outbounds(dir.path());
+        let apply = async |text: &str| {
+            let prepared = outbounds.prepare(&parse(text)).await;
+            prepared.ok().unwrap().commit();
+            ["any", "best", "own"].map(|name| outbounds.find(name).unwrap().id())
+        };
+        let text = format!("{GROUPS}{OFFICE}");
+        let [any, best, own] = apply(&text).await;
+        assert_eq!(apply(&text).await, [any, best, own]);
+        let found = outbounds.find("any").unwrap();
+        assert_eq!((found.kind(), found.takes_datagrams()), (Kind::Group, true));
+        let members = |report: &GroupReport| -> Vec<String> {
+            let members = report.members.iter();
+            members.map(|member| member.name.to_string()).collect()
+        };
+        let report = outbounds.groups();
+        assert_eq!(report.len(), 2);
+        assert_eq!(members(&report[0]), ["best", "direct"]);
+        assert_eq!(members(&report[1]), ["office", "own"]);
+
+        // Nobody is there, which counts until the next look, unless a member is another one now.
+        let checked = |report: GroupReport| -> Vec<bool> {
+            let members = report.members.iter();
+            members.map(|member| member.checked.is_some()).collect()
+        };
+        let name = "best".parse().unwrap();
+        let report = outbounds.look(&name).await.unwrap();
+        assert_eq!(checked(report), [true, true]);
+        assert!(outbounds.look(&"office".parse().unwrap()).await.is_none());
+        assert!(outbounds.look(&"nobody".parse().unwrap()).await.is_none());
+        let changed = parse(&text.replace("127.0.0.1\"]", "::1\"]"));
+        let staged = outbounds.prepare(&changed).await.ok().unwrap();
+        let [any_next, best_next] = ["any", "best"].map(|name| outbounds.find(name).unwrap());
+        assert!(any_next.id() != any && best_next.id() != best);
+        let report = best_next.group().unwrap().report();
+        let known: Vec<_> = report
+            .iter()
+            .map(|member| member.checked.is_some())
+            .collect();
+        assert_eq!(known, [true, false]);
+        drop(staged);
+        assert_eq!(apply(&text).await, [any, best, own]);
+        let [_, best_changed, _] = apply(&text.replace("1s", "2s")).await;
+        assert_ne!(best_changed, best);
+        let alone = outbounds.prepare(&parse(OFFICE)).await;
+        alone.ok().unwrap().commit();
+        assert!(outbounds.groups().is_empty() && outbounds.find("any").is_none());
+        assert_eq!(outbounds.find("own").unwrap().id(), own);
     }
 
     /// Everything that is wrong with files and secrets is reported at once, and no other engine

@@ -19,10 +19,10 @@ use wormway_control::{Admin, AdminToken, Metrics, Store, UsageRecord};
 use wormway_core::config::{Config, HealthCheckKind, Listener, Name, Protocol, Transport};
 use wormway_runtime::{
     AccountsReport, AcmeCertificateReport, AcmeReport, BoxError, BoxFuture, CertificateReport,
-    Connection, ConsumerReport, ConsumerState, Counted, Direction, Endpoint, HealthReport,
-    OpenConnection, PeriodReport, SeriesReport, Server, Service, ServiceFactory, Services,
-    Shutdown, StatsReport, TargetReport, TargetState, TlsReport, TrafficReport, UpstreamReport,
-    Way,
+    Connection, ConsumerReport, ConsumerState, Counted, Direction, Endpoint, GroupReport,
+    GroupsReport, HealthReport, MemberReport, MemberState, OpenConnection, PeriodReport,
+    SeriesReport, Server, Service, ServiceFactory, Services, Shutdown, StatsReport, TargetReport,
+    TargetState, TlsReport, TrafficReport, UpstreamReport, Way,
 };
 
 /// Token of the Admin API in these tests.
@@ -99,6 +99,47 @@ impl HealthReport for Report {
                 targets: vec![target("10.0.0.3:80", TargetState::Healthy, None, None)],
             },
         ]
+    }
+}
+
+/// Reports a group of outbounds with a member in each state, at a fixed time. When somebody has
+/// them looked at, all of them turn out to work.
+struct Groups;
+
+impl Groups {
+    /// The group, whose members are doing as `states` say.
+    fn group(states: [MemberState; 3]) -> GroupReport {
+        let members = ["office", "far", "direct"].into_iter().zip(states);
+        let members = members.map(|(name, state)| MemberReport {
+            name: name.parse().expect("name"),
+            checked: (state != MemberState::Unknown)
+                .then(|| UNIX_EPOCH + Duration::from_secs(1_761_696_000)),
+            is_picked: name == "office",
+            state,
+        });
+        GroupReport {
+            name: "auto".parse().expect("name"),
+            members: members.collect(),
+        }
+    }
+}
+
+impl GroupsReport for Groups {
+    /// Returns the same group every time.
+    fn groups(&self) -> Vec<GroupReport> {
+        vec![Self::group([
+            MemberState::Up(Duration::from_millis(125)),
+            MemberState::Down("no answer in time".to_owned()),
+            MemberState::Unknown,
+        ])]
+    }
+
+    /// Finds out that everything is well.
+    fn look<'a>(&'a self, name: &'a Name) -> BoxFuture<'a, Option<GroupReport>> {
+        let up = MemberState::Up(Duration::from_secs(1));
+        let report = Self::group([up.clone(), up.clone(), up]);
+        let found = Some(report).filter(|report| report.name == *name);
+        Box::pin(std::future::ready(found))
     }
 }
 
@@ -294,6 +335,7 @@ impl Harness {
         let mut services = Services::new();
         services.register(Protocol::Http, Hello);
         services.set_health_report(Report);
+        services.set_groups_report(Groups);
         services.set_tls_report(Tls);
         let acme = Acme::default();
         services.set_acme_report(acme.clone());
@@ -423,6 +465,7 @@ async fn requires_the_token() {
         ("/metrics", None),
         ("/api/v1/stats", None),
         ("/api/v1/status/certificates", None),
+        ("/api/v1/status/outbounds", None),
         ("/api/v1/routes", None),
         ("/api/v1/routes/web", None),
     ] {
@@ -469,6 +512,14 @@ async fn exports_the_state_as_metrics() {
         r#"wormway_certificate_expiry_timestamp_seconds{certificate="example"} 1793000000"#,
         r#"wormway_certificate_expiry_timestamp_seconds{certificate="wildcard"} 1800000000"#,
         "",
+        "# TYPE wormway_outbound_healthy gauge",
+        r#"wormway_outbound_healthy{group="auto",outbound="office"} 1"#,
+        r#"wormway_outbound_healthy{group="auto",outbound="far"} 0"#,
+        r#"wormway_outbound_healthy{group="auto",outbound="direct"} 1"#,
+        "",
+        "# TYPE wormway_outbound_latency_seconds gauge",
+        r#"wormway_outbound_latency_seconds{group="auto",outbound="office"} 0.125"#,
+        "",
         "# TYPE wormway_consumer_connections gauge",
         r#"wormway_consumer_connections{consumer="alice"} 2"#,
         r#"wormway_consumer_connections{consumer="bob"} 2"#,
@@ -492,7 +543,7 @@ async fn exports_the_state_as_metrics() {
         "",
     ];
     assert_eq!(lines, expected, "{body}");
-    assert_eq!(body.matches("# HELP ").count(), 6, "{body}");
+    assert_eq!(body.matches("# HELP ").count(), 8, "{body}");
 }
 
 /// The traffic of the last minute comes as one array per value, the oldest second first, for
@@ -579,6 +630,51 @@ async fn reports_the_health_of_upstreams() {
         },
     ]});
     assert_eq!(body, expected);
+}
+
+/// The groups of outbounds come with how their members are doing, and with how they are doing now
+/// on request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reports_groups_and_looks_at_them() {
+    let harness = Harness::start("db").await;
+    let proxy = json!({ "protocol": "socks5", "address": "192.0.2.1:1080" });
+    let config = json!({ "outbounds": {
+        "far": proxy, "office": proxy,
+        "auto": { "protocol": "group", "group": { "members": ["office", "far", "direct"] } },
+    }});
+    let (status, body) = harness.put_config(config, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = harness.get("/api/v1/status/outbounds").await;
+    assert_eq!(status, StatusCode::OK);
+    let at = json!("2025-10-29T00:00:00.000Z");
+    let member = |name: &str, state: &str, latency: Value, checked: &Value, reason: Value| {
+        json!({
+            "name": name, "state": state, "latency": latency, "checked": checked,
+            "reason": reason, "picked": name == "office",
+        })
+    };
+    let expected = json!({ "groups": [{ "name": "auto", "members": [
+        member("office", "up", json!(0.125), &at, Value::Null),
+        member("far", "down", Value::Null, &at, json!("no answer in time")),
+        member("direct", "unknown", Value::Null, &Value::Null, Value::Null),
+    ]}]});
+    assert_eq!(body, expected);
+
+    let check = |name: &str| format!("/api/v1/outbounds/{name}/check");
+    let (status, _, body) = harness.call("POST", &check("auto"), None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let up = |name| member(name, "up", json!(1.0), &at, Value::Null);
+    let expected = json!({ "name": "auto", "members": [up("office"), up("far"), up("direct")] });
+    assert_eq!(body, expected);
+    for (name, status, code) in [
+        ("office", StatusCode::CONFLICT, "not_a_group"),
+        ("nobody", StatusCode::NOT_FOUND, "not_found"),
+        ("not%20a%20name", StatusCode::BAD_REQUEST, "invalid_request"),
+    ] {
+        let (answer, _, body) = harness.call("POST", &check(name), None, &[]).await;
+        assert_eq!(answer, status, "{name}: {body}");
+        assert_eq!(body["error"]["code"], code, "{name}");
+    }
 }
 
 /// A change is saved as a version, applied, and visible in the configuration and the status.

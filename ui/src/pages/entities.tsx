@@ -7,6 +7,7 @@ import { EntityList, type Kind } from "@/components/entity"
 import {
   AcmeProgress,
   CertificateExpiry,
+  MemberState,
   TargetState,
 } from "@/components/states"
 import { Button } from "@/components/ui/button"
@@ -17,9 +18,9 @@ import { OutboundForm } from "@/forms/outbound"
 import { RouteForm } from "@/forms/route"
 import { RuleForm } from "@/forms/rule"
 import { UpstreamForm } from "@/forms/upstream"
-import { api, type Json, type JsonObject } from "@/lib/api"
+import { api, type GroupHealth, type Json, type JsonObject } from "@/lib/api"
 import { getIn, isObject } from "@/lib/draft"
-import { useCertificates, useHealth } from "@/lib/queries"
+import { useCertificates, useGroups, useHealth } from "@/lib/queries"
 
 /** The routes, edited with their form. */
 export const routes: Kind = {
@@ -274,6 +275,9 @@ export function RulesPage() {
 /** The ways out for connections, and where each one leads. */
 export function OutboundsPage() {
   const { t } = useTranslation()
+  const groups = new Map(
+    useGroups().data?.groups.map((group) => [group.name, group]) ?? []
+  )
   return (
     <EntityList
       table="outbounds"
@@ -289,8 +293,18 @@ export function OutboundsPage() {
               : String(outbound.protocol),
         },
         {
-          title: t("outbounds.address"),
-          render: (outbound) => String(outbound.address ?? "—"),
+          title: t("outbounds.leadsTo"),
+          render: (outbound, name) => {
+            if (!isObject(outbound.group)) {
+              return String(outbound.address ?? "—")
+            }
+            const group = groups.get(name)
+            return group === undefined ? (
+              items(outbound.group.members)
+            ) : (
+              <Members group={group} />
+            )
+          },
         },
         {
           title: t("outbounds.bind"),
@@ -298,6 +312,38 @@ export function OutboundsPage() {
         },
       ]}
     />
+  )
+}
+
+/** The members of `group` and how they are doing, with a button that has them looked at now. */
+function Members({ group }: { group: GroupHealth }) {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const check = useMutation({
+    mutationFn: () => api.checkGroup(group.name),
+    onSettled: () =>
+      void queryClient.invalidateQueries({ queryKey: ["groups"] }),
+  })
+  return (
+    <div className="flex flex-col items-start gap-1">
+      <div className="flex max-h-60 flex-col gap-1 overflow-y-auto">
+        {group.members.map((member) => (
+          <MemberState key={member.name} member={member} />
+        ))}
+      </div>
+      <Button
+        variant="outline"
+        size="xs"
+        disabled={check.isPending}
+        onClick={() => check.mutate()}
+      >
+        <RefreshCwIcon />
+        {t("groups.check")}
+      </Button>
+      {check.isError && (
+        <span className="text-destructive text-xs">{check.error.message}</span>
+      )}
+    </div>
   )
 }
 

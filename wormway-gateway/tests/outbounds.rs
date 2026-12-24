@@ -285,6 +285,39 @@ async fn passes_connections_on_through_proxies() {
     }
 }
 
+/// Upstreams may be reached through a group, which goes on when one of its outbounds does not
+/// work. Whichever one it is looks the names of targets up, also if that is this process.
+#[tokio::test]
+async fn sends_requests_through_groups() {
+    let web = web().await;
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let text = listeners("protocol = \"socks5\"");
+    let server = start(&text, dir.path(), &file).await;
+    let far = addr(&server, "far").await.to_string();
+    let target = format!("inside.test:{}", web.port());
+    let app = app(&target, "").replace("\"office\"", "\"auto\"");
+    for members in ["\"gone\", \"office\"", "\"gone\", \"direct\""] {
+        let outbounds = format!(
+            "{}[outbounds.gone]\nprotocol = \"socks5\"\naddress = \"127.0.0.1:1\"\n\
+             [outbounds.auto]\nprotocol = \"group\"\n\
+             group = {{ members = [{members}], pick = \"first\", url = \"http://127.0.0.1:1/\" }}\n",
+            office("socks5", &far, "")
+        );
+        apply(&server, &format!("{text}{outbounds}{app}")).await;
+        let listener = addr(&server, "web").await;
+        for _ in 0..2 {
+            let (status, answer) = get(listener, "/a").await;
+            assert_eq!(status, 200, "{answer}");
+            assert!(answer.ends_with(&format!(" {listener} /a")), "{answer}");
+        }
+    }
+    let lines = file.lines(4).await;
+    let web = lines.iter().filter(|line| line["listener"] == "web");
+    let targets: Vec<_> = web.map(|line| line["target"].clone()).collect();
+    assert_eq!(targets, vec![target; 4]);
+}
+
 /// Health checks take the same way, and tell what is wrong with it.
 #[tokio::test]
 async fn checks_the_health_through_proxies() {

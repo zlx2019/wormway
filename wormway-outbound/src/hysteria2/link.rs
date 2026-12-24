@@ -14,7 +14,7 @@ use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, ConnectionStats, VarInt};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
-use tokio::time::{Instant, MissedTickBehavior, timeout};
+use tokio::time::{Instant, MissedTickBehavior, sleep, timeout};
 use wormway_core::config::Transport;
 use wormway_protocols::hysteria2::{HOST, PATH, SIGNED_IN, SignIn, Welcome};
 use wormway_quic::{Salamander, Socket, Speed, Stream};
@@ -42,6 +42,11 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How long nothing may come back from the server. After that, others get a new link: it has probably
 /// lost this one, or there is no way to it for now.
 const SILENCE: Duration = Duration::from_millis(2500);
+/// How long the server may take to show a sign of itself after it was asked for something, unless it
+/// is far away. After that, nobody relies on it without one.
+const DOUBT: Duration = Duration::from_millis(250);
+/// How often somebody looks whether there is one then.
+const LOOK_AGAIN: Duration = Duration::from_millis(25);
 /// How long a link stays that nobody uses.
 const IDLE: Duration = Duration::from_millis(299_500);
 /// The same if nobody gets it any longer: what was sent last may still be on its way.
@@ -75,8 +80,18 @@ pub(crate) struct Link {
     replaced: OnceLock<Instant>,
     /// Who uses it.
     users: Mutex<Users>,
+    /// When somebody has first asked for something since the last packet came in.
+    asked: Mutex<Asked>,
     /// Where datagrams go that come in.
     inboxes: Arc<Inboxes>,
+}
+
+/// When somebody has asked a server for something.
+struct Asked {
+    /// How many packets had come in by then.
+    heard: u64,
+    /// When that was.
+    at: Instant,
 }
 
 /// Who uses a link.
@@ -176,6 +191,32 @@ impl Link {
         }
         opened
     }
+
+    /// Returns whether the server is there, for all that anybody knows once it was asked for
+    /// something. If it should have shown a sign of itself since it was asked before, this waits for
+    /// one, for as long as others would still get the link.
+    pub(super) async fn is_there(&self) -> bool {
+        let stats = self.connection.stats();
+        let heard = stats.udp_rx.datagrams;
+        let waits = {
+            let mut asked = lock(&self.asked);
+            if asked.heard != heard {
+                let at = Instant::now();
+                *asked = Asked { heard, at };
+            }
+            asked.at.elapsed()
+        };
+        if waits < DOUBT.max(3 * stats.path.rtt) {
+            return true;
+        }
+        while self.takes_more() {
+            sleep(LOOK_AGAIN).await;
+            if self.connection.stats().udp_rx.datagrams != heard {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Starts to connect to `server` as `settings` say, for what goes through `trail`. Returns where it
@@ -223,11 +264,9 @@ async fn connect(
     trail: &Trail,
 ) -> Result<Keeper, ConnectError> {
     let addresses = server.addresses().await?;
-    let reaching = race(&addresses, |address| {
-        let source = server.sources.next(address);
-        let address = SocketAddr::new(address, server.at.port);
-        let settings = settings.clone();
-        async move { reach(address, source?, &settings).await }
+    let reaching = race(&addresses, |address| async move {
+        let source = server.sources.next(address)?;
+        reach(SocketAddr::new(address, server.at.port), source, settings).await
     });
     let reached = reaching.await;
     let Reached {
@@ -253,6 +292,10 @@ async fn connect(
             users: Mutex::new(Users {
                 count: 0,
                 takes_more: true,
+            }),
+            asked: Mutex::new(Asked {
+                heard: 0,
+                at: Instant::now(),
             }),
             inboxes: Arc::default(),
         }),

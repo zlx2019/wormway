@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::net::{TcpSocket, TcpStream};
-use tokio::task::JoinSet;
 use wormway_runtime::keep_alive;
+
+use crate::attempts::Attempts;
 
 /// How long an address has to itself before the next one is tried at the same time.
 const NEXT_ADDRESS: Duration = Duration::from_millis(250);
@@ -61,9 +62,8 @@ pub(crate) async fn connect(
     port: u16,
     sources: &Sources,
 ) -> io::Result<TcpStream> {
-    let connecting = race(addresses, |address| {
-        let source = sources.next(address);
-        async move { open(SocketAddr::new(address, port), source?).await }
+    let connecting = race(addresses, |address| async move {
+        open(SocketAddr::new(address, port), sources.next(address)?).await
     });
     let connected = connecting.await?;
     // The connection works without either.
@@ -96,36 +96,38 @@ async fn open(address: SocketAddr, source: Option<IpAddr>) -> io::Result<TcpStre
 /// Returns what `attempt` makes of the first of `addresses`, the preferred ones first, that it
 /// succeeds with: each gets its turn when the one before has failed, or has not succeeded for
 /// [`NEXT_ADDRESS`]. The error is that of the first one that failed.
-pub(crate) async fn race<T, A>(addresses: &[IpAddr], attempt: impl Fn(IpAddr) -> A) -> io::Result<T>
+pub(crate) async fn race<'a, T, A>(
+    addresses: &[IpAddr],
+    attempt: impl Fn(IpAddr) -> A,
+) -> io::Result<T>
 where
-    T: Send + 'static,
-    A: Future<Output = io::Result<T>> + Send + 'static,
+    A: Future<Output = io::Result<T>> + Send + 'a,
 {
     if let [address] = addresses {
         return attempt(*address).await;
     }
     let mut waiting = alternate(addresses).into_iter();
-    let mut attempts = JoinSet::new();
+    let mut attempts = Attempts::new();
     let mut failure = None;
     loop {
         if let Some(address) = waiting.next() {
-            attempts.spawn(attempt(address));
+            attempts.add(address, attempt(address));
         } else if attempts.is_empty() {
             return Err(failure.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()));
         }
         let ended = if waiting.len() == 0 {
-            attempts.join_next().await
+            attempts.next().await
         } else {
-            let ended = tokio::time::timeout(NEXT_ADDRESS, attempts.join_next()).await;
+            let ended = tokio::time::timeout(NEXT_ADDRESS, attempts.next()).await;
             ended.ok().flatten()
         };
         match ended {
             // Dropping the others gives them up.
-            Some(Ok(Ok(reached))) => return Ok(reached),
-            Some(Ok(Err(error))) => {
+            Some((_, Ok(reached))) => return Ok(reached),
+            Some((_, Err(error))) => {
                 failure.get_or_insert(error);
             }
-            Some(Err(_)) | None => {}
+            None => {}
         }
     }
 }

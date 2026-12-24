@@ -18,7 +18,7 @@ use wormway_runtime::Stream;
 use crate::addresses::Addresses;
 use crate::datagrams::Exit;
 use crate::dial::{self, Sources};
-use crate::error::ConnectError;
+use crate::error::{ConnectError, Failure};
 use crate::hysteria2::Hysteria2;
 use crate::prompt::Prompt;
 use crate::relayed::Relayed;
@@ -126,13 +126,13 @@ impl Server {
         trail: &Trail,
     ) -> Result<Exit, ConnectError> {
         if !self.datagrams {
-            return Err(ConnectError::outbound("takes no datagrams"));
+            return Err(ConnectError::no_datagrams("takes no datagrams"));
         }
         let cannot_send = |proxy: &dyn std::fmt::Display, error: io::Error| {
             ConnectError::outbound(format!("cannot send datagrams to {proxy}: {error}"))
         };
         let (relayed, noted) = match &self.speaks {
-            Speaks::Http(_) => return Err(ConnectError::outbound("takes no datagrams")),
+            Speaks::Http(_) => return Err(ConnectError::no_datagrams("takes no datagrams")),
             Speaks::Socks5 {
                 credentials,
                 pipelining,
@@ -140,8 +140,14 @@ impl Server {
                 let proxy = self.reach(trail).await?;
                 let (stream, ip) = (proxy.stream, proxy.peer.ip());
                 let credentials = credentials.as_ref();
-                let associating = socks5::associate(stream, credentials, *pipelining, ip);
-                let (control, relay) = associating.await?;
+                let associating = socks5::associate(stream, credentials, *pipelining, ip).await;
+                // It is there. Those that know nothing but connections say so in many ways, some
+                // of them by hanging up.
+                let associated = associating.map_err(|error| ConnectError {
+                    failure: Failure::NoDatagrams,
+                    ..error
+                });
+                let (control, relay) = associated?;
                 let source = self.sources.next(relay.ip());
                 let relayed = source.and_then(|source| Relayed::to_port(control, relay, source));
                 let relayed = relayed.map_err(|error| cannot_send(&relay, error))?;
@@ -180,7 +186,7 @@ impl Server {
 
     /// Returns the addresses of the proxy, at least one, in the order to try them.
     pub(crate) async fn addresses(&self) -> Result<Vec<IpAddr>, ConnectError> {
-        let mut addresses = Addresses::new(&self.resolver, &self.at.host);
+        let addresses = Addresses::new(&self.resolver, &self.at.host);
         let addresses = addresses.get().await.clone();
         addresses.map_err(|error| self.cannot_reach(&error.into()))
     }
@@ -203,6 +209,7 @@ impl Server {
             stream: self.encrypt(stream).await?,
             peer,
             noted: Some(noted),
+            member: None,
         })
     }
 
