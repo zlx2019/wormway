@@ -2497,7 +2497,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 [[package]]
 name = "pingora"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "pingora-cache",
  "pingora-core",
@@ -2510,7 +2510,7 @@ dependencies = [
 [[package]]
 name = "pingora-cache"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "ahash",
  "arrayvec",
@@ -2545,7 +2545,7 @@ dependencies = [
 [[package]]
 name = "pingora-core"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "ahash",
  "async-trait",
@@ -2599,12 +2599,12 @@ dependencies = [
 [[package]]
 name = "pingora-error"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 
 [[package]]
 name = "pingora-header-serde"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "bytes",
  "http",
@@ -2619,7 +2619,7 @@ dependencies = [
 [[package]]
 name = "pingora-http"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "bytes",
  "http",
@@ -2630,7 +2630,7 @@ dependencies = [
 [[package]]
 name = "pingora-http-parser"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "httparse",
 ]
@@ -2638,7 +2638,7 @@ dependencies = [
 [[package]]
 name = "pingora-ketama"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "crc32fast",
 ]
@@ -2646,7 +2646,7 @@ dependencies = [
 [[package]]
 name = "pingora-load-balancing"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2667,7 +2667,7 @@ dependencies = [
 [[package]]
 name = "pingora-lru"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "ahash",
  "arrayvec",
@@ -2683,7 +2683,7 @@ dependencies = [
 [[package]]
 name = "pingora-pool"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "crossbeam-queue",
  "dashmap",
@@ -2698,7 +2698,7 @@ dependencies = [
 [[package]]
 name = "pingora-proxy"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2720,7 +2720,7 @@ dependencies = [
 [[package]]
 name = "pingora-runtime"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "log",
  "once_cell",
@@ -2732,7 +2732,7 @@ dependencies = [
 [[package]]
 name = "pingora-rustls"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "log",
  "no_debug",
@@ -2748,7 +2748,7 @@ dependencies = [
 [[package]]
 name = "pingora-timeout"
 version = "0.9.0"
-source = "git+https://github.com/zlx2019/pingora.git?branch=main#79bd495f89628c8ffcb272a1a8e10361a7422636"
+source = "git+https://github.com/zlx2019/pingora.git?branch=main#8cf8ffbdf02fcd9a2fb8dcf35f2f07e177d29f9f"
 dependencies = [
  "once_cell",
  "parking_lot 0.12.5",
