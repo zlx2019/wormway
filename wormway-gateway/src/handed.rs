@@ -7,7 +7,7 @@ use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -126,6 +126,17 @@ impl AsyncWrite for Handed {
     /// Tells the client that nothing more comes.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+impl Drop for Handed {
+    /// Sends what still waits, as far as that goes right away: the start of a response that has broken
+    /// off, for one, after which nobody flushes.
+    fn drop(&mut self) {
+        if !self.stream.buffer().is_empty() {
+            let mut nobody = Context::from_waker(Waker::noop());
+            let _ = Pin::new(&mut self.stream).poll_flush(&mut nobody);
+        }
     }
 }
 
@@ -266,5 +277,23 @@ mod tests {
             socket.local_addr().and_then(|at| at.as_inet()),
             Some(&local)
         );
+    }
+
+    /// What was written before a connection is given up still reaches the client.
+    #[tokio::test]
+    async fn sends_what_waits_at_the_end() {
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut handed = Handed::from(Unwrapped {
+            stream: Box::new(near),
+            peer: "192.0.2.1:5000".parse().unwrap(),
+            proxy: None,
+            local: "192.0.2.2:443".parse().unwrap(),
+            tls: None,
+        });
+        handed.write_all(b"head").await.unwrap();
+        drop(handed);
+        let mut all = Vec::new();
+        far.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, b"head");
     }
 }
