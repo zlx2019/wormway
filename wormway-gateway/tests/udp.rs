@@ -256,8 +256,8 @@ async fn moves_flows_with_the_configuration() {
 /// Flows leave a target whose health checks fail, here on a TCP port next to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn moves_flows_away_from_unhealthy_targets() {
-    let beside = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = beside.local_addr().expect("address").port();
+    let port = free_port();
+    let beside = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
     let main = echo("main").await;
     let server = start(&format!(
         r#"

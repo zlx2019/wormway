@@ -16,6 +16,7 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{AppendHeaders, IntoResponse, Response};
 use tokio::net::TcpListener;
+use wormway_testing::closed_port;
 
 use crate::common::{addr, serve, start};
 
@@ -273,11 +274,7 @@ async fn asks_only_without_credentials() {
 /// get 502, or 504 when it takes too long.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn needs_an_answer() {
-    let closed = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        listener.local_addr().expect("local address")
-    };
-    let app = app().await;
+    let (closed, app) = (closed_port(), app().await);
     let service = auth_service(Questions::default()).await;
     let targets = format!("\"{closed}\", \"{service}\"");
     let server = start(&config(&targets, app), Path::new(".")).await;

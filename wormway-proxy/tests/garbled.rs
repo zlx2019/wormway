@@ -21,7 +21,7 @@ use tokio_rustls::rustls::RootCertStore;
 use wormway_protocols::hysteria2::Answer;
 use wormway_quic::Stream;
 use wormway_runtime::Server;
-use wormway_testing::garbled;
+use wormway_testing::{closed_port, garbled};
 
 use crate::common::{LIMIT, addr, connect, consumer, echo, exchange, start};
 use crate::datagrams::{Client, MOMENT, mirror, named, written};
@@ -237,7 +237,7 @@ async fn say(mut stream: Stream, request: &[u8]) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn puts_up_with_any_client_over_quic() {
     count_panics();
-    let mirror = mirror("127.0.0.1:0").await;
+    let mirror = mirror(&closed_port().to_string()).await;
     let echo = tokio::net::TcpListener::bind(mirror).await.expect("bind");
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = echo.accept().await {

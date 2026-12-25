@@ -10,8 +10,9 @@ use std::net::SocketAddr;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use wormway_testing::closed_port;
 
-use crate::common::{LIMIT, addr, apply, closed, connect, consumer, echo, exchange, rest, start};
+use crate::common::{LIMIT, addr, apply, connect, consumer, echo, exchange, rest, start};
 use crate::log_file::LogFile;
 
 /// The messages of a client that signs in as alice.
@@ -194,7 +195,7 @@ async fn reads_messages_in_any_pieces() {
 async fn tells_why_there_is_no_connection() {
     let dir = tempfile::tempdir().expect("directory");
     let file = LogFile::open(dir.path());
-    let (echo, closed) = (echo().await, closed().await);
+    let (echo, closed) = (echo().await, closed_port());
     let rules = "[rules.mail]\nmatch = { ports = [25] }\noutbound = \"block\"\n";
     let text = config("private_networks = true", rules);
     let server = start(&text, dir.path(), Some(file.log.clone())).await;

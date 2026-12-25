@@ -19,8 +19,9 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use wormway_core::config::Protocol;
 use wormway_protocols::{Destination, Framing, Host, trojan, vless};
 use wormway_runtime::{ConnectionFilter, Duplex, Server};
+use wormway_testing::closed_port;
 
-use crate::common::{LIMIT, addr, apply, closed, echo, exchange, rest, start};
+use crate::common::{LIMIT, addr, apply, echo, exchange, rest, start};
 use crate::datagrams::{MOMENT, mirror, named, written};
 use crate::log_file::LogFile;
 use crate::tls::{certificate, connect_tls};
@@ -351,7 +352,7 @@ async fn tells_strangers_nothing() {
 async fn goes_by_the_consumers() {
     let echo = echo().await;
     let there = to(("site.test", echo.port()));
-    let nowhere = to(("site.test", closed().await.port()));
+    let nowhere = to(("site.test", closed_port().port()));
     for (protocol, _) in PROTOCOLS {
         let mut place = Place::new(protocol, "consumers = [\"alice\"]").await;
         let mut client = place.ask("alice", &there, b"hello").await;

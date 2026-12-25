@@ -15,8 +15,9 @@ use tokio::net::{TcpStream, UdpSocket};
 use wormway_protocols::shadowsocks::{self, ClientSession, Key, Method, Password};
 use wormway_protocols::{Destination, Host};
 use wormway_runtime::ConnectionFilter;
+use wormway_testing::closed_port;
 
-use crate::common::{LIMIT, addr, apply, closed, connect, echo, exchange, parse, rest, start};
+use crate::common::{LIMIT, addr, apply, connect, echo, exchange, parse, rest, start};
 use crate::datagrams::{MOMENT, mirror, named, written};
 use crate::log_file::LogFile;
 
@@ -354,7 +355,7 @@ async fn goes_by_the_consumers() {
 async fn ends_connections_that_lead_nowhere() {
     let dir = tempfile::tempdir().expect("directory");
     let file = LogFile::open(dir.path());
-    let (echo, nobody) = (echo().await, closed().await);
+    let (echo, nobody) = (echo().await, closed_port());
     let rules = "[rules.no]\nmatch = { ports = [25] }\noutbound = \"block\"\n";
     let text = config(METHOD, "", rules).replace("private_networks = true", "");
     let server = start(
@@ -585,14 +586,7 @@ async fn keeps_to_the_settings() {
 async fn keeps_sessions_while_listeners_change() {
     let dir = tempfile::tempdir().expect("directory");
     let mirror = mirror("127.0.0.1:0").await;
-    // One that is free over TCP as well.
-    let at = loop {
-        let port = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
-        let at = port.local_addr().expect("address");
-        if std::net::TcpListener::bind(at).is_ok() {
-            break at;
-        }
-    };
+    let at = closed_port();
     let with = |proxy: &str| config(METHOD, proxy, "").replace("127.0.0.1:0", &at.to_string());
     let server = start(&with(""), dir.path(), None).await;
     let mut alice = Sender::new(at, password(METHOD, "alice")).await;

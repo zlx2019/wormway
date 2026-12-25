@@ -255,10 +255,7 @@ mod tests {
     async fn connects_over_tcp() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let open = listener.local_addr().unwrap().to_string();
-        let closed = {
-            let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            gone.local_addr().unwrap().to_string()
-        };
+        let closed = wormway_testing::closed_port().to_string();
         let prober = Prober::default();
         let tcp = check(HealthCheckKind::Tcp);
         let plain = Connect::new(UpstreamProtocol::H1, None, &[], None);

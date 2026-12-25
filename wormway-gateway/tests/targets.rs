@@ -15,9 +15,10 @@ use std::time::Duration;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::UnixListener;
 use tokio::sync::Semaphore;
 use wormway_runtime::Server;
+use wormway_testing::closed_port;
 
 use crate::common::{addr, serve, upstream};
 
@@ -179,11 +180,7 @@ async fn retries_by_status() {
 /// them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn falls_back_to_backups() {
-    let closed = {
-        let gone = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        gone.local_addr().expect("address")
-    };
-    let spare = upstream("spare").await;
+    let (closed, spare) = (closed_port(), upstream("spare").await);
     let server = start(&format!(
         r#"
         [routes.checked]
@@ -251,6 +248,7 @@ async fn turns_requests_away_at_the_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connects_from_other_addresses() {
     use axum::extract::ConnectInfo;
+    use tokio::net::TcpListener;
 
     let answer = |ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.ip().to_string() };
     let app = axum::Router::new().fallback(answer);

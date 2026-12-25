@@ -27,8 +27,9 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use wormway_protocols::hysteria2::{Answer, Assembly, Piece, Welcome};
 use wormway_runtime::{ConnectionFilter, Server};
+use wormway_testing::closed_port;
 
-use crate::common::{LIMIT, addr, apply, closed, consumer, echo, exchange, parse, rest, start};
+use crate::common::{LIMIT, addr, apply, consumer, echo, exchange, parse, rest, start};
 use crate::datagrams::{MOMENT, mirror};
 use crate::log_file::LogFile;
 use crate::quic::Visitor;
@@ -58,13 +59,12 @@ impl Place {
         let file = LogFile::open(dir.path());
         std::fs::write(dir.path().join("noise.txt"), "first\n").expect("write");
         let (certificates, roots) = certificate(dir.path());
-        let port = std::net::UdpSocket::bind("127.0.0.1:0").and_then(|socket| socket.local_addr());
         let text = format!(
             "{certificates}[server]\nshutdown_timeout = \"3s\"\n[listeners.proxy]\n\
              listen = [\"{}\"]\nprotocol = \"hysteria2\"\ntls = {{ certificates = [\"site\"] }}\n\
              proxy = {{ private_networks = true, {proxy} }}\n{more}\n\
              [consumers.alice]\npassword = \"alice\"\n[consumers.bob]\npassword = \"bob\"\n{}",
-            port.expect("a free port"),
+            closed_port(),
             consumer("erin", "")
         );
         let server = start(&text, dir.path(), Some(file.log.clone())).await;
@@ -208,7 +208,7 @@ async fn passes_connections_on() {
 #[tokio::test]
 async fn tells_why_not() {
     let echo = echo().await;
-    let nowhere = format!("site.test:{}", closed().await.port());
+    let nowhere = format!("site.test:{}", closed_port().port());
     let place = Place::new(
         "",
         "[rules.mail]\nmatch = { ports = [25] }\noutbound = \"block\"",

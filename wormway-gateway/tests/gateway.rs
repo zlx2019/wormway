@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, Semaphore};
 use wormway_runtime::Server;
+use wormway_testing::closed_port;
 
 use crate::common::{addr, parse, serve, upstream};
 
@@ -44,12 +45,6 @@ async fn held_upstream() -> (SocketAddr, Arc<Gate>) {
         }
     });
     (serve(app).await, gate)
-}
-
-/// A loopback address where nothing listens.
-fn dead_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.local_addr().expect("local address")
 }
 
 /// A listener named `web` with the given keep-alive timeout, and one route to `addr`.
@@ -300,7 +295,7 @@ async fn balances_by_weight() {
 /// A target that refuses connections gives 502.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_bad_gateway_when_the_target_is_down() {
-    let server = start(&proxy_to(dead_addr(), "75s")).await;
+    let server = start(&proxy_to(closed_port(), "75s")).await;
     let (status, _) = get_with_host(addr(&server, "web").await, "test", "/").await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
 }

@@ -242,9 +242,7 @@ fn takes_the_token_from_the_environment() {
 #[test]
 fn reports_the_health_of_upstreams() {
     let target = upstream("hello from the upstream");
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port");
+    let closed = closed_port();
     let config = format!(
         "{EMPTY}[listeners.web]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"http\"\n[routes.all]\nupstream = \"app\"\n[upstreams.app]\ntargets = [\"{target}\", \"{closed}\"]\nhealth_check = {{ kind = \"tcp\", interval = \"1h\" }}\n"
     );
@@ -614,9 +612,7 @@ respond = {{ status = 204 }}
 /// connections makes one warning that names the route and the upstream.
 #[test]
 fn keeps_client_mistakes_out_of_the_log() {
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port");
+    let closed = closed_port();
     let config = format!(
         "{EMPTY}[listeners.web]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"http\"\n[routes.broken]\nupstream = \"broken\"\n[upstreams.broken]\ntargets = [\"{closed}\"]\nretries = 0\n"
     );

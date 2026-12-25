@@ -23,10 +23,9 @@ use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use wormway_testing::closed_port;
 
-use crate::common::{
-    LIMIT, addr, apply, closed, connect, consumer, echo, exchange, rest, serve, start,
-};
+use crate::common::{LIMIT, addr, apply, connect, consumer, echo, exchange, rest, serve, start};
 use crate::log_file::LogFile;
 use crate::tls::{certificate, connect_tls};
 
@@ -112,7 +111,7 @@ async fn mirror() -> SocketAddr {
 async fn opens_tunnels() {
     let dir = tempfile::tempdir().expect("directory");
     let file = LogFile::open(dir.path());
-    let (echo, closed) = (echo().await, closed().await);
+    let (echo, closed) = (echo().await, closed_port());
     let rules = "[rules.no-mail]\nmatch = { ports = [25] }\noutbound = \"block\"\n";
     let text = config("http_proxy", "", rules);
     let server = start(&text, dir.path(), Some(file.log.clone())).await;

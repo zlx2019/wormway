@@ -19,8 +19,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use wormway_protocols::address::{read, split_datagram};
 use wormway_runtime::{MemberReport, MemberState, Server};
+use wormway_testing::closed_port;
 
-use crate::common::{LIMIT, addr, apply, closed, connect, echo, exchange, serve, start};
+use crate::common::{LIMIT, addr, apply, connect, echo, exchange, serve, start};
 use crate::datagrams::{Client, mirror, named, written};
 use crate::log_file::LogFile;
 
@@ -319,7 +320,7 @@ async fn remembers_who_has_failed() {
 /// none, the logs know about each of them.
 #[tokio::test]
 async fn goes_on_to_the_next() {
-    let (far, nobody) = (Far::new(0).await, closed().await);
+    let (far, nobody) = (Far::new(0).await, closed_port());
     let dir = tempfile::tempdir().expect("directory");
     let file = LogFile::open(dir.path());
     let members = [("gone", Some(nobody)), ("far", Some(far.address))];
@@ -358,7 +359,7 @@ async fn knows_whose_fault_it_is() {
     let text = listener("first", &members).await;
     let server = start(&text, dir.path(), Some(file.log.clone())).await;
     wait(&server, are_up).await;
-    let nobody = closed().await;
+    let nobody = closed_port();
     let (_, reply) = ask(&server, &written(nobody)).await;
     assert_eq!(reply, 5, "connection refused");
     let began = Instant::now();
@@ -376,7 +377,7 @@ async fn knows_whose_fault_it_is() {
 /// A group may go straight to destinations too, but only where its clients may go by themselves.
 #[tokio::test]
 async fn keeps_clients_on_the_internet() {
-    let nobody = closed().await;
+    let nobody = closed_port();
     let dir = tempfile::tempdir().expect("directory");
     let file = LogFile::open(dir.path());
     let members = [("gone", Some(nobody)), ("direct", None)];
@@ -414,7 +415,7 @@ async fn sends_datagrams_through_members_that_take_them() {
     let dir = tempfile::tempdir().expect("directory");
     let file = LogFile::open(dir.path());
     let members = [
-        ("gone", Some(closed().await)),
+        ("gone", Some(closed_port())),
         ("one", Some(one.address)),
         ("two", Some(two.address)),
     ];

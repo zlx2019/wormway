@@ -4,13 +4,15 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
+use wormway_testing::closed_port;
 
 /// How long an answer may take.
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// Starts an upstream that answers every datagram with `<name> <port of the sender> <datagram>`.
+/// Nobody else has its port, over TCP either.
 pub async fn echo(name: &'static str) -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let socket = UdpSocket::bind(closed_port()).await.expect("bind");
     let addr = socket.local_addr().expect("address");
     tokio::spawn(async move {
         let mut buffer = vec![0; 65536];

@@ -21,10 +21,9 @@ use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use wormway_protocols::shadowsocks::{Key, Method};
 use wormway_runtime::Server;
+use wormway_testing::closed_port;
 
-use crate::common::{
-    LIMIT, addr, apply, closed, connect, consumer, echo, exchange, rest, serve, start,
-};
+use crate::common::{LIMIT, addr, apply, connect, consumer, echo, exchange, rest, serve, start};
 use crate::datagrams::{Client, MOMENT, mirror, named, written};
 use crate::log_file::LogFile;
 use crate::tls::certificate;
@@ -145,7 +144,7 @@ async fn connects_through_other_proxies() {
 async fn passes_failures_on() {
     let dir = tempfile::tempdir().expect("directory");
     let file = LogFile::open(dir.path());
-    let nobody = closed().await;
+    let nobody = closed_port();
     let text = listeners(&far("socks5"));
     let server = chain(&text, dir.path(), &file, |far| {
         office(dir.path(), "socks5", &far.to_string(), "")
@@ -384,7 +383,7 @@ async fn opens_the_way_for_datagrams_again() {
     }
 
     // Nobody there: one line, whatever else comes, until it is tried again.
-    let nobody = closed().await.to_string();
+    let nobody = closed_port().to_string();
     let more = office(dir.path(), "socks5", &nobody, "");
     apply(&server, &format!("{text}\n{more}")).await;
     for _ in 0..3 {

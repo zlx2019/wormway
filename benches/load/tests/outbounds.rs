@@ -12,6 +12,7 @@ use wormway_dns::Resolver;
 use wormway_outbound::Outbounds;
 use wormway_proxy::Proxy;
 use wormway_runtime::{Server, Services};
+use wormway_testing::closed_port;
 use wormway_tls::Certificates;
 
 /// The password of the clients.
@@ -55,9 +56,7 @@ fn program(arguments: &[&str]) -> Command {
 
 /// Starts the server at the other end, and returns once it answers.
 fn serve() -> (Serving, SocketAddr) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("local address");
-    drop(listener);
+    let address = closed_port();
     let child = program(&["serve", &address.to_string()]).spawn();
     let serving = Serving(child.expect("start the server"));
     while std::net::TcpStream::connect(address).is_err() {

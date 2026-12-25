@@ -51,13 +51,6 @@ pub async fn serve(app: axum::Router) -> SocketAddr {
     address
 }
 
-/// Returns an address of this machine where nobody listens.
-#[allow(dead_code, reason = "not every test needs one")]
-pub async fn closed() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    listener.local_addr().expect("local address")
-}
-
 /// The configuration of consumer `name` with password `secret` and the settings `more`.
 #[allow(dead_code, reason = "not every test needs one with a hash")]
 pub fn consumer(name: &str, more: &str) -> String {

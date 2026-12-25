@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use quinn::crypto::rustls::QuicClientConfig;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -21,6 +21,7 @@ use wormway_dns::Resolver;
 use wormway_outbound::{Addresses, Destination, Exit, Failure, Kind, Outbound, Outbounds, Trail};
 use wormway_quic::{Socket, Speed};
 use wormway_runtime::{AgentState, Carriage, MemberState, Server, Services, Stream};
+use wormway_testing::closed_port;
 use wormway_tls::{Certificates, ClientSettings, client_config};
 use wormway_tunnel::{
     Answer, Event, Introduction, Key, Link, Problem, Request, SignInError, Transport, sign_in_quic,
@@ -78,18 +79,6 @@ fn outbound(name: &str) -> String {
     format!("[outbounds.{name}]\nprotocol = \"tunnel\"\npassword = \"{PASSWORD}\"\n")
 }
 
-/// Returns an address of this machine that nobody listens on, over TCP or over UDP.
-async fn free_address() -> SocketAddr {
-    for _ in 0..100 {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let address = tcp.local_addr().expect("local address");
-        if UdpSocket::bind(address).await.is_ok() {
-            return address;
-        }
-    }
-    panic!("no port is free");
-}
-
 impl Near {
     /// Starts one with whatever `more` says besides the listener.
     async fn start(more: &str) -> Self {
@@ -98,7 +87,7 @@ impl Near {
         let outbounds = Outbounds::new(resolver, Certificates::new(dir.path()));
         let mut services = Services::new();
         outbounds.register(&mut services);
-        let address = free_address().await;
+        let address = closed_port();
         let config = config(address, more);
         let server = Server::start(Handle::current(), services, config).await;
         Self {

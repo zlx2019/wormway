@@ -20,10 +20,11 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::{ServerConfig, pki_types::PrivateKeyDer, version::TLS13};
 use wormway_protocols::{Destination, Host};
 use wormway_runtime::{AccessLog, Carriage, Server, TunnelState, UplinkReport};
+use wormway_testing::closed_port;
 use wormway_tls::provider;
 use wormway_tunnel::{Answer, Event, Key, Problem, Request, admit_tls};
 
-use crate::common::{LIMIT, addr, apply, closed, connect, echo, exchange, parse, rest, start};
+use crate::common::{LIMIT, addr, apply, connect, echo, exchange, parse, rest, start};
 use crate::datagrams::{Client, MOMENT, mirror, named, written};
 use crate::log_file::LogFile;
 
@@ -39,17 +40,6 @@ const NOT_ALLOWED: u8 = 2;
 const UNREACHABLE: u8 = 4;
 /// The destination has refused.
 const REFUSED: u8 = 5;
-
-/// Returns an address of this machine that nobody listens on, over TCP or over UDP.
-async fn free_address() -> SocketAddr {
-    for _ in 0..100 {
-        let address = closed().await;
-        if UdpSocket::bind(address).await.is_ok() {
-            return address;
-        }
-    }
-    panic!("no port is free");
-}
 
 /// The configuration of the end that everybody can connect to: machines sign in at `address`, and
 /// a proxy that lets everyone in sends everything there.
@@ -146,7 +136,7 @@ impl Ends {
     /// Does the same, and has the second one write to `access_log`.
     async fn start_with(allow: &str, more: &str, access_log: Option<AccessLog>) -> Self {
         let dir = tempfile::tempdir().expect("a directory");
-        let address = free_address().await;
+        let address = closed_port();
         let near = start(&near(address, ""), dir.path(), None).await;
         let far = start(&far(address, allow, more), dir.path(), access_log).await;
         up(&far).await;
@@ -175,9 +165,9 @@ async fn ask(near: &Server, written: &[u8]) -> (TcpStream, u8) {
 }
 
 /// Passes on to `address` whatever comes in over TCP, but nothing more of that once `is_cut` says so.
-/// Returns where it does.
+/// Returns where it does, which nobody has over UDP.
 async fn relay(address: SocketAddr, is_cut: Arc<Notify>) -> SocketAddr {
-    let relay = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let relay = TcpListener::bind(closed_port()).await.expect("bind");
     let relayed = relay.local_addr().expect("local address");
     tokio::spawn(async move {
         while let Ok((mut client, _)) = relay.accept().await {
@@ -207,7 +197,7 @@ async fn leads_to_the_other_end() {
         let more = format!("transport = \"{transport}\"\n[rules.nothing]\noutbound = \"block\"");
         let ends = Ends::start("[\"127.0.0.0/8\", \"nowhere.test\"]", &more).await;
         assert_eq!(up(&ends.far).await.carriage, carriage);
-        let (echo, closed) = (echo().await, closed().await);
+        let (echo, closed) = (echo().await, closed_port());
         for destination in [written(echo), named("site.test", echo.port())] {
             let (mut stream, reply) = ends.ask(&destination).await;
             assert_eq!(reply, SUCCEEDED);
@@ -398,7 +388,7 @@ async fn replaces_links_in_use() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replaces_links_that_fall_silent() {
     let dir = tempfile::tempdir().expect("a directory");
-    let address = free_address().await;
+    let address = closed_port();
     let near = start(&near(address, ""), dir.path(), None).await;
     let is_cut = Arc::new(Notify::new());
     let relayed = relay(address, is_cut.clone()).await;
@@ -454,7 +444,7 @@ async fn does_not_rely_on_the_other_side() {
     for (request, expected) in [
         (Request::Datagrams(1), Problem::NotAllowed),
         (to("192.0.2.1", 80), Problem::NotAllowed),
-        (to("127.0.0.1", closed().await.port()), Problem::Refused),
+        (to("127.0.0.1", closed_port().port()), Problem::Refused),
         (to("nobody.test", 80), Problem::NoSuchHost),
     ] {
         let asking = async {
@@ -475,7 +465,7 @@ async fn does_not_rely_on_the_other_side() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn does_without_datagrams() {
     let dir = tempfile::tempdir().expect("a directory");
-    let address = free_address().await;
+    let address = closed_port();
     let _near = start(&near(address, ""), dir.path(), None).await;
     // Only what goes over TCP gets from here to there.
     let relayed = relay(address, Arc::default()).await;
@@ -508,7 +498,7 @@ async fn does_without_datagrams() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn says_what_is_wrong() {
     let dir = tempfile::tempdir().expect("a directory");
-    let address = free_address().await;
+    let address = closed_port();
     let nobody = start(&far(address, "[\"127.0.0.1\"]", ""), dir.path(), None).await;
     let problem = down(&nobody).await;
     assert!(problem.starts_with("cannot reach site.test:"), "{problem}");

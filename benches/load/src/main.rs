@@ -313,9 +313,7 @@ mod tests {
 
     /// Loads the server itself by `way` for a moment, and returns the report.
     async fn load(way: Way, keep: bool, bytes: usize) -> serde_json::Value {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        let address = wormway_testing::closed_port();
         let server = tokio::spawn(server::serve(address));
         tokio::time::sleep(Duration::from_millis(50)).await;
         let load = Load {

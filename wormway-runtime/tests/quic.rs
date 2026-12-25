@@ -18,6 +18,7 @@ use wormway_runtime::{
     ApplyError, BoxError, BoxFuture, Newcomer, QuicSettings, Server, Service, ServiceFactory,
     Services, Shutdown,
 };
+use wormway_testing::closed_port;
 
 /// How long any exchange of a test may take, so that a test that hangs fails instead.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -136,12 +137,6 @@ async fn start_as(config: Config) -> (Server, SocketAddr) {
     (server, address)
 }
 
-/// Returns an address that nothing listens at, for tests that change what does.
-fn free() -> String {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
-    socket.local_addr().expect("address").to_string()
-}
-
 /// A client of its own, which `password` hides if there is one, and that connects to `address`.
 async fn connect(address: SocketAddr, password: &str) -> Result<Client, ConnectionError> {
     let any = if address.is_ipv4() {
@@ -258,7 +253,7 @@ async fn serves_clients() {
 /// had again once the last one is gone.
 #[tokio::test]
 async fn switches_services() {
-    let listen = free();
+    let listen = closed_port().to_string();
     let (server, address) = start(&listen, "").await;
     let first = soon(connect(address, "")).await.unwrap();
     assert_eq!(soon(first.greeting(address)).await.unwrap(), 1);
@@ -300,7 +295,7 @@ async fn switches_services() {
 #[tokio::test]
 async fn hides() {
     let settings = |password: &str| format!("hysteria2 = {{ salamander = \"{password}\" }}");
-    let listen = free();
+    let listen = closed_port().to_string();
     let (server, address) = start(&listen, &settings("one")).await;
     for wrong in ["", "two"] {
         assert!(timeout(SILENCE, connect(address, wrong)).await.is_err());
@@ -369,7 +364,7 @@ async fn turns_clients_away_once() {
 /// Clients hear at once that the server ends, rather than find out after a while.
 #[tokio::test]
 async fn says_farewell() {
-    let (server, address) = start("127.0.0.1:0", "").await;
+    let (server, address) = start(&closed_port().to_string(), "").await;
     let client = soon(connect(address, "")).await.unwrap();
     soon(client.greeting(address)).await.unwrap();
     let ((), ended) =

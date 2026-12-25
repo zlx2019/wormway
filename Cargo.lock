@@ -5130,6 +5130,7 @@ dependencies = [
  "wormway-outbound",
  "wormway-proxy",
  "wormway-runtime",
+ "wormway-testing",
  "wormway-tls",
 ]
 

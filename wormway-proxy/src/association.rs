@@ -323,6 +323,8 @@ fn is_from(address: IpAddr, known: Option<SocketAddr>, from: SocketAddr) -> bool
 
 #[cfg(test)]
 mod tests {
+    use wormway_testing::free_port;
+
     use super::*;
 
     /// Others than the client get nothing in, from its address either once it has sent something.
@@ -362,15 +364,14 @@ mod tests {
     #[tokio::test]
     async fn takes_ports_in_turn() {
         let local = IpAddr::from([127, 0, 0, 1]);
-        // Two neighbours that are free, more or less.
-        let (first, ports) = loop {
-            let first = open(local, None, 0).unwrap().local_addr().unwrap().port();
-            let ports = format!("{first}-{}", first.saturating_add(1)).parse().ok();
-            let free = |port| std::net::UdpSocket::bind((local, port)).is_ok();
-            if free(first) && first < u16::MAX && free(first + 1) {
-                break (first, ports);
+        // Two neighbours.
+        let first = loop {
+            let (first, second) = (free_port(), free_port());
+            if second == first + 1 {
+                break first;
             }
         };
+        let ports = format!("{first}-{}", first + 1).parse().ok();
         let port = |socket: &UdpSocket| socket.local_addr().unwrap().port();
         let one = open(local, ports, 1).unwrap();
         assert_eq!(port(&one), first + 1);
