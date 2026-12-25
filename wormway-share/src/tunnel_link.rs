@@ -8,10 +8,12 @@ use std::fmt;
 use std::str::FromStr;
 
 use wormway_core::config::{
-    Allowed, Fingerprint, Secret, TargetAddress, Tunnel, TunnelTransport, UpstreamTls,
+    Allowed, Fingerprint, Name, PublicHost, Secret, TargetAddress, Tunnel, TunnelTransport,
+    UpstreamTls, WebSocketClient,
 };
 
 use crate::links::escape;
+use crate::node::{Tls, WebSocket};
 
 /// What such links start with.
 const SCHEME: &str = "wormway://";
@@ -35,6 +37,51 @@ pub enum InvalidTunnelLink {
 }
 
 impl TunnelLink {
+    /// Returns the link to `port` of `host`, where a machine signs in as `name` with `password`. If
+    /// there is a web server in front, `web` has what to expect of that and what to ask it for.
+    pub(crate) fn new(
+        (name, password): (&Name, &str),
+        (host, port): (&PublicHost, u16),
+        web: Option<(&Tls, &WebSocket)>,
+    ) -> Option<Self> {
+        let address = format!("{}:{port}", host.in_url()).parse().ok()?;
+        let mut tunnel = Self::to(address, name.clone(), password.to_owned());
+        if let Some((tls, websocket)) = web {
+            let connected = host.to_string();
+            let sni = tls.name.clone().filter(|name| *name != connected);
+            // What the certificate is for is what to ask for, unless something else is said.
+            let expected = sni.as_deref().unwrap_or(&connected);
+            let asked = websocket.host.to_string();
+            tunnel.websocket = Some(WebSocketClient {
+                path: Some(websocket.path.clone()),
+                host: (asked != expected).then_some(asked),
+                ..WebSocketClient::default()
+            });
+            let tls = UpstreamTls {
+                sni,
+                pins: tls.pin.iter().map(|pin| pin.certificate).collect(),
+                ..UpstreamTls::default()
+            };
+            tunnel.tls = (tls != UpstreamTls::default()).then_some(tls);
+        }
+        Some(Self(tunnel))
+    }
+
+    /// Returns the settings of a tunnel to `address`, which signs in as `name` with `password`.
+    fn to(address: TargetAddress, name: Name, password: String) -> Tunnel {
+        Tunnel {
+            address,
+            name,
+            password: Secret::Text(password),
+            allow: Vec::new(),
+            transport: None,
+            websocket: None,
+            tls: None,
+            outbound: None,
+            udp: None,
+        }
+    }
+
     /// Returns the settings of the tunnel, which lets the other side get to what is in `allow`.
     pub fn into_tunnel(self, allow: Vec<Allowed>) -> Tunnel {
         Tunnel { allow, ..self.0 }
@@ -57,17 +104,8 @@ impl FromStr for TunnelLink {
         if matches!(address, TargetAddress::Unix(_)) {
             return Err(Form);
         }
-        let mut tunnel = Tunnel {
-            address,
-            name: name.parse().map_err(|_| Form)?,
-            password: Secret::Text(unescape(password).ok_or(Form)?),
-            allow: Vec::new(),
-            transport: None,
-            websocket: None,
-            tls: None,
-            outbound: None,
-            udp: None,
-        };
+        let name = name.parse().map_err(|_| Form)?;
+        let mut tunnel = Self::to(address, name, unescape(password).ok_or(Form)?);
         let mut tls = UpstreamTls::default();
         let mut host = None;
         for setting in query.split('&').filter(|setting| !setting.is_empty()) {
@@ -221,6 +259,47 @@ mod tests {
             link.to_string(),
             "wormway://home:p%40ss%3Aword@example.com:7443"
         );
+    }
+
+    /// Links to a web server say no more than they have to.
+    #[test]
+    fn leads_through_web_servers() {
+        let write = |at: &str, certificate: Option<&str>, asked: &str| {
+            let tls = Tls {
+                name: certificate.map(str::to_owned),
+                pin: None,
+            };
+            let websocket = WebSocket {
+                host: asked.parse().unwrap(),
+                path: "/tunnel".to_owned(),
+            };
+            let login = (&"home".parse().unwrap(), "correct horse battery");
+            let at = (&at.parse().unwrap(), 443);
+            TunnelLink::new(login, at, Some((&tls, &websocket)))
+                .unwrap()
+                .to_string()
+        };
+        for (link, expected) in [
+            (
+                write("a.test", Some("a.test"), "a.test"),
+                "a.test:443?websocket=%2Ftunnel",
+            ),
+            (
+                write("104.16.0.1", Some("a.test"), "a.test"),
+                "104.16.0.1:443?websocket=%2Ftunnel&sni=a.test",
+            ),
+            (
+                write("2001:db8::1", Some("a.test"), "b.test"),
+                "[2001:db8::1]:443?websocket=%2Ftunnel&host=b.test&sni=a.test",
+            ),
+            (
+                write("192.0.2.1", None, "192.0.2.1"),
+                "192.0.2.1:443?websocket=%2Ftunnel",
+            ),
+        ] {
+            let expected = format!("wormway://home:correct%20horse%20battery@{expected}");
+            assert_eq!(link, expected);
+        }
     }
 
     /// What is not a link does not get to anybody but whoever wrote it.

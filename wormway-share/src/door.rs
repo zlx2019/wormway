@@ -1,5 +1,5 @@
-//! The listeners that are proxies, as clients see them: where they are, at addresses of their own
-//! or behind the web server of the gateway, and what clients show there.
+//! The listeners that are proxies or for tunnels, as others see them: where they are, at addresses
+//! of their own or behind the web server of the gateway, and what clients show there.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -14,8 +14,9 @@ use wormway_tls::{CertificateInfo, Certificates};
 
 use crate::front::Front;
 use crate::node::{Login, Node, Pin, Speaks, Tls, WebSocket};
+use crate::tunnel_link::TunnelLink;
 
-/// A listener that is a proxy.
+/// A listener that is a proxy or for tunnels.
 pub(crate) struct Door {
     /// Its name.
     pub(crate) name: Name,
@@ -92,16 +93,16 @@ impl Presented {
 }
 
 impl Door {
-    /// Takes `listener` called `name` from `config`, if it is a proxy. Secrets are read from files
-    /// relative to `base`: a listener whose secrets cannot be read is left out, since the proxies
-    /// turn such a configuration down.
+    /// Takes `listener` called `name` from `config`, if it is a proxy or for tunnels. Secrets are
+    /// read from files relative to `base`: a listener whose secrets cannot be read is left out,
+    /// since the proxies turn such a configuration down.
     pub(crate) fn new(
         config: &Config,
         name: &Name,
         listener: &Listener,
         base: &Path,
     ) -> Option<Self> {
-        if !listener.protocol.is_proxy() {
+        if !listener.protocol.is_proxy() && listener.protocol != Protocol::Tunnel {
             return None;
         }
         let shadowsocks = match &listener.shadowsocks {
@@ -158,6 +159,45 @@ impl Door {
         let Some(speaks) = self.speaks(member).filter(|_| is_welcome) else {
             return Vec::new();
         };
+        let ways = self.ways(host, certificates).into_iter();
+        let nodes = ways.map(|way| Node {
+            name: way.name,
+            listener: self.name.clone(),
+            protocol: self.protocol,
+            host: way.at.host,
+            port: way.at.port,
+            more_ports: way.at.more_ports,
+            udp: self.udp,
+            tls: way.tls,
+            websocket: way.websocket,
+            speaks: speaks.clone(),
+        });
+        nodes.collect()
+    }
+
+    /// Returns the links that machines sign in with as `login`, a name and a password, each with
+    /// what sets it apart, if the listener is for tunnels. There is one for each way in, as
+    /// [`nodes`](Self::nodes) has them.
+    pub(crate) fn invite(
+        &self,
+        login: (&Name, &str),
+        host: Option<&PublicHost>,
+        certificates: &Certificates,
+    ) -> Vec<(String, TunnelLink)> {
+        if self.protocol != Protocol::Tunnel {
+            return Vec::new();
+        }
+        let ways = self.ways(host, certificates).into_iter();
+        let links = ways.filter_map(|way| {
+            let web = way.tls.as_ref().zip(way.websocket.as_ref());
+            let link = TunnelLink::new(login, (&way.at.host, way.at.port), web);
+            Some((way.name, link?))
+        });
+        links.collect()
+    }
+
+    /// Returns the ways in, whoever takes them, see [`nodes`](Self::nodes).
+    fn ways(&self, host: Option<&PublicHost>, certificates: &Certificates) -> Vec<WayIn> {
         let own = self.own.map(|(port, is_local)| Place {
             public: &self.public,
             // What only this machine gets to is nothing to tell others about.
@@ -170,27 +210,19 @@ impl Door {
         let fronts: Vec<_> = fronts.collect();
         let (several, several_through) = (own.len() > 1, fronts.len() > 1);
         let kind = (!own.is_empty()).then_some("WebSocket");
-        let own = own.into_iter().map(|at| {
-            let tls = self.expected(&at.host, certificates);
-            (self.label(&at, None, several), at, tls, None)
+        let own = own.into_iter().map(|at| WayIn {
+            name: self.label(&at, None, several),
+            tls: self.expected(&at.host, certificates),
+            websocket: None,
+            at,
         });
-        let through = fronts.into_iter().map(|(at, tls, websocket)| {
-            let name = self.label(&at, kind, several_through);
-            (name, at, tls, Some(websocket))
-        });
-        let nodes = own.chain(through).map(|(name, at, tls, websocket)| Node {
-            name,
-            listener: self.name.clone(),
-            protocol: self.protocol,
-            host: at.host,
-            port: at.port,
-            more_ports: at.more_ports,
-            udp: self.udp,
+        let through = fronts.into_iter().map(|(at, tls, websocket)| WayIn {
+            name: self.label(&at, kind, several_through),
             tls,
-            websocket,
-            speaks: speaks.clone(),
+            websocket: Some(websocket),
+            at,
         });
-        nodes.collect()
+        own.chain(through).collect()
     }
 
     /// Returns what apps call the way in at `at`: as its settings say, or else like the listener,
@@ -249,8 +281,9 @@ impl Door {
                     },
                 }
             });
-            // There is no Trojan without TLS.
-            if tls.is_none() && self.protocol == Protocol::Trojan {
+            // Neither goes there without TLS.
+            let needs_tls = matches!(self.protocol, Protocol::Trojan | Protocol::Tunnel);
+            if tls.is_none() && needs_tls {
                 return None;
             }
             let websocket = WebSocket {
@@ -319,6 +352,18 @@ impl Door {
         let presented = self.certificates.as_deref()?;
         Some(expected(presented, host, certificates))
     }
+}
+
+/// A way into a listener.
+struct WayIn {
+    /// What apps call it.
+    name: String,
+    /// Where it is.
+    at: Address,
+    /// What to expect of the server there, if it speaks TLS.
+    tls: Option<Tls>,
+    /// What to ask the web server for that is in front, if there is one.
+    websocket: Option<WebSocket>,
 }
 
 /// Where a listener is for those outside.

@@ -2,7 +2,9 @@
 
 use wormway_accounts::Known;
 use wormway_core::config::{Name, PublicHost};
-use wormway_runtime::{LinkReport, ShareReport, SharesReport, SubscriptionReport};
+use wormway_runtime::{
+    InviteLink, InviteReport, LinkReport, ShareReport, SharesReport, SubscriptionReport,
+};
 
 use crate::state::token;
 use crate::{Shares, links, qr};
@@ -46,6 +48,24 @@ impl SharesReport for Shares {
         });
         Some(ShareReport {
             subscriptions: subscriptions.collect(),
+            links: links.collect(),
+            host,
+        })
+    }
+
+    fn invite(&self, outbound: &Name, host: Option<&PublicHost>) -> Option<InviteReport> {
+        let (state, certificates) = (self.shared.state.load(), &self.shared.certificates);
+        let login = (outbound, state.passwords.get(outbound)?.as_str());
+        let host = host.cloned().or_else(|| state.host(certificates));
+        let links = state.doors.iter().flat_map(|door| {
+            let links = door.invite(login, host.as_ref(), certificates).into_iter();
+            links.map(|(name, link)| InviteLink {
+                listener: door.name.clone(),
+                name,
+                url: link.to_string(),
+            })
+        });
+        Some(InviteReport {
             links: links.collect(),
             host,
         })

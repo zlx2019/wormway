@@ -1,13 +1,17 @@
-//! What consumers need to get in: links to the listeners, and where their apps fetch them. The
-//! Admin API shows it.
+//! What others need to get in: consumers have links to the listeners, and addresses where their apps
+//! fetch them, and machines have links that make tunnels. The Admin API shows it.
 
 use wormway_core::config::{Name, Protocol, PublicHost};
 
-/// Tells what consumers need to get in.
+/// Tells what consumers and machines need to get in.
 pub trait SharesReport: Send + Sync + 'static {
     /// Returns what consumer `name` needs, or `None` if there is no such consumer. `host` leads to
     /// the listeners whose settings do not tell where clients reach them.
     fn share(&self, name: &Name, host: Option<&PublicHost>) -> Option<ShareReport>;
+
+    /// Returns what a machine needs to sign in for `outbound`, or `None` if that is not one that
+    /// machines sign in for. `host` leads to the listeners as for [`share`](Self::share).
+    fn invite(&self, outbound: &Name, host: Option<&PublicHost>) -> Option<InviteReport>;
 }
 
 /// What a consumer needs to get in.
@@ -46,6 +50,26 @@ pub struct LinkReport {
     pub url: String,
     /// The link for a phone to read.
     pub code: Option<QrCode>,
+}
+
+/// What a machine needs to sign in for an outbound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviteReport {
+    /// The host that leads to the listeners whose settings do not tell, see [`ShareReport::host`].
+    pub host: Option<PublicHost>,
+    /// A link for each way into a listener for tunnels, in the order of the listeners.
+    pub links: Vec<InviteLink>,
+}
+
+/// A link that a machine makes a tunnel with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviteLink {
+    /// The listener.
+    pub listener: Name,
+    /// What sets it apart from other ways into the same listener.
+    pub name: String,
+    /// The link, which holds the password.
+    pub url: String,
 }
 
 /// A QR code as a drawing.

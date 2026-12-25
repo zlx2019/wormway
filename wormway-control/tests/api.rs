@@ -20,12 +20,13 @@ use wormway_core::config::{
     Config, HealthCheckKind, Listener, Name, Protocol, PublicHost, Transport,
 };
 use wormway_runtime::{
-    AccountsReport, AcmeCertificateReport, AcmeReport, BoxError, BoxFuture, CertificateReport,
-    Connection, ConsumerReport, ConsumerState, Counted, Direction, Endpoint, GroupReport,
-    GroupsReport, HealthReport, LinkReport, MemberReport, MemberState, OpenConnection,
-    PeriodReport, QrCode, SeriesReport, Server, Service, ServiceFactory, Services, ShareReport,
-    SharesReport, Shutdown, StatsReport, SubscriptionReport, TargetReport, TargetState, TlsReport,
-    TrafficReport, UpstreamReport, Way,
+    AccountsReport, AcmeCertificateReport, AcmeReport, AgentReport, AgentState, AgentsReport,
+    BoxError, BoxFuture, Carriage, CertificateReport, Connection, ConsumerReport, ConsumerState,
+    Counted, CrewReport, Direction, Endpoint, GroupReport, GroupsReport, HealthReport, InviteLink,
+    InviteReport, LinkReport, MemberReport, MemberState, OpenConnection, PeriodReport, QrCode,
+    SeriesReport, Server, Service, ServiceFactory, Services, ShareReport, SharesReport, Shutdown,
+    StatsReport, SubscriptionReport, TargetReport, TargetState, TlsReport, TrafficReport,
+    TunnelFactory, TunnelService, TunnelState, UplinkReport, UpstreamReport, Way,
 };
 
 /// Token of the Admin API in these tests.
@@ -334,6 +335,108 @@ impl SharesReport for Shares {
         };
         (name.as_str() != "nobody").then_some(report)
     }
+
+    /// Returns a link to `home`. No machine signs in for anything else.
+    fn invite(&self, outbound: &Name, host: Option<&PublicHost>) -> Option<InviteReport> {
+        let at = host.map(PublicHost::in_url).unwrap_or_default();
+        let report = InviteReport {
+            host: host.cloned(),
+            links: vec![InviteLink {
+                listener: "agents".parse().expect("name"),
+                name: "agents (WebSocket)".to_owned(),
+                url: format!("wormway://{outbound}:secret@{at}:443?websocket=%2Fagents"),
+            }],
+        };
+        (outbound.as_str() == "home").then_some(report)
+    }
+}
+
+/// Reports the machines that have signed in for `home`: one in each state.
+struct Agents;
+
+impl AgentsReport for Agents {
+    /// Returns the same machines every time.
+    fn agents(&self) -> Vec<CrewReport> {
+        let agent = |id: &str, state| AgentReport {
+            id: id.to_owned(),
+            host: Some("nas".to_owned()),
+            version: "1.2.3".to_owned(),
+            offers: vec!["192.168.1.10:5000".to_owned()],
+            takes_datagrams: true,
+            address: "203.0.113.7:51234".parse().expect("address"),
+            carriage: Carriage::Quic,
+            since: UNIX_EPOCH + Duration::from_secs(1_761_696_000),
+            state,
+            latency: Some(Duration::from_millis(125)),
+            streams: 3,
+            received: 200,
+            sent: 100,
+        };
+        let shy = AgentReport {
+            host: None,
+            offers: Vec::new(),
+            takes_datagrams: false,
+            carriage: Carriage::WebSocket,
+            latency: None,
+            ..agent("two", AgentState::Silent)
+        };
+        let agents = vec![
+            agent("one", AgentState::There),
+            shy,
+            agent("three", AgentState::Leaving),
+        ];
+        vec![CrewReport {
+            outbound: "home".parse().expect("name"),
+            agents,
+        }]
+    }
+}
+
+/// Makes tunnels that are doing as their names say.
+struct Tunnels;
+
+/// A tunnel that never does anything.
+struct Tunnel(TunnelState);
+
+impl TunnelFactory for Tunnels {
+    /// Makes one that is `up` or `down` at a fixed time, or one that still starts.
+    fn create(
+        &self,
+        name: &Name,
+        _: &wormway_core::config::Tunnel,
+    ) -> Result<Arc<dyn TunnelService>, BoxError> {
+        let since = UNIX_EPOCH + Duration::from_secs(1_761_696_000);
+        Ok(Arc::new(Tunnel(match name.as_str() {
+            "up" => TunnelState::Up(UplinkReport {
+                address: "198.51.100.1:7443".parse().expect("address"),
+                carriage: Carriage::Tls,
+                since,
+                latency: Some(Duration::from_millis(250)),
+                streams: 2,
+                received: 100,
+                sent: 200,
+            }),
+            "down" => TunnelState::Down {
+                since,
+                problem: "it does not answer".to_owned(),
+            },
+            _ => TunnelState::Starting,
+        })))
+    }
+}
+
+impl TunnelService for Tunnel {
+    /// Waits until it is no longer needed.
+    fn run(self: Arc<Self>, mut shutdown: Shutdown) -> BoxFuture<'static> {
+        Box::pin(async move {
+            let _ = shutdown.wait_for(|shutdown| *shutdown).await;
+        })
+    }
+
+    /// Returns the same every time.
+    fn state(&self) -> TunnelState {
+        self.0.clone()
+    }
 }
 
 /// A server and its Admin API on a fresh database.
@@ -379,6 +482,8 @@ impl Harness {
         services.set_accounts_report(consumers.clone());
         services.set_stats_report(Traffic);
         services.set_shares_report(Shares);
+        services.set_agents_report(Agents);
+        services.set_tunnels(Tunnels);
         let text = format!("version = 1\n[config]\nsource = \"{source}\"\n");
         let mut config = Config::from_toml(&text).expect("configuration");
         if let Some((_, dynamic)) = store.latest_version().await.expect("latest version") {
@@ -499,6 +604,8 @@ async fn requires_the_token() {
         ("/api/v1/stats", None),
         ("/api/v1/status/certificates", None),
         ("/api/v1/status/outbounds", None),
+        ("/api/v1/status/tunnels", None),
+        ("/api/v1/outbounds/home/links", None),
         ("/api/v1/consumers/alice/links", None),
         ("/api/v1/routes", None),
         ("/api/v1/routes/web", None),
@@ -554,6 +661,9 @@ async fn exports_the_state_as_metrics() {
         "# TYPE wormway_outbound_latency_seconds gauge",
         r#"wormway_outbound_latency_seconds{group="auto",outbound="office"} 0.125"#,
         "",
+        "# TYPE wormway_tunnel_machines gauge",
+        r#"wormway_tunnel_machines{outbound="home"} 1"#,
+        "",
         "# TYPE wormway_consumer_connections gauge",
         r#"wormway_consumer_connections{consumer="alice"} 2"#,
         r#"wormway_consumer_connections{consumer="bob"} 2"#,
@@ -577,7 +687,7 @@ async fn exports_the_state_as_metrics() {
         "",
     ];
     assert_eq!(lines, expected, "{body}");
-    assert_eq!(body.matches("# HELP ").count(), 8, "{body}");
+    assert_eq!(body.matches("# HELP ").count(), 9, "{body}");
 }
 
 /// The traffic of the last minute comes as one array per value, the oldest second first, for
@@ -709,6 +819,126 @@ async fn reports_groups_and_looks_at_them() {
         assert_eq!(answer, status, "{name}: {body}");
         assert_eq!(body["error"]["code"], code, "{name}");
     }
+}
+
+/// Returns the settings of tunnels in every state, and of the outbound that machines sign in for.
+fn tunnels() -> Value {
+    let password = "correct horse battery";
+    let tunnel = json!({
+        "address": "example.com:7443", "name": "home", "password": password, "allow": ["nas.lan"],
+    });
+    json!({
+        "outbounds": {
+            "home": { "protocol": "tunnel", "password": password },
+            "office": { "protocol": "socks5", "address": "192.0.2.1:1080" },
+        },
+        "tunnels": { "down": tunnel, "starting": tunnel, "up": tunnel },
+    })
+}
+
+/// The machines that have signed in are reported with how they are doing, and so are the tunnels
+/// that this one makes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reports_tunnels_at_both_ends() {
+    let harness = Harness::start("db").await;
+    let (status, body) = harness.put_config(tunnels(), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = harness.get("/api/v1/status/tunnels").await;
+    assert_eq!(status, StatusCode::OK);
+    let at = "2025-10-29T00:00:00.000Z";
+    let machine = |id: &str, state: &str| {
+        json!({
+            "id": id, "host": "nas", "version": "1.2.3", "allow": ["192.168.1.10:5000"],
+            "udp": true, "address": "203.0.113.7:51234", "over": "quic", "since": at,
+            "state": state, "latency": 0.125, "streams": 3, "received": 200, "sent": 100,
+        })
+    };
+    let mut shy = machine("two", "silent");
+    for (key, value) in [
+        ("host", Value::Null),
+        ("allow", json!([])),
+        ("udp", json!(false)),
+        ("over", json!("websocket")),
+        ("latency", Value::Null),
+    ] {
+        shy[key] = value;
+    }
+    let link = json!({
+        "address": "198.51.100.1:7443", "over": "tls", "latency": 0.25, "streams": 2,
+        "received": 100, "sent": 200,
+    });
+    let tunnel = |name: &str, since: Value, reason: Value, link: Value| json!({ "name": name, "state": name, "since": since, "reason": reason, "link": link });
+    let expected = json!({
+        "outbounds": [{
+            "name": "home",
+            "machines": [machine("one", "up"), shy, machine("three", "leaving")],
+        }],
+        "tunnels": [
+            tunnel("down", json!(at), json!("it does not answer"), Value::Null),
+            tunnel("starting", Value::Null, Value::Null, Value::Null),
+            tunnel("up", json!(at), Value::Null, link),
+        ],
+    });
+    assert_eq!(body, expected);
+
+    let request = Request::get("/metrics").header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+    let (_, _, body) = harness.send(request.body(Body::empty()).unwrap()).await;
+    for line in [
+        r#"wormway_tunnel_machines{outbound="home"} 1"#,
+        r#"wormway_tunnel_up{tunnel="down"} 0"#,
+        r#"wormway_tunnel_up{tunnel="starting"} 0"#,
+        r#"wormway_tunnel_up{tunnel="up"} 1"#,
+        r#"wormway_tunnel_latency_seconds{tunnel="up"} 0.25"#,
+    ] {
+        assert!(body.lines().any(|other| other == line), "{line}\n{body}");
+    }
+    assert_eq!(body.matches("wormway_tunnel_latency_seconds{").count(), 1);
+}
+
+/// Machines get a link to sign in with for the outbounds that are for that, and tunnels can be
+/// changed one at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invites_machines() {
+    let harness = Harness::start("db").await;
+    let (status, body) = harness.put_config(tunnels(), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = harness
+        .get("/api/v1/outbounds/home/links?host=example.com")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expected = json!({ "host": "example.com", "links": [{
+        "listener": "agents", "name": "agents (WebSocket)",
+        "url": "wormway://home:secret@example.com:443?websocket=%2Fagents",
+    }]});
+    assert_eq!(body, expected);
+    for (uri, status, code) in [
+        ("office/links", StatusCode::CONFLICT, "not_a_tunnel"),
+        ("nobody/links", StatusCode::NOT_FOUND, "not_found"),
+        (
+            "home/links?host=a%20b",
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+    ] {
+        let (answer, body) = harness.get(&format!("/api/v1/outbounds/{uri}")).await;
+        assert_eq!(answer, status, "{uri}: {body}");
+        assert_eq!(body["error"]["code"], code, "{uri}");
+    }
+
+    let (status, body) = harness.get("/api/v1/tunnels/up").await;
+    assert_eq!((status, &body["name"]), (StatusCode::OK, &json!("home")));
+    let mut changed = body.clone();
+    changed["allow"] = json!(["nas.lan:80"]);
+    let uri = "/api/v1/tunnels/other";
+    let (status, _, body) = harness.call("PUT", uri, Some(changed), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _, body) = harness
+        .call("DELETE", "/api/v1/tunnels/up", None, &[])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = harness.get("/api/v1/tunnels").await;
+    let names: Vec<_> = body["tunnels"].as_object().unwrap().keys().collect();
+    assert_eq!(names, ["down", "other", "starting"]);
 }
 
 /// A change is saved as a version, applied, and visible in the configuration and the status.

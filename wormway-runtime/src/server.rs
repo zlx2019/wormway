@@ -21,7 +21,7 @@ use crate::health::UpstreamReport;
 use crate::host::Host;
 use crate::runner::Runner;
 use crate::service::{BoxError, ServiceFactory, Services};
-use crate::shares::ShareReport;
+use crate::shares::{InviteReport, ShareReport};
 use crate::snapshot::Snapshot;
 use crate::socket::{self, Bound, Kind, Socket, SocketOptions};
 use crate::stats::TrafficReport;
@@ -289,6 +289,12 @@ impl Server {
     /// `host` leads to the listeners whose settings do not tell where clients reach them.
     pub fn share(&self, name: &Name, host: Option<&PublicHost>) -> Option<ShareReport> {
         self.services.shares_report()?.share(name, host)
+    }
+
+    /// Returns what a machine needs to sign in for `outbound`, see
+    /// [`SharesReport::invite`](crate::SharesReport::invite); `None` as well if nothing tells.
+    pub fn invite(&self, outbound: &Name, host: Option<&PublicHost>) -> Option<InviteReport> {
+        self.services.shares_report()?.invite(outbound, host)
     }
 
     /// Returns the traffic of the last minute, if a service counts it.

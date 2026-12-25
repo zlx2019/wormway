@@ -5,7 +5,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 use wormway_runtime::{
-    CertificateReport, ConsumerReport, GroupReport, MemberState, TargetState, UpstreamReport,
+    AgentState, CertificateReport, ConsumerReport, CrewReport, GroupReport, MemberState,
+    TargetState, TunnelReport, TunnelState, UpstreamReport,
 };
 
 /// Upper bounds of the buckets of every histogram, in seconds: from 5 milliseconds to a minute.
@@ -148,6 +149,55 @@ pub(crate) fn write_groups(out: &mut String, groups: &[GroupReport]) {
         for (group, member, number) in numbers {
             let labels = format!("group=\"{group}\",outbound=\"{member}\"");
             let _ = writeln!(out, "{name}{{{labels}}} {number}");
+        }
+        out.push('\n');
+    }
+}
+
+/// Returns a number for how a tunnel is doing, if it has one.
+type Measure = fn(&TunnelState) -> Option<f64>;
+
+/// Writes how many machines are there for each of `outbounds`, and how each of `tunnels` is doing, in
+/// the Prometheus text format, as [`write_state`] does.
+pub(crate) fn write_tunnels(out: &mut String, outbounds: &[CrewReport], tunnels: &[TunnelReport]) {
+    if !outbounds.is_empty() {
+        let name = "wormway_tunnel_machines";
+        let help = "Machines that have signed in for an outbound and can be asked for connections.";
+        write_family(out, name, "gauge", help);
+        for CrewReport { outbound, agents } in outbounds {
+            let there = agents
+                .iter()
+                .filter(|agent| agent.state == AgentState::There);
+            let count = there.count();
+            let _ = writeln!(out, "{name}{{outbound=\"{outbound}\"}} {count}");
+        }
+        out.push('\n');
+    }
+    let numbers: [(&str, &str, Measure); 2] = [
+        (
+            "wormway_tunnel_up",
+            "Whether a tunnel that this machine makes is up: 1 if it is, 0 if not.",
+            |state| Some(f64::from(u8::from(matches!(state, TunnelState::Up(_))))),
+        ),
+        (
+            "wormway_tunnel_latency_seconds",
+            "How long it takes to get to the other end of a tunnel that is up, and back.",
+            |state| match state {
+                TunnelState::Up(link) => Some(link.latency?.as_secs_f64()),
+                _ => None,
+            },
+        ),
+    ];
+    for (name, help, number) in numbers {
+        let numbers = tunnels.iter();
+        let numbers = numbers.filter_map(|tunnel| Some((&tunnel.name, number(&tunnel.state)?)));
+        let mut numbers = numbers.peekable();
+        if numbers.peek().is_none() {
+            continue;
+        }
+        write_family(out, name, "gauge", help);
+        for (tunnel, number) in numbers {
+            let _ = writeln!(out, "{name}{{tunnel=\"{tunnel}\"}} {number}");
         }
         out.push('\n');
     }

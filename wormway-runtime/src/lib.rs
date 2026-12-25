@@ -59,7 +59,9 @@ pub use quic::{Newcomer, QuicSettings};
 pub use relay::{Counted, Direction, End, Meter, Pass, relay};
 pub use server::{ApplyError, Prepared, Server};
 pub use service::{BoxError, BoxFuture, Connection, Service, ServiceFactory, Services, Shutdown};
-pub use shares::{LinkReport, QrCode, ShareReport, SharesReport, SubscriptionReport};
+pub use shares::{
+    InviteLink, InviteReport, LinkReport, QrCode, ShareReport, SharesReport, SubscriptionReport,
+};
 pub use snapshot::Snapshot;
 pub use stats::{PeriodReport, SeriesReport, StatsReport, TrafficReport};
 pub use stream::{Duplex, Stream, keep_alive, limit_unsent};

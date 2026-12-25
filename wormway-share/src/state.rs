@@ -1,14 +1,14 @@
 //! What the configuration in effect has to do with sharing: the listeners, the consumers with their
 //! tokens, and the subscriptions.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use wormway_accounts::Known;
-use wormway_core::config::{Config, Name, PublicHost};
+use wormway_core::config::{Config, Name, OutboundProtocol, PublicHost};
 use wormway_tls::Certificates;
 
 use crate::door::Door;
@@ -23,7 +23,7 @@ const TOKEN_LEN: usize = 18;
 /// What the configuration says about sharing.
 #[derive(Default)]
 pub(crate) struct State {
-    /// The listeners that are proxies, in name order.
+    /// The listeners that are proxies or for tunnels, in name order.
     pub(crate) doors: Vec<Door>,
     /// The routes with a subscription, in name order.
     pub(crate) entrances: Vec<Entrance>,
@@ -32,6 +32,8 @@ pub(crate) struct State {
     members: Arc<Vec<Known>>,
     /// Where each of them is in the list, by their tokens.
     tokens: HashMap<String, usize>,
+    /// The passwords of the outbounds that machines sign in for.
+    pub(crate) passwords: BTreeMap<Name, String>,
 }
 
 impl State {
@@ -42,9 +44,17 @@ impl State {
             listeners.filter_map(|(name, listener)| Door::new(config, name, listener, base));
         let routes = config.routes.iter();
         let entrances = routes.filter_map(|(name, route)| Entrance::new(config, name, route));
+        let outbounds = config.outbounds.iter();
+        let tunnels = outbounds.filter(|(_, to)| to.protocol == OutboundProtocol::Tunnel);
+        let passwords = tunnels.filter_map(|(name, outbound)| {
+            // The outbounds turn a configuration down whose secrets cannot be read.
+            let password = outbound.password.as_ref()?.read(base).ok()?;
+            Some((name.clone(), password))
+        });
         Self {
             doors: doors.collect(),
             entrances: entrances.collect(),
+            passwords: passwords.collect(),
             ..Self::default()
         }
     }

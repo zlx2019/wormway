@@ -294,6 +294,8 @@ pub(crate) async fn metrics(State(admin): State<Arc<Admin>>) -> impl IntoRespons
     let (upstreams, certificates) = (admin.server.upstreams(), admin.server.certificates());
     prometheus::write_state(&mut text, &upstreams, &certificates);
     prometheus::write_groups(&mut text, &admin.server.groups());
+    let (machines, tunnels) = (admin.server.agents(), admin.server.tunnels().await);
+    prometheus::write_tunnels(&mut text, &machines, &tunnels);
     prometheus::write_consumers(&mut text, &admin.server.consumers());
     (
         [(

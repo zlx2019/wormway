@@ -10,7 +10,7 @@ use tokio::runtime::Handle;
 use wormway_accounts::Accounts;
 use wormway_core::config::{Config, Name, PublicHost};
 use wormway_runtime::{Engine, Server, Services, ShareReport, SharesReport};
-use wormway_share::{Answer, Asked, Refusal, Shares, Subscription};
+use wormway_share::{Answer, Asked, Refusal, Shares, Subscription, TunnelLink};
 use wormway_tls::{Certificates, fingerprint};
 
 /// Consumers of every kind, and certificates.
@@ -587,6 +587,131 @@ async fn tells_of_the_ways_through_routes() {
     for hidden in ["hosts = [\"*.c.test\"]", "paths = [{ regex = \"^/a\" }]"] {
         let hidden = public.replace("paths = [\"/a\"]", hidden);
         assert_eq!(links(&hidden, None).await.len(), 1, "{hidden}");
+    }
+}
+
+/// Machines get a link for every way into a listener for tunnels, which makes the tunnel as it is.
+/// Consumers have nothing to do with that.
+#[tokio::test]
+async fn invites_machines() {
+    let world = World::new("").await;
+    let own = std::fs::read(world.dir.path().join("own.pem")).expect("read");
+    let own = fingerprint(&pem_to_der(&own))
+        .to_string()
+        .replace(':', "%3A");
+    std::fs::write(world.dir.path().join("home"), "correct horse/battery\n").expect("write");
+    let rest = r#"
+        [listeners.site]
+        listen = ["0.0.0.0:443"]
+        protocol = "http"
+        tls = { certificates = ["own"] }
+        [listeners.plain]
+        listen = ["0.0.0.0:80"]
+        protocol = "http"
+        [listeners.agents]
+        protocol = "tunnel"
+        [listeners.near]
+        listen = ["0.0.0.0:7443", "[::]:7443"]
+        protocol = "tunnel"
+        [listeners.relayed]
+        listen = ["0.0.0.0:7444"]
+        protocol = "tunnel"
+        public = ["relay.test:443", { address = "[2001:db8::1]", name = "Six" }]
+        [routes.agents]
+        match = { paths = ["/agents"] }
+        proxy = "agents"
+        [outbounds.home]
+        protocol = "tunnel"
+        password = { file = "home" }
+        [listeners.vless]
+        listen = ["0.0.0.0:8443"]
+        protocol = "vless"
+        tls = { certificates = ["own"] }
+        [outbounds.office]
+        protocol = "trojan"
+        address = "192.0.2.1:443"
+        password = "battery staple"
+        tls = {}
+    "#;
+    world.apply(PEOPLE, rest).await;
+    let invite = |name: &str, host: &str| {
+        let host: Option<PublicHost> = (!host.is_empty()).then(|| host.parse().unwrap());
+        world.shares.invite(&name.parse().unwrap(), host.as_ref())
+    };
+    let links = |host: &str| {
+        let report = invite("home", host).expect("an outbound for machines");
+        assert_eq!(report.host.expect("a host").to_string(), host);
+        let links = report.links.into_iter().map(|link| {
+            let read: TunnelLink = link.url.parse().expect("a sound link");
+            assert_eq!(read.to_string(), link.url);
+            let at = link
+                .url
+                .strip_prefix("wormway://home:correct%20horse%2Fbattery@");
+            let at = at.expect("the login").to_owned();
+            (link.listener.to_string(), link.name, at)
+        });
+        links.collect::<Vec<_>>()
+    };
+    let link = |listener: &str, name: &str, at: &str| {
+        (listener.to_owned(), name.to_owned(), at.to_owned())
+    };
+    let relayed = [
+        link("relayed", "relayed (relay.test)", "relay.test:443"),
+        link("relayed", "Six", "[2001:db8::1]:7444"),
+    ];
+    // The certificate is one that nobody else vouches for, and the route is on both listeners.
+    let site = format!("own.test:443?websocket=%2Fagents&pin={own}");
+    let mut expected = vec![
+        link("agents", "agents", &site),
+        link("near", "near", "own.test:7443"),
+    ];
+    expected.extend(relayed.clone());
+    assert_eq!(links("own.test"), expected);
+    let site =
+        format!("example.com:443?websocket=%2Fagents&host=example.com&sni=own.test&pin={own}");
+    expected[0] = link("agents", "agents", &site);
+    expected[1] = link("near", "near", "example.com:7443");
+    assert_eq!(links("example.com"), expected);
+
+    // Without a host, it is one that a certificate is for.
+    assert_eq!(invite("home", ""), invite("home", "own.test"));
+
+    assert_eq!(invite("office", "own.test"), None);
+    assert_eq!(invite("nobody", "own.test"), None);
+    let links = world.links("alice", "own.test").into_iter();
+    let listeners: Vec<_> = links.map(|(listener, _)| listener).collect();
+    assert_eq!(listeners, ["vless"]);
+
+    // Routes lead there over TLS only, whoever ends that.
+    for (public, expected) in [
+        ("[]", None),
+        (
+            "[\"www.test:443\"]",
+            Some("wormway://home:correct%20horse%2Fbattery@www.test:443?websocket=%2Fagents"),
+        ),
+    ] {
+        let rest = format!(
+            r#"
+            [listeners.plain]
+            listen = ["0.0.0.0:80"]
+            protocol = "http"
+            public = {public}
+            [listeners.agents]
+            protocol = "tunnel"
+            [routes.agents]
+            match = {{ paths = ["/agents"] }}
+            proxy = "agents"
+            [outbounds.home]
+            protocol = "tunnel"
+            password = {{ file = "home" }}
+            "#
+        );
+        world.apply(PEOPLE, &rest).await;
+        let name = "home".parse().unwrap();
+        let host = "own.test".parse().unwrap();
+        let report = world.shares.invite(&name, Some(&host)).expect("a report");
+        let links: Vec<_> = report.links.iter().map(|link| link.url.as_str()).collect();
+        assert_eq!(links, Vec::from_iter(expected), "{public}");
     }
 }
 

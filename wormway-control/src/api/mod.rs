@@ -11,6 +11,7 @@ mod error;
 mod groups;
 mod links;
 mod status;
+mod tunnels;
 mod usage;
 
 use std::future::Future;
@@ -83,6 +84,7 @@ impl Admin {
             .route("/api/v1/status", get(status::status))
             .route("/api/v1/status/upstreams", get(status::upstreams))
             .route("/api/v1/status/outbounds", get(groups::status))
+            .route("/api/v1/status/tunnels", get(tunnels::status))
             .route("/api/v1/status/certificates", get(certificates::status))
             .route("/api/v1/status/consumers", get(usage::consumers))
             .route("/api/v1/stats", get(status::stats))
@@ -105,6 +107,7 @@ impl Admin {
                 post(certificates::renew),
             )
             .route("/api/v1/outbounds/{name}/check", post(groups::check))
+            .route("/api/v1/outbounds/{name}/links", get(tunnels::links))
             .route(
                 "/api/v1/consumers/{name}/password",
                 put(credentials::set_password),
