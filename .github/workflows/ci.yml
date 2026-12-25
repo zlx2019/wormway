@@ -121,6 +121,38 @@ jobs:
         if: failure()
         run: cat "$RUNNER_TEMP/pebble.log" "$RUNNER_TEMP/challtestsrv.log"
 
+  # The encrypted proxies against mihomo, the core of most Clash apps, both as its server and as its
+  # client. GitHub shows the digest next to the file of the release.
+  interop:
+    name: interop (mihomo)
+    runs-on: ubuntu-latest
+    env:
+      MIHOMO_VERSION: v1.19.35
+      MIHOMO_SHA256: 798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain
+        run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: nextest
+      - name: Download mihomo
+        run: |
+          releases=https://github.com/MetaCubeX/mihomo/releases/download
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/mihomo.gz" \
+            "$releases/$MIHOMO_VERSION/mihomo-linux-amd64-compatible-$MIHOMO_VERSION.gz"
+          echo "$MIHOMO_SHA256  $RUNNER_TEMP/mihomo.gz" | sha256sum --check
+          gunzip "$RUNNER_TEMP/mihomo.gz"
+          chmod +x "$RUNNER_TEMP/mihomo"
+          echo "WORMWAY_MIHOMO=$RUNNER_TEMP/mihomo" >> "$GITHUB_ENV"
+      - name: Run the tests with mihomo
+        run: cargo nextest run -p wormway --test interop --locked
+        env:
+          WORMWAY_REQUIRE_MIHOMO: "1"
+
   # Minimum supported Rust version. Keep it in sync with rust-version in the root Cargo.toml.
   msrv:
     name: msrv (1.98)
