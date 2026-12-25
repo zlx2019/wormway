@@ -49,7 +49,7 @@ jobs:
       - name: Lint (warnings are errors)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Run tests
-        run: cargo nextest run --workspace --all-features
+        run: cargo nextest run --workspace --all-features --no-fail-fast
       # nextest does not run doctests, so run them separately
       - name: Run doctests
         run: cargo test --workspace --doc --all-features

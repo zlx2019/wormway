@@ -68,7 +68,7 @@ jobs:
         with:
           tool: nextest
       - name: Run tests
-        run: cargo nextest run --workspace --all-features --locked
+        run: cargo nextest run --workspace --all-features --locked --no-fail-fast
       # nextest does not run doctests, so run them separately
       - name: Run doctests
         run: cargo test --workspace --doc --all-features --locked
@@ -149,7 +149,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/mihomo"
           echo "WORMWAY_MIHOMO=$RUNNER_TEMP/mihomo" >> "$GITHUB_ENV"
       - name: Run the tests with mihomo
-        run: cargo nextest run -p wormway --test interop --locked
+        run: cargo nextest run -p wormway --test interop --locked --no-fail-fast
         env:
           WORMWAY_REQUIRE_MIHOMO: "1"
 
