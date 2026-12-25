@@ -6,6 +6,9 @@ use serde::Serialize;
 
 use super::{Store, StoreError};
 
+/// What rounds a time up to whole seconds, which the database has, when the rest is cut off.
+const ALMOST_A_SECOND: Duration = Duration::from_nanos(999_999_999);
+
 /// What was used on a listener by a consumer, or by clients that nobody knows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UsageRecord {
@@ -178,7 +181,8 @@ impl Store {
         .bind(query.group.as_str())
         .bind(query.offset)
         .bind(seconds(query.since))
-        .bind(seconds(query.until))
+        // What is used in the first second of an hour counts for that hour already.
+        .bind(seconds(query.until + ALMOST_A_SECOND))
         .bind(&query.consumer)
         .bind(&query.listener)
         .fetch_all(&self.pool)
@@ -318,6 +322,12 @@ mod tests {
         };
         let expected = [(0, record("", "", [3, 6, 9]))];
         assert_eq!(find(&store, &some).await, expected);
+        let later = UsageQuery {
+            until: some.until + Duration::from_millis(1),
+            ..some
+        };
+        let expected = [(0, record("", "", [4, 8, 12]))];
+        assert_eq!(find(&store, &later).await, expected);
         let nobody = UsageQuery {
             since: at(1),
             consumer: Some(String::new()),
