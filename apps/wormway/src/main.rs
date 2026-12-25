@@ -2,6 +2,7 @@
 
 mod acme;
 mod admin;
+mod agent;
 mod config;
 mod limits;
 mod load;
@@ -57,6 +58,12 @@ struct Cli {
 enum Command {
     /// Run until SIGINT or SIGTERM. SIGHUP reloads the configuration and certificate files.
     Run(ConfigArgs),
+    /// Let another Wormway get to something near this machine, which nobody can connect to.
+    ///
+    /// This connects to a listener with protocol "tunnel" over there and stays connected, without a
+    /// configuration file, an Admin API or a database. For anything more, such as several tunnels,
+    /// the configuration of wormway run has the table tunnels.
+    Agent(agent::AgentArgs),
     /// Validate a configuration file and report every problem found.
     Check(ConfigArgs),
     /// Print the JSON Schema of the configuration file.
@@ -106,6 +113,7 @@ fn main() -> anyhow::Result<ExitCode> {
     install_crypto_provider()?;
     match Cli::parse().command {
         Command::Run(args) => run::run(&args.config),
+        Command::Agent(args) => agent::run(args),
         Command::Check(args) => check(&args.config),
         Command::Schema => {
             println!("{}", wormway_core::config::json_schema());

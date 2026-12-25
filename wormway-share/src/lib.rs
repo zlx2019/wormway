@@ -7,6 +7,9 @@
 //! app that fetches a [`Subscription`] with such a token in the form that it takes, and the Admin
 //! API gets the links of a consumer through the [`SharesReport`] of the runtime.
 //!
+//! Machines behind tunnels need much the same: a [`TunnelLink`] tells one where to connect, and what
+//! to sign in with.
+//!
 //! [`SharesReport`]: wormway_runtime::SharesReport
 
 mod clash;
@@ -23,6 +26,7 @@ mod report;
 mod sing_box;
 mod state;
 mod subscription;
+mod tunnel_link;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +38,7 @@ use wormway_tls::Certificates;
 
 use crate::state::State;
 pub use crate::subscription::{Answer, Asked, Refusal, Subscription};
+pub use crate::tunnel_link::{InvalidTunnelLink, TunnelLink};
 
 /// The group that the user chooses a proxy in.
 const CHOICE: &str = "Proxy";

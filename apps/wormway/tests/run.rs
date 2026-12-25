@@ -4,42 +4,19 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::common::{PATIENCE, Wormway, get, request, temp_config, write_certificate};
+use crate::common::{PATIENCE, Wormway, get, request, temp_config, upstream, write_certificate};
 
 /// The Admin API on any free port, so that tests can run side by side.
 const ADMIN: &str = "[admin]\nlisten = \"127.0.0.1:0\"\n";
 
 /// File mode without listeners: starts with every binary build.
 const EMPTY: &str = "version = 1\n[config]\nsource = \"file\"\n[admin]\nlisten = \"127.0.0.1:0\"\n";
-
-/// Starts an HTTP server on a free loopback port that answers every request with `body`, and
-/// returns its address.
-fn upstream(body: &'static str) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the upstream");
-    let addr = listener.local_addr().expect("upstream address");
-    std::thread::spawn(move || {
-        for mut stream in listener.incoming().map_while(Result::ok) {
-            // Skip the request head, then answer and close.
-            let mut request = BufReader::new(stream.try_clone().expect("clone the stream"));
-            let mut line = String::new();
-            while request.read_line(&mut line).is_ok_and(|read| read > 2) {
-                line.clear();
-            }
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    addr
-}
 
 /// Runs `wormway config ARGS -c path` with the Admin API token `token`, and returns the exit
 /// code, standard output and standard error.

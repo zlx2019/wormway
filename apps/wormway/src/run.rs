@@ -123,7 +123,7 @@ fn admin_token(data_dir: &Path, settings: &AdminSettings) -> anyhow::Result<Admi
 
 /// Builds the runtime that serves connections, with one worker per CPU core unless `threads`
 /// is set.
-fn data_plane(threads: usize) -> std::io::Result<Runtime> {
+pub fn data_plane(threads: usize) -> std::io::Result<Runtime> {
     let mut builder = Builder::new_multi_thread();
     builder.enable_all().thread_name("wormway-worker");
     if threads > 0 {

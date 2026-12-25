@@ -1,7 +1,7 @@
 //! What the tests have in common that run the program: its configuration, its log, and requests to it.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -31,6 +31,29 @@ pub fn write_certificate(dir: &Path, file: &str) {
         .expect("certificate");
     std::fs::write(dir.join(format!("{file}.crt")), cert.pem()).expect("write the certificate");
     std::fs::write(dir.join(format!("{file}.key")), key.serialize_pem()).expect("write the key");
+}
+
+/// Starts an HTTP server on a free loopback port that answers every request with `body`, and
+/// returns its address.
+pub fn upstream(body: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the upstream");
+    let addr = listener.local_addr().expect("upstream address");
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            // Skip the request head, then answer and close.
+            let mut request = BufReader::new(stream.try_clone().expect("clone the stream"));
+            let mut line = String::new();
+            while request.read_line(&mut line).is_ok_and(|read| read > 2) {
+                line.clear();
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    addr
 }
 
 /// Sends `GET path` with an optional token to the Admin API at `addr`, and returns the status
@@ -81,7 +104,7 @@ pub fn request(
     (status, body)
 }
 
-/// A `wormway run` process and its log lines.
+/// A `wormway` process that goes on running, and its log lines.
 pub struct Wormway {
     /// The process.
     child: Child,
@@ -99,12 +122,19 @@ impl Wormway {
 
     /// Starts `wormway run` with the configuration file at `path` and extra environment variables.
     pub fn start_with_env(path: &Path, env: &[(&str, &str)]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_wormway"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wormway"));
+        command
             .args(["run", "-c"])
             .arg(path)
             .env_remove("WORMWAY_CONFIG")
             .env_remove("WORMWAY_ADMIN_TOKEN")
-            .envs(env.iter().copied())
+            .envs(env.iter().copied());
+        Self::spawn(&mut command)
+    }
+
+    /// Starts `command`, which is one of `wormway`.
+    pub fn spawn(command: &mut Command) -> Self {
+        let mut child = command
             .stderr(Stdio::piped())
             .spawn()
             .expect("start wormway");
