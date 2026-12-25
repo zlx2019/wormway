@@ -70,7 +70,7 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 # ACME, with renewal information (time). The key and CSR of each certificate come from rcgen.
 instant-acme = { version = "0.8.5", features = ["time"] }
 # JWTs of the authentication of routes, checked with aws-lc-rs like the rest of the cryptography.
-jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 # The keys that Shadowsocks makes from passwords. The version that others bring in already.
 md-5 = "0.11.0"
 metrics = "0.24.6"
