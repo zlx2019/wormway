@@ -59,6 +59,39 @@ async fn send(down: Line, control: Factory, before: Duration, time: Duration) ->
     measured.of(down.limit.map_or(down.speed, |(speed, _)| speed))
 }
 
+/// Has `count` connections send over `down`, which begin one after the other. Returns what came of
+/// each for `time` after `before`, with the part of the line that it got in place of the speed, or
+/// why one of them broke.
+async fn share(
+    down: Line,
+    control: Factory,
+    count: usize,
+    before: Duration,
+    time: Duration,
+) -> Result<Vec<Measured>, quinn::ReadError> {
+    fastrand::seed(7);
+    let mut pairs = vec![Pair::connect(down, back(down), control()).await];
+    pairs[0].flood();
+    while pairs.len() < count {
+        tokio::time::sleep(SECOND / 3).await;
+        let next = pairs[0].again(control()).await;
+        next.flood();
+        pairs.push(next);
+    }
+    let measuring = pairs.into_iter().map(|pair| {
+        tokio::spawn(async move {
+            let mut stream = pair.client.accept_uni().await?;
+            pair.measure(&mut stream, before).await?;
+            pair.measure(&mut stream, time).await
+        })
+    });
+    let mut shares = Vec::new();
+    for measured in measuring.collect::<Vec<_>>() {
+        shares.push(measured.await.expect("no panic")?.of(down.speed));
+    }
+    Ok(shares)
+}
+
 /// A connection keeps as much until it has arrived as a fast line with long round trips takes, which
 /// is more than it begins with.
 #[tokio::test(start_paused = true)]
@@ -222,6 +255,22 @@ async fn shares_lines() {
     }
 }
 
+/// Where several share a line, little of what they send is in vain, and all of them get something.
+/// If each of them went by its best moments, up to a quarter would get lost.
+#[tokio::test(start_paused = true)]
+async fn wastes_little_in_a_crowd() {
+    for (queue, most) in [(1.0, 0.12), (2.0, 0.08)] {
+        let down = line(20.0, 20, queue, 0.0);
+        let shares = share(down, ours, 4, 5 * SECOND, 10 * SECOND).await;
+        let shares = shares.expect("no broken connection");
+        let speeds = shares.iter().map(|share| share.speed);
+        assert!(speeds.clone().sum::<f64>() > 0.93, "{queue}: {shares:?}");
+        assert!(speeds.fold(1.0, f64::min) > 0.12, "{queue}: {shares:?}");
+        // It is the same for all of them.
+        assert!(shares[0].loss < most, "{queue}: {shares:?}");
+    }
+}
+
 /// Once a connection is told how fast to be, it is, whatever gets lost, for as long as it is told
 /// so.
 #[tokio::test(start_paused = true)]
@@ -304,6 +353,34 @@ async fn compare() {
                 ),
                 (Err(error), _) | (_, Err(error)) => println!("  {control:<12} {error}"),
             }
+        }
+    }
+    for (name, down) in [
+        ("4 on 50 Mbit, 50 ms", line(50.0, 50, 1.0, 0.0)),
+        ("4 on 50 Mbit, 200 ms", line(50.0, 200, 1.0, 0.0)),
+        ("4 on 50 Mbit, 50 ms, 5% lost", line(50.0, 50, 1.0, 0.05)),
+        (
+            "4 on 50 Mbit, 50 ms, a short queue",
+            line(50.0, 50, 0.1, 0.0),
+        ),
+    ] {
+        println!("{name}");
+        for (control, factory) in controls {
+            let shares = match share(down, factory, 4, 5 * SECOND, 15 * SECOND).await {
+                Ok(shares) => shares,
+                Err(error) => {
+                    println!("  {control:<12} {error}");
+                    continue;
+                }
+            };
+            let speeds = shares.iter().map(|share| share.speed * 100.0);
+            println!(
+                "  {control:<12} {:>5.1}%, {:>4.1}% at least, {:>5.1} ms, {:>4.1}% lost",
+                speeds.clone().sum::<f64>(),
+                speeds.fold(100.0, f64::min),
+                shares[0].rtt.as_secs_f64() * 1000.0,
+                shares[0].loss * 100.0
+            );
         }
     }
 }

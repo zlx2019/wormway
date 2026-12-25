@@ -144,6 +144,14 @@ impl Highest {
         self.kept.front().map_or(0.0, |(_, value)| *value)
     }
 
+    /// Returns the highest one of `round`, or the last one before it, or zero if there is none.
+    pub(super) fn latest(&self, round: u64) -> f64 {
+        let of_round = self.kept.iter().find(|(first, _)| *first >= round);
+        of_round
+            .or(self.kept.back())
+            .map_or(0.0, |(_, value)| *value)
+    }
+
     /// Forgets all of them.
     pub(super) fn clear(&mut self) {
         self.kept.clear();
@@ -174,7 +182,14 @@ mod tests {
         }
         highest.add(9, 2.0);
         highest.clear();
-        assert_eq!(highest.get(), 0.0);
+        assert_eq!((highest.get(), highest.latest(9)), (0.0, 0.0));
+        for (round, value) in [(1, 9.0), (2, 5.0), (2, 3.0), (3, 2.0)] {
+            highest.add(round, value);
+        }
+        assert_eq!(
+            [1, 2, 3, 4].map(|round| highest.latest(round)),
+            [9.0, 5.0, 2.0, 2.0]
+        );
     }
 
     /// Bytes that arrive evenly do so at their speed, also when the answers come together or when

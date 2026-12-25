@@ -4,8 +4,10 @@
 //! a speed that it has once measured too high, and loses most of what it sends then.
 //!
 //! This is the first version of <https://datatracker.ietf.org/doc/draft-cardwell-iccrg-bbr-congestion-control/00/>
-//! more or less, with the measurements of the later ones, and one thing on top: once much more gets
-//! lost than what a bad line does to everything, only the last measurement counts.
+//! more or less, with the measurements of the later ones, and two things on top. Once much more gets
+//! lost than what a bad line does to everything, only the last measurement counts. And several of
+//! these on one line would each go by their best moments, which add up to more than there is room
+//! for: where things get lost and wait as well, only the last round trip counts for a while.
 
 use std::time::{Duration, Instant};
 
@@ -37,13 +39,14 @@ const PATIENCE: u32 = 3;
 const TURNS: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 /// How much may be on its way, compared with what has room there.
 const ROOM: f64 = 2.0;
-/// The same while others want to send as well.
+/// The same in a crowd: while others want to send as well.
 const SHARED_ROOM: f64 = 1.25;
 /// How much of a round is lost at least when too many want to send, and how much longer it takes
 /// then. A bad line loses things without a queue.
 const CROWDED: (f64, f64) = (0.02, 1.25);
-/// For how many rounds that counts.
-const CROWDED_ROUNDS: u64 = 10;
+/// For how many rounds that counts. For more of them, lines that lose things by themselves are not
+/// used as well; for fewer, more gets lost in a crowd.
+const CROWDED_ROUNDS: u64 = 5;
 /// What may be on its way on any line, however short that is, so that both sides have something to
 /// do: as much as leaves in this time, and at most so many bytes.
 const WORK: (Duration, f64) = (Duration::from_millis(3), 3.0 * 65536.0);
@@ -230,7 +233,7 @@ impl Bbr {
     /// known about that.
     pub(super) fn speed(&self, mtu: u64) -> Option<f64> {
         let (shortest, _) = self.shortest?;
-        let speed = self.speed.get();
+        let speed = self.counts();
         Some(match self.phase {
             Phase::Growing { .. } => {
                 // Nothing that small says much about the way.
@@ -262,8 +265,7 @@ impl Bbr {
         let (window, fewest) = match self.phase {
             Phase::Growing { .. } => ((room * FASTER + burst).max(work), FIRST_PACKETS),
             Phase::Draining | Phase::Steady { .. } => {
-                let is_crowded = self.round < self.crowded;
-                let factor = if is_crowded { SHARED_ROOM } else { ROOM };
+                let factor = if self.is_crowded() { SHARED_ROOM } else { ROOM };
                 ((room * factor + burst).max(work), MIN_PACKETS)
             }
             Phase::Quiet { .. } => (room * LITTLE, MIN_PACKETS),
@@ -271,10 +273,25 @@ impl Bbr {
         (window as u64).max(fewest * mtu)
     }
 
+    /// Whether others want to send as well, now that it is known how fast that is.
+    fn is_crowded(&self) -> bool {
+        self.round < self.crowded && !matches!(self.phase, Phase::Growing { .. })
+    }
+
+    /// Returns the speed that counts: the best of the last rounds, or what the last one had in a
+    /// crowd.
+    fn counts(&self) -> f64 {
+        if self.is_crowded() {
+            self.speed.latest(self.round)
+        } else {
+            self.speed.get()
+        }
+    }
+
     /// Returns how many bytes the way has room for without a queue.
     fn room(&self) -> f64 {
         let shortest = self.shortest.map(|(shortest, _)| shortest);
-        self.speed.get() * shortest.unwrap_or_default().as_secs_f64()
+        self.counts() * shortest.unwrap_or_default().as_secs_f64()
     }
 
     /// Learns from `sample`, which was taken `now`.
@@ -439,5 +456,53 @@ mod tests {
             window(step, way)
         });
         assert_eq!((fast, slow), (WORK.1 as u64, MIN_PACKETS * MTU));
+    }
+
+    /// Returns one that keeps its speed, on a way that takes 20 ms.
+    fn steady() -> Bbr {
+        let (mut bbr, now) = (Bbr::new(), Instant::now());
+        bbr.shortest = Some((Duration::from_millis(20), now));
+        bbr.phase = Phase::Steady {
+            turn: 2,
+            since: now,
+            before: 0.0,
+        };
+        bbr
+    }
+
+    /// Things that get lost while others wait tell of a crowd. Neither of both does alone.
+    #[test]
+    fn notices_a_crowd() {
+        for (lost, rtt, is_crowded) in [(3, 26, true), (1, 26, false), (3, 24, false)] {
+            let mut bbr = steady();
+            bbr.lose(lost * 1000, false);
+            bbr.arrivals.total = (100 - lost) * 1000;
+            let sample = Sample {
+                speed: 5e6,
+                rtt: Duration::from_millis(rtt),
+                arrived: 0,
+                idle: false,
+            };
+            bbr.learn(Instant::now(), &sample);
+            assert_eq!(bbr.is_crowded(), is_crowded, "{lost}% lost, {rtt} ms");
+        }
+    }
+
+    /// In a crowd, the last round trip counts, and little more may be on its way than there is room
+    /// for. Before anything is known about the way, there is no telling.
+    #[test]
+    fn leaves_room_in_a_crowd() {
+        let mut bbr = steady();
+        bbr.speed.add(2, 10e6);
+        bbr.speed.add(3, 5e6);
+        bbr.crowded = 4;
+        let mut limits = |round, phase| {
+            (bbr.round, bbr.phase) = (round, phase);
+            (bbr.speed(MTU).expect("a speed") as u64, bbr.window(MTU))
+        };
+        let steady = steady().phase;
+        assert_eq!(limits(3, steady), (4_950_000, 125_000));
+        assert_eq!(limits(4, steady), (9_900_000, 400_000));
+        assert_eq!(limits(3, Phase::BEGIN), (27_700_000, 554_000));
     }
 }
