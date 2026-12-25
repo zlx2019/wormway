@@ -439,7 +439,7 @@ mod tests {
     /// How long any exchange of a test may take, so that one that hangs fails instead.
     const LIMIT: Duration = Duration::from_secs(10);
 
-    /// Whoever waits for an answer and for errors gets to know that nobody listens.
+    /// Whoever waits for an answer and for errors gets to know that nobody listens, every time.
     #[tokio::test]
     async fn tells_that_nobody_listens() {
         let socket = open_datagrams(wormway_testing::closed_port(), None).unwrap();
@@ -454,6 +454,8 @@ mod tests {
             };
             let error = tokio::time::timeout(LIMIT, waiting).await.unwrap();
             assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+            // macOS 26 tells a socket the same again only after 100 ms.
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
