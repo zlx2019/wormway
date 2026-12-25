@@ -1,9 +1,10 @@
 # Results
 
-One full run of `bench.py run`, on 2026-12-07 at commit `6d8e1c3`: Wormway against Nginx on one
-server. The method, the scenarios and the caveats are in [README.md](README.md); the raw results
-are not committed. The load generator and the upstream run on the same machine as the proxy, so
-the figures compare the two proxies with each other; they do not predict a dedicated server.
+Wormway against Nginx on one server: scenarios 1 to 10 on 2026-12-07 at commit `6d8e1c3`, and
+scenarios 11 to 15 on 2026-12-24 at commit `427c99f`. The method, the scenarios and the caveats are
+in [README.md](README.md); the raw results are not committed. The load generator and the upstream
+run on the same machine as the proxy, so the figures compare the two proxies with each other; they
+do not predict a dedicated server.
 
 ## Environment
 
@@ -27,6 +28,14 @@ the figures compare the two proxies with each other; they do not predict a dedic
 | 1 MiB responses (4), CPU per response at 400/s | 523 µs | 682 µs | 0.77 |
 | Memory of an idle WebSocket connection (5) | 27.5 KiB | 21.9 KiB | 1.3 |
 | Memory of an idle keep-alive connection (10) | 7.5 KiB | 0.6 KiB | 12.6 |
+| A page of 2 KiB from a directory (11), CPU per request at 10000/s | 35.4 µs | 14.9 µs | 2.4 |
+| A file of 1 MiB from a directory (11), CPU per response at 400/s | 534 µs | 102 µs | 5.2 |
+| A connection passed on (12), CPU per connection at 2000/s | 78.7 µs | 62.0 µs | 1.3 |
+| Requests over connections passed on (12), CPU per request at 20000/s | 13.6 µs | 13.3 µs | 1.0 |
+| 1 MiB over connections passed on (12), CPU per MiB at 400/s | 302 µs | 457 µs | 0.66 |
+| Datagrams passed on, and their answers (13), CPU per exchange at 100000/s | 8.5 µs | 9.9 µs | 0.86 |
+| The same with a flow for each (13), CPU per exchange at 10000/s | 24.4 µs | 20.0 µs | 1.2 |
+| Memory of an idle connection passed on (15) | 3.3 KiB | 9.8 KiB | 0.34 |
 
 - No requests failed in any scenario, except 0.04% for Nginx while it reloaded its configuration
   every second (scenario 8).
@@ -35,6 +44,10 @@ the figures compare the two proxies with each other; they do not predict a dedic
 - Wormway is ahead on TLS handshakes, with rustls, and on large responses.
 - Nginx gives back the buffers of an idle keep-alive connection; Wormway keeps about 7 KiB for
   each.
+- Files are where Nginx is furthest ahead: `sendfile` has the kernel send them, while Wormway reads
+  and writes every byte, on two threads in turn.
+- Connections and datagrams that are only passed on cost Wormway less than Nginx where much goes over
+  each one, and up to a third more to set up.
 
 ## Scenarios
 
@@ -149,6 +162,68 @@ instructions of Nginx in user space. A second thread or worker costs both proxie
 cycles per request, on two hyperthreads of one core. The samples of Wormway spread over many
 functions, with none above 2% of its own time: reference counts of buffers, hashing of header
 names, the allocator, the proxy loop of Pingora and tokio's I/O readiness.
+
+### 11. Files from a directory, 64 connections for the page and 16 for 1 MiB
+
+| File | Rate | Proxy | CPU per request | CPU | p50 | p99 |
+|---|---|---|---|---|---|---|
+| 2 KiB | 10000/s | Nginx | 14.9 µs | 15% | 0.08 ms | 0.18 ms |
+| | | Wormway | 35.4 µs | 35% | 0.16 ms | 0.37 ms |
+| | 40000/s | Nginx | 14.2 µs | 56% | 0.26 ms | 0.78 ms |
+| | | Wormway | 33.9 µs | 134% | 0.75 ms | 7.72 ms |
+| 1 MiB | 400/s | Nginx | 102 µs | 4% | 0.15 ms | 0.31 ms |
+| | | Wormway | 534 µs | 21% | 0.48 ms | 0.56 ms |
+| | 800/s | Nginx | 102 µs | 8% | 0.15 ms | 0.30 ms |
+| | | Wormway | 535 µs | 43% | 0.50 ms | 0.70 ms |
+
+### 12. Connections passed on as they are
+
+| What goes over them | Rate | Proxy | CPU each | CPU | p50 | p99 |
+|---|---|---|---|---|---|---|
+| Small requests, 64 kept ones | 20000/s | Nginx | 13.3 µs | 26% | 0.21 ms | 0.45 ms |
+| | | Wormway | 13.6 µs | 27% | 0.21 ms | 0.44 ms |
+| | 60000/s | Nginx | 12.5 µs | 73% | 0.68 ms | 5.02 ms |
+| | | Wormway | 13.4 µs | 79% | 0.68 ms | 3.74 ms |
+| One small request each | 2000/s | Nginx | 62.0 µs | 12% | 0.10 ms | 0.18 ms |
+| | | Wormway | 78.7 µs | 16% | 0.13 ms | 0.20 ms |
+| | 10000/s | Nginx | 55.8 µs | 56% | 0.38 ms | 0.84 ms |
+| | | Wormway | 65.9 µs | 66% | 0.41 ms | 1.01 ms |
+| 1 MiB, 16 kept ones | 400/s | Nginx | 457 µs | 18% | 0.49 ms | 0.59 ms |
+| | | Wormway | 302 µs | 12% | 0.33 ms | 0.45 ms |
+| | 1600/s | Nginx | 497 µs | 79% | 0.73 ms | 1.43 ms |
+| | | Wormway | 301 µs | 48% | 0.48 ms | 0.98 ms |
+
+### 13. Datagrams of 64 bytes passed on, and their answers
+
+| Flows | Rate | Proxy | CPU per exchange | CPU | p50 | p99 |
+|---|---|---|---|---|---|---|
+| 64 that go on | 20000/s | Nginx | 12.8 µs | 26% | 0.12 ms | 0.20 ms |
+| | | Wormway | 12.4 µs | 25% | 0.12 ms | 0.20 ms |
+| | 100000/s | Nginx | 9.9 µs | 99% | 0.17 ms | 4.65 ms |
+| | | Wormway | 8.5 µs | 85% | 0.18 ms | 1.97 ms |
+| One for each datagram | 10000/s | Nginx | 20.0 µs | 20% | 0.13 ms | 0.21 ms |
+| | | Wormway | 24.4 µs | 24% | 0.13 ms | 0.21 ms |
+| | 40000/s | Nginx | 16.8 µs | 67% | 0.16 ms | 0.67 ms |
+| | | Wormway | 21.4 µs | 86% | 0.17 ms | 0.85 ms |
+
+### 14. Wormway as a proxy whose clients sign in
+
+| What clients do | Rate | CPU each | CPU | p50 | p99 |
+|---|---|---|---|---|---|
+| Open a tunnel with SOCKS5, for 64 bytes | 2000/s | 96 µs | 19% | 0.24 ms | 0.33 ms |
+| Open a tunnel with HTTP, for 64 bytes | 2000/s | 80 µs | 16% | 0.20 ms | 0.28 ms |
+| Exchange 64 bytes through a kept one | 20000/s | 17.9 µs | 36% | 0.13 ms | 0.21 ms |
+| | 100000/s | 13.4 µs | 134% | 0.19 ms | 10.3 ms |
+| Get 1 MiB through a kept one | 400/s | 284 µs | 11% | 0.40 ms | 0.50 ms |
+| | 1600/s | 278 µs | 44% | 0.40 ms | 0.48 ms |
+| Exchange datagrams of 64 bytes, with SOCKS5 | 20000/s | 16.2 µs | 32% | 0.12 ms | 0.21 ms |
+| | 100000/s | 11.9 µs | 119% | 0.18 ms | 9.02 ms |
+| Send plain HTTP requests | 10000/s | 26.3 µs | 26% | 0.14 ms | 0.28 ms |
+| | 40000/s | 23.8 µs | 94% | 0.58 ms | 3.05 ms |
+
+### 15. Memory of 10000 idle connections that are passed on
+
+3.3 KiB for each with Wormway, 9.8 KiB with Nginx.
 
 ## Wormway's variants
 
