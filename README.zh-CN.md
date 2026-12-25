@@ -21,7 +21,7 @@
 
 ## 现在能用的
 
-网关已经完成，代理也已完成：SOCKS5 与 HTTP，以及加密的 Shadowsocks、Trojan、VLESS、Hysteria 2。反向隧道还没有开始。
+网关、代理（SOCKS5 与 HTTP，以及加密的 Shadowsocks、Trojan、VLESS、Hysteria 2）和反向隧道都已完成。
 
 作为网关，`wormway run` 可以在几个站点前面替代 Nginx：
 
@@ -46,7 +46,14 @@
 - 域名用系统的或指定的 DNS 服务器解析，支持 DNS over TLS 与 DNS over HTTPS。
 - 按小时、天、月统计每个调用方和监听器的流量；面板可以查看并断开在线连接。
 
-两者共有：
+借助反向隧道，它能到达别人连不到的机器，例如家里路由器后面的：
+
+- 这样的机器主动连到公网上的 Wormway 并保持连接：走 QUIC，走不通时走 TLS，也可以经网站或 CDN 走 WebSocket。机器上只要一条命令 `wormway agent`，不用写配置；如果它自己也运行 Wormway，在配置里加几行即可。
+- 对公网那一端来说，隧道就是一种出口。上游选用它，就能发布机器附近的网站、TCP 和 UDP 服务，网关的其他功能照常可用；代理规则也可以通往机器所在的内网。
+- 机器自己决定允许访问哪些目的地，按地址、网段、域名和端口限定。两端互相证明自己知道密码，中间的人得不到任何信息，因此不需要维护证书。
+- 一个名字后面可以有多台机器，每个连接走当前最闲的一台；机器重启期间请求不会中断。
+
+以上共有：
 
 - 访问日志（JSON、Nginx 的 combined 格式，或自定义格式）、Prometheus 指标，以及在面板里查看最近一分钟的流量。
 - 配置写在 TOML 文件里，或存进 SQLite（每次修改一个版本，可以回滚），通过 Admin API、面板或 `wormway config apply` 修改，不断开连接。
@@ -90,11 +97,11 @@ target/release/wormway run -c wormway.toml
 
 | 路径 | 内容 |
 |---|---|
-| `wormway-*/` | 库 crate，每个一个目录：`wormway-core`（配置模型与路由匹配）、`wormway-runtime`（监听器、配置热更新与优雅关闭）、`wormway-gateway`（网关：基于 Pingora 的 HTTP，以及 TCP、TLS、UDP 的原样转发，路由与负载均衡的上游）、`wormway-proxy`（各种代理及其规则）、`wormway-protocols`（加密代理协议的报文）、`wormway-quic`（Hysteria 2 用的 QUIC：套接字、TLS 与拥塞控制）、`wormway-outbound`（出口：直连，或经由其他代理及其分组）、`wormway-accounts`（调用方：密码、配额与限制）、`wormway-share`（给调用方的链接、订阅与二维码）、`wormway-dns`（代理的域名解析）、`wormway-tls`（按客户端发送的主机名选择证书）、`wormway-acme`（从 Let's Encrypt 等 ACME 证书颁发机构申请证书，到期前自动续期）、`wormway-control`（SQLite 存储与配置版本、Admin API、Prometheus 指标、面板）；`wormway-testing` 只为测试生成输入。 |
-| `apps/wormway/` | `wormway` 二进制：`wormway run`（网关、代理、Admin API 与面板）、`wormway check`（校验配置文件）、`wormway schema`，以及 `wormway config export` 和 `wormway config apply`（通过 Admin API 导出、应用运行中 Wormway 的动态配置）。 |
+| `wormway-*/` | 库 crate，每个一个目录：`wormway-core`（配置模型与路由匹配）、`wormway-runtime`（监听器、配置热更新与优雅关闭）、`wormway-gateway`（网关：基于 Pingora 的 HTTP，以及 TCP、TLS、UDP 的原样转发，路由与负载均衡的上游）、`wormway-proxy`（各种代理及其规则）、`wormway-protocols`（加密代理协议的报文）、`wormway-quic`（Hysteria 2 与隧道用的 QUIC：套接字、TLS 与拥塞控制）、`wormway-tunnel`（反向隧道里传输的内容，以及两端如何互相确认身份）、`wormway-outbound`（出口：直连，或经由其他代理、隧道及其分组）、`wormway-accounts`（调用方：密码、配额与限制）、`wormway-share`（给调用方的链接、订阅与二维码，以及给机器的链接）、`wormway-dns`（代理的域名解析）、`wormway-tls`（按客户端发送的主机名选择证书）、`wormway-acme`（从 Let's Encrypt 等 ACME 证书颁发机构申请证书，到期前自动续期）、`wormway-control`（SQLite 存储与配置版本、Admin API、Prometheus 指标、面板）；`wormway-testing` 只为测试生成输入。 |
+| `apps/wormway/` | `wormway` 二进制：`wormway run`（网关、代理、隧道、Admin API 与面板）、`wormway agent`（隧道的机器一端，用在别人连不到的机器上）、`wormway check`（校验配置文件）、`wormway schema`，以及 `wormway config export` 和 `wormway config apply`（通过 Admin API 导出、应用运行中 Wormway 的动态配置）。 |
 | `ui/` | 面板（React 与 TypeScript）。Wormway 在 Admin API 地址的 `/ui/` 下提供面板，默认是 `http://127.0.0.1:9872/ui/`，登录时输入 Admin API 的 token。 |
-| `benches/` | 在一台 Linux 机器上测量性能的方法（与 Nginx 对比，加密代理与 mihomo 对比），以及 `bench.py`：运行各个场景（请求速率、TLS 握手、连接与数据报的转发、代理、空闲连接的内存、配置热更新、CPU 采样）并记录测试环境；最近一次的结果见 `benches/RESULTS.md`。 |
-| `examples/` | 可以直接上手的配置，每个一个目录：`web-server` 像刚装好的 Nginx 一样，提供欢迎页和 404 页；`reverse-proxy` 为部署在两台机器上的应用提供 HTTPS（Let's Encrypt 证书），带健康检查与限流；`frontend` 发送单页应用的构建产物，并把 `/api/` 转给后端；`port-forwarding` 把数据库、按主机名区分的 HTTPS 和 DNS 转发到其他机器；`proxy-server` 是给几个人用的 SOCKS5 与 HTTP 代理，带密码、配额和规则；`encrypted-proxies` 把 Trojan、Hysteria 2 与 VLESS 放在一个网站后面，共用 443 端口，用订阅告诉应用怎样连接，并附带给没有应用的机器用的另一端。 |
+| `benches/` | 在一台 Linux 机器上测量性能的方法（与 Nginx 对比，加密代理与 mihomo 对比，隧道与 frp、rathole 对比），以及 `bench.py`：运行各个场景（请求速率、TLS 握手、连接与数据报的转发、代理、隧道、空闲连接的内存、配置热更新、CPU 采样）并记录测试环境；最近一次的结果见 `benches/RESULTS.md`。 |
+| `examples/` | 可以直接上手的配置，每个一个目录：`web-server` 像刚装好的 Nginx 一样，提供欢迎页和 404 页；`reverse-proxy` 为部署在两台机器上的应用提供 HTTPS（Let's Encrypt 证书），带健康检查与限流；`frontend` 发送单页应用的构建产物，并把 `/api/` 转给后端；`port-forwarding` 把数据库、按主机名区分的 HTTPS 和 DNS 转发到其他机器；`proxy-server` 是给几个人用的 SOCKS5 与 HTTP 代理，带密码、配额和规则；`encrypted-proxies` 把 Trojan、Hysteria 2 与 VLESS 放在一个网站后面，共用 443 端口，用订阅告诉应用怎样连接，并附带给没有应用的机器用的另一端；`reverse-tunnel` 经公网上的服务器发布家里 NAS 的网站、SSH 和一个游戏服务器。 |
 | `wormway.example.toml` | 示例配置。 |
 | `wormway.schema.json` | 配置文件的 JSON Schema，由 `wormway schema` 生成。编辑器用它补全和校验，例如 VS Code 装上 Even Better TOML 后，示例开头的 `#:schema` 一行即可生效。 |
 

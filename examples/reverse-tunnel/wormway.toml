@@ -1,0 +1,105 @@
+#:schema ../../wormway.schema.json
+# Services at home, published by a server on the internet: the website of a NAS at
+# https://nas.example.com, SSH to a machine there, and a game server over UDP. Nobody can connect to
+# the network at home, so a machine in it connects to this one and stays connected; machine.toml is
+# its end. Replace example.com, the addresses and the password with your own, see README.md.
+#
+#   sudo wormway run -c examples/reverse-tunnel/wormway.toml   # ports 80 and 443 need root
+#
+# The settings live in this file: edit it and send SIGHUP to apply the changes.
+
+version = 1
+
+[config]
+source = "file"
+
+# A line of JSON for every request and every connection: who, where to, how long and how much.
+[log.access]
+path = "logs/access.log"
+format = "json"
+
+# ---- The tunnel ----
+
+# The machine at home connects here: over UDP, and over TCP where that does not get through. It needs
+# no certificate, since both sides show that they know the password.
+[listeners.tunnel]
+listen = ["0.0.0.0:7443"]          # add "[::]:7443" for IPv6, and so on below
+protocol = "tunnel"
+public = ["example.com:7443"]      # for the command that the dashboard has for the machine
+
+# Whatever goes out here comes out at home. openssl rand -base64 24 makes a good password, and
+# password = { file = "secrets/home" } or { env = "HOME_PASSWORD" } keeps it out of this file. A
+# second machine with the same name and password stands in when the first one is off.
+[outbounds.home]
+protocol = "tunnel"
+password = "change-me-to-something-long"
+
+# ---- The website of the NAS ----
+
+# Using Let's Encrypt agrees to its terms of service. Try the setup with "letsencrypt-staging"
+# first: browsers do not trust its certificates, but its rate limits are far higher.
+[acme]
+directory = "letsencrypt"
+
+[certificates.site]
+acme = { domains = ["nas.example.com"] }
+
+# Port 80 answers the challenges of Let's Encrypt, and sends browsers to HTTPS.
+[listeners.http]
+listen = ["0.0.0.0:80"]
+protocol = "http"
+
+[routes.to-https]
+listeners = ["http"]
+redirect = { to = "https://{host}{uri}", status = 301 }
+
+[listeners.https]
+listen = ["0.0.0.0:443"]
+protocol = "http"
+tls = { certificates = ["site"] }
+
+[routes.nas]
+listeners = ["https"]
+match = { hosts = ["nas.example.com"] }
+upstream = "nas"
+rate_limit = { requests = 50, per = "1s", burst = 200 }
+
+# The address of the NAS in the network at home. A name that only the router there knows, such as
+# "nas.lan:5000", does as well: it is looked up at home. While the NAS is off, requests get an
+# answer at once instead of waiting for it.
+[upstreams.nas]
+targets = ["192.168.1.10:5000"]
+outbound = "home"
+health_check = { kind = "tcp", interval = "30s" }
+
+# ---- SSH ----
+
+# ssh -p 2222 example.com leads to the machine at home itself: 127.0.0.1 is the one there.
+[listeners.ssh]
+listen = ["0.0.0.0:2222"]
+protocol = "tcp"
+
+# Whoever tries passwords gets no further than 10 connections a minute.
+[routes.ssh]
+listeners = ["ssh"]
+upstream = "ssh"
+timeouts = { idle = "12h" }
+rate_limit = { requests = 10, per = "1m" }
+
+[upstreams.ssh]
+targets = ["127.0.0.1:22"]
+outbound = "home"
+
+# ---- A game server, over UDP ----
+
+[listeners.game]
+listen = ["0.0.0.0:19132"]
+protocol = "udp"
+
+[routes.game]
+listeners = ["game"]
+upstream = "game"
+
+[upstreams.game]
+targets = ["192.168.1.20:19132"]
+outbound = "home"

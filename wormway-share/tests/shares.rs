@@ -303,19 +303,48 @@ async fn tells_everybody_what_is_theirs() {
     assert_eq!(world.share("frank", None), None);
 }
 
+/// Puts the example in effect whose configuration is `text`, as far as sharing goes.
+async fn follow(world: &World, text: &str) {
+    let example = Config::from_toml(text).expect("a sound configuration");
+    let mut people = example.clone();
+    people.listeners.clear();
+    people.routes.clear();
+    people.upstreams.clear();
+    people.outbounds.clear();
+    world.server.apply(people).await.expect("apply");
+    let staged = world.shares.prepare(&example).await;
+    staged.expect("nothing wrong").commit();
+}
+
+/// The example with a tunnel has the machine use the link that its other files say.
+#[tokio::test]
+async fn understands_the_example_with_a_tunnel() {
+    let world = World::new("").await;
+    let text = include_str!("../../examples/reverse-tunnel/wormway.toml");
+    follow(&world, text).await;
+    let report = world.shares.invite(&"home".parse().unwrap(), None);
+    let links = report.expect("an outbound for machines").links;
+    let [link] = &links[..] else {
+        panic!("other links: {links:?}");
+    };
+    let readme = include_str!("../../examples/reverse-tunnel/README.md");
+    let command = format!("WORMWAY_TUNNEL='{}' \\\n", link.url);
+    assert!(readme.contains(&command), "{command}");
+
+    let machine = include_str!("../../examples/reverse-tunnel/machine.toml");
+    let machine = Config::from_toml(machine).expect("a sound configuration");
+    let tunnel = &machine.tunnels[&"server".parse::<Name>().unwrap()];
+    let link: TunnelLink = link.url.parse().unwrap();
+    assert_eq!(&link.into_tunnel(tunnel.allow.clone()), tunnel);
+}
+
 /// The example with encrypted proxies tells of each of its ways in, and of the subscription, all at
 /// the address of the website that they are behind.
 #[tokio::test]
 async fn understands_the_example() {
     let world = World::new("").await;
     let text = include_str!("../../examples/encrypted-proxies/wormway.toml");
-    let example = Config::from_toml(text).expect("a sound configuration");
-    let mut people = example.clone();
-    people.listeners.clear();
-    people.routes.clear();
-    world.server.apply(people).await.expect("apply");
-    let staged = world.shares.prepare(&example).await;
-    staged.expect("nothing wrong").commit();
+    follow(&world, text).await;
 
     let report = world.share("alice", None).expect("a consumer");
     let subscription = &report.subscriptions[0].url;

@@ -1,0 +1,25 @@
+#:schema ../../wormway.schema.json
+# The machine at home, which connects to the server of wormway.toml and lets it get to a few services
+# here, and to nothing else. It has no listeners: nothing has to be open for it in the router. The
+# command wormway agent does the same without a file, see README.md.
+#
+#   wormway run -c examples/reverse-tunnel/machine.toml
+
+version = 1
+
+[config]
+source = "file"
+
+# A line of JSON for every connection that comes in over the tunnel.
+[log.access]
+path = "logs/machine-access.log"
+format = "json"
+
+# The name is that of the outbound on the server, and the password its password. What is not in
+# allow stays out of reach, whatever the server asks for. Several tunnels can lead to several
+# servers.
+[tunnels.server]
+address = "example.com:7443"
+name = "home"
+password = "change-me-to-something-long"
+allow = ["192.168.1.10:5000", "127.0.0.1:22", "192.168.1.20:19132"]
