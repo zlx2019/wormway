@@ -40,15 +40,17 @@ pub enum Line {
 }
 
 /// Exchanges bytes as often as `due` says, through `outbound` if there is one, and returns how that
-/// went. This is the `client` with that number.
+/// went. This is the `client` with that number, which has `kept` a connection if there is one
+/// already.
 pub async fn run(
     load: Load,
     outbound: Option<Arc<Outbound>>,
     client: u32,
+    mut kept: Option<Line>,
     mut due: mpsc::UnboundedReceiver<Instant>,
 ) -> Tally {
     let mut tally = Tally::default();
-    let (mut kept, mut number) = (None, first_number(client));
+    let mut number = first_number(client);
     let mut buffer = vec![0; CHUNK];
     while let Some(at) = due.recv().await {
         number += 1;

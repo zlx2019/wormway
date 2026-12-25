@@ -14,6 +14,7 @@ mod client;
 mod server;
 
 use std::collections::BTreeMap;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +29,8 @@ use wormway_dns::Resolver;
 use wormway_outbound::{Outbound, Outbounds};
 use wormway_runtime::Engine;
 use wormway_tls::Certificates;
+
+use crate::client::Line;
 
 /// How often what is due is handed out.
 const TICK: Duration = Duration::from_micros(100);
@@ -66,7 +69,7 @@ struct Load {
     #[arg(long)]
     seconds: f64,
     /// Keep one connection, or one UDP socket, for all exchanges of a client, rather than one for
-    /// each.
+    /// each. They are there before the time starts.
     #[arg(long)]
     keep: bool,
     /// Where the report goes instead of the standard output.
@@ -168,11 +171,20 @@ async fn run(load: &Load) -> anyhow::Result<String> {
         "there has to be some load"
     );
     let outbound = outbound(&load.road).await?;
+    // What is kept is there before anything is due, for the load is not about how long that takes.
+    let kept = if load.keep {
+        open_all(&load.road, outbound.as_ref()).await?
+    } else {
+        Vec::new()
+    };
+    // Whoever has none tries again, and says why there is none.
+    let mut kept = kept.into_iter().map(io::Result::ok);
     let (mut tickets, mut clients) = (Vec::new(), Vec::new());
     for client in 0..load.road.clients {
         let (ticket, due) = mpsc::unbounded_channel();
         tickets.push(ticket);
-        let client = client::run(load.clone(), outbound.clone(), client, due);
+        let line = kept.next().flatten();
+        let client = client::run(load.clone(), outbound.clone(), client, line, due);
         clients.push(tokio::spawn(client));
     }
     let started = Instant::now();
@@ -189,27 +201,39 @@ async fn run(load: &Load) -> anyhow::Result<String> {
     Ok(report(total, started.elapsed()))
 }
 
-/// Opens connections over `road` and keeps them until the standard input ends.
-async fn hold(road: Road) -> anyhow::Result<()> {
-    let outbound = outbound(&road).await?;
+/// Gets every client of `road` a connection, or a socket for datagrams, through `outbound` if there
+/// is one, and returns them in the order of the clients.
+async fn open_all(
+    road: &Road,
+    outbound: Option<&Arc<Outbound>>,
+) -> anyhow::Result<Vec<io::Result<Line>>> {
     let mut lines = Vec::new();
     // Not all at once, which would be about something else.
     let clients: Vec<_> = (0..road.clients).collect();
     for clients in clients.chunks(OPENED_AT_ONCE) {
-        let (road, outbound) = (&road, outbound.as_ref());
         let opening = clients.iter().map(|client| {
             let (road, outbound, client) = (road.clone(), outbound.cloned(), *client);
             tokio::spawn(async move { client::open(&road, outbound.as_ref(), client).await })
         });
         for opened in opening.collect::<Vec<_>>() {
-            match opened.await? {
-                Ok(line) => lines.push(line),
-                Err(error) => eprintln!("a connection failed: {error}"),
-            }
+            lines.push(opened.await?);
+        }
+    }
+    Ok(lines)
+}
+
+/// Opens connections over `road` and keeps them until the standard input ends.
+async fn hold(road: Road) -> anyhow::Result<()> {
+    let outbound = outbound(&road).await?;
+    let mut lines = Vec::new();
+    for opened in open_all(&road, outbound.as_ref()).await? {
+        match opened {
+            Ok(line) => lines.push(line),
+            Err(error) => eprintln!("a connection failed: {error}"),
         }
     }
     println!("ready {}", lines.len());
-    let wait = || std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    let wait = || io::copy(&mut io::stdin(), &mut io::sink());
     tokio::task::spawn_blocking(wait).await??;
     Ok(())
 }
