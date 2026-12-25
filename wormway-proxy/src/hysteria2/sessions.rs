@@ -112,15 +112,14 @@ impl Sessions {
         let idle = service.idle_timeout;
         let ending = connection.clone();
         Ok(Association {
-            caller: Box::new(Open {
-                connection: connection.clone(),
-                inbox: Reader::new(inbox),
-                batch: Batch::default(),
-                session: Session::new(number),
-                ended: Box::pin(async move {
+            caller: Box::new(Open::new(
+                connection.clone(),
+                Reader::new(inbox),
+                number,
+                async move {
                     ending.closed().await;
-                }),
-            }),
+                },
+            )),
             datagrams: Datagrams::new(service.clone(), *client, PROTOCOL, tally)?,
             idle: idle.clamp(*SESSION_IDLE.start(), *SESSION_IDLE.end()),
             shutdown: Some(self.shutdown.clone()),
@@ -137,8 +136,8 @@ fn forget(inboxes: &mut HashMap<u32, Arc<Inbox<()>>>, number: u32) {
     }
 }
 
-/// A session.
-struct Open {
+/// A session on a connection that others share.
+pub(crate) struct Open {
     /// The connection that carries its datagrams.
     connection: Connection,
     /// Where they come in.
@@ -147,8 +146,27 @@ struct Open {
     batch: Batch<()>,
     /// Knows what they say.
     session: Session,
-    /// Is ready once the connection has ended.
+    /// Is ready once the session is over.
     ended: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl Open {
+    /// The one with this `number` on `connection`, whose datagrams come in at `inbox`, until it has
+    /// `ended`.
+    pub(crate) fn new(
+        connection: Connection,
+        inbox: Reader<()>,
+        number: u32,
+        ended: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        Self {
+            connection,
+            inbox,
+            batch: Batch::default(),
+            session: Session::new(number),
+            ended: Box::pin(ended),
+        }
+    }
 }
 
 /// Where the payload of a client's datagram is.
@@ -160,7 +178,7 @@ enum Place {
 }
 
 impl Caller for Open {
-    /// Returns the next datagram that is whole and has a destination, until the connection ends.
+    /// Returns the next datagram that is whole and has a destination, until the session is over.
     fn poll_next<'a>(
         &'a mut self,
         cx: &mut Context<'_>,

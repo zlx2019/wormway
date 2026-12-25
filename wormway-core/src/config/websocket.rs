@@ -1,4 +1,4 @@
-//! How outbounds reach servers that are behind a web server or a CDN.
+//! How outbounds and tunnels reach servers that are behind a web server or a CDN.
 
 use std::collections::BTreeMap;
 
@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{ByteSize, HeaderName, HeaderValue};
 
-/// How an outbound with protocol `trojan` or `vless` asks for its server over WebSocket, which web
-/// servers and CDNs let through, such as `{ path = "/chat" }`. Everything goes inside of TLS with
-/// the web server.
+/// How a tunnel, or an outbound with protocol `trojan` or `vless`, asks for its server over
+/// WebSocket, which web servers and CDNs let through, such as `{ path = "/chat" }`. Everything goes
+/// inside of TLS with the web server.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

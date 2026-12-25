@@ -22,6 +22,7 @@ use crate::quic::{Newcomer, QuicSettings};
 use crate::shares::SharesReport;
 use crate::stats::StatsReport;
 use crate::tls::{AcmeReport, TlsReport};
+use crate::tunnels::{AgentsReport, TunnelFactory};
 
 /// A boxed future, as returned by [`Service`] and [`Engine`] methods.
 pub type BoxFuture<'a, T = ()> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -113,20 +114,24 @@ pub trait ServiceFactory: Send + Sync + 'static {
     fn create(&self, name: &Name, listener: &Listener) -> Result<Arc<dyn Service>, BoxError>;
 }
 
-/// Service factories by protocol, the engines that build their shared state, and the reports
-/// of the health of the upstreams, of the groups of outbounds, of the certificates, of ACME, of the
-/// consumers, of what they need to get in and of the traffic. A listener whose protocol has no
-/// factory is rejected.
+/// Service factories by protocol, that of tunnels, the engines that build their shared state, and
+/// the reports of the health of the upstreams, of the groups of outbounds, of the machines that
+/// have signed in for some, of the certificates, of ACME, of the consumers, of what they need to
+/// get in and of the traffic. A listener whose protocol has no factory is rejected.
 #[derive(Default)]
 pub struct Services {
     /// The factory of each available protocol.
     factories: HashMap<Protocol, Arc<dyn ServiceFactory>>,
+    /// Builds what keeps tunnels up, if that is available.
+    tunnels: Option<Arc<dyn TunnelFactory>>,
     /// Engines in the order they were added, which is the order they prepare and commit in.
     engines: Vec<Arc<dyn Engine>>,
     /// Reports the health of the upstreams, if a service has upstreams.
     health: Option<Arc<dyn HealthReport>>,
     /// Reports the groups of outbounds and looks at them on request, if there are outbounds.
     groups: Option<Arc<dyn GroupsReport>>,
+    /// Reports the machines that have signed in for outbounds, if there are outbounds.
+    agents: Option<Arc<dyn AgentsReport>>,
     /// Reports the certificates in effect, if a service has certificates.
     tls: Option<Arc<dyn TlsReport>>,
     /// Reports the certificates that ACME manages and renews them on request, if ACME runs.
@@ -154,6 +159,11 @@ impl Services {
         self.factories.insert(protocol, Arc::new(factory));
     }
 
+    /// Sets the factory of tunnels, replacing any previous one.
+    pub fn set_tunnels(&mut self, factory: impl TunnelFactory) {
+        self.tunnels = Some(Arc::new(factory));
+    }
+
     /// Adds an engine. Engines prepare and commit in the order they were added.
     pub fn add_engine(&mut self, engine: impl Engine) {
         self.engines.push(Arc::new(engine));
@@ -167,6 +177,12 @@ impl Services {
     /// Sets the report of the groups of outbounds, replacing any previous one.
     pub fn set_groups_report(&mut self, report: impl GroupsReport) {
         self.groups = Some(Arc::new(report));
+    }
+
+    /// Sets the report of the machines that have signed in for outbounds, replacing any previous
+    /// one.
+    pub fn set_agents_report(&mut self, report: impl AgentsReport) {
+        self.agents = Some(Arc::new(report));
     }
 
     /// Sets the report of the certificates in effect, replacing any previous one.
@@ -209,6 +225,11 @@ impl Services {
         self.factories.get(&protocol)
     }
 
+    /// Returns the factory of tunnels, if any.
+    pub(crate) fn tunnels(&self) -> Option<&Arc<dyn TunnelFactory>> {
+        self.tunnels.as_ref()
+    }
+
     /// Returns the report of the health of the upstreams, if any.
     pub(crate) fn health_report(&self) -> Option<&Arc<dyn HealthReport>> {
         self.health.as_ref()
@@ -217,6 +238,11 @@ impl Services {
     /// Returns the report of the groups of outbounds, if any.
     pub(crate) fn groups_report(&self) -> Option<&Arc<dyn GroupsReport>> {
         self.groups.as_ref()
+    }
+
+    /// Returns the report of the machines that have signed in for outbounds, if any.
+    pub(crate) fn agents_report(&self) -> Option<&Arc<dyn AgentsReport>> {
+        self.agents.as_ref()
     }
 
     /// Returns the report of the certificates in effect, if any.

@@ -2,7 +2,6 @@
 //! is made when somebody needs it, and made anew once it is of no use any longer.
 
 mod link;
-mod session;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,10 +15,10 @@ use wormway_runtime::Stream;
 
 use self::link::Link;
 pub(crate) use self::link::Settings;
-pub(crate) use self::session::Session;
 use crate::Connected;
 use crate::error::ConnectError;
 use crate::server::Server;
+use crate::shared::Session;
 use crate::trail::Trail;
 
 /// How long everyone hears the same after an attempt to connect has failed. A server that does not
@@ -75,6 +74,7 @@ impl Hysteria2 {
                     // The link has it.
                     noted: None,
                     member: None,
+                    leaving: None,
                 });
             }
         }
@@ -94,7 +94,7 @@ impl Hysteria2 {
                 let problem = format!("the proxy {} takes no datagrams", server.at);
                 return Err(ConnectError::no_datagrams(problem));
             }
-            if let Some(session) = Session::open(&link) {
+            if let Some(session) = link.open_datagrams() {
                 return Ok(session);
             }
         }

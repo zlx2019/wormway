@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::task::TaskTracker;
-use wormway_core::config::{Config, ConfigError, Listener, Name, Protocol, PublicHost};
+use wormway_core::config::{Config, ConfigError, Listener, Name, Protocol, PublicHost, Tunnel};
 
 use crate::connections::Connections;
 use crate::consumers::ConsumerReport;
@@ -19,6 +19,7 @@ use crate::engine::Staged;
 use crate::groups::GroupReport;
 use crate::health::UpstreamReport;
 use crate::host::Host;
+use crate::runner::Runner;
 use crate::service::{BoxError, ServiceFactory, Services};
 use crate::shares::ShareReport;
 use crate::snapshot::Snapshot;
@@ -26,6 +27,7 @@ use crate::socket::{self, Bound, Kind, Socket, SocketOptions};
 use crate::stats::TrafficReport;
 use crate::telemetry;
 use crate::tls::{AcmeCertificateReport, CertificateReport};
+use crate::tunnels::{CrewReport, TunnelFactory, TunnelReport};
 
 /// Runs the listeners of a configuration and switches to new configurations without dropping
 /// connections.
@@ -38,7 +40,8 @@ pub struct Server {
     shutdown_timeout: Duration,
     /// How the listening sockets are opened.
     socket_options: SocketOptions,
-    /// The running listeners. Held from `prepare` to `commit`, so changes do not overlap.
+    /// The running listeners and tunnels. Held from `prepare` to `commit`, so changes do not
+    /// overlap.
     state: Mutex<State>,
     /// The configuration in effect.
     snapshot: ArcSwap<Snapshot>,
@@ -46,11 +49,13 @@ pub struct Server {
     draining: TaskTracker,
 }
 
-/// The running listeners.
+/// The running listeners and tunnels.
 #[derive(Default)]
 struct State {
     /// Services by listener name, with the settings they were built from.
     hosts: BTreeMap<Name, (Listener, Arc<Host>)>,
+    /// The tunnels in the same way.
+    tunnels: BTreeMap<Name, (Tunnel, Arc<Runner>)>,
     /// Sockets of all listeners, in listener order.
     sockets: Vec<Socket>,
     /// Set by `shutdown`; later changes are refused.
@@ -64,6 +69,8 @@ struct Plan {
     hosts: BTreeMap<Name, (Listener, Arc<Host>)>,
     /// The sockets of every address in the new configuration, with its listener.
     sockets: Vec<(Name, Planned)>,
+    /// The tunnels of the new configuration, those that have not changed among them.
+    tunnels: BTreeMap<Name, (Tunnel, Arc<Runner>)>,
 }
 
 /// Where the sockets of one kind at one address come from.
@@ -108,6 +115,9 @@ impl Server {
         for (name, listener) in &config.listeners {
             self.factory(name, listener.protocol)?;
         }
+        for name in config.tunnels.keys() {
+            self.tunnel_factory(name)?;
+        }
         Ok(())
     }
 
@@ -137,7 +147,8 @@ impl Server {
     /// Unchanged listeners keep running untouched. Changed and removed listeners drain: their
     /// old services are told so before this returns, and their open connections stay with them
     /// until they end or the shutdown timeout closes them. Addresses that stay keep their
-    /// socket, so no connection is refused during the switch. On error nothing changes.
+    /// socket, so no connection is refused during the switch. The same goes for tunnels. On error
+    /// nothing changes.
     ///
     /// Static settings keep the values given to [`Server::start`].
     pub async fn apply(&self, config: Config) -> Result<Arc<Snapshot>, ApplyError> {
@@ -203,6 +214,22 @@ impl Server {
     /// of it, or `None` if there is no such group.
     pub async fn look_at_group(&self, name: &Name) -> Option<GroupReport> {
         self.services.groups_report()?.look(name).await
+    }
+
+    /// Returns the outbounds that machines sign in for, with those that are there; none without
+    /// outbounds.
+    pub fn agents(&self) -> Vec<CrewReport> {
+        self.services
+            .agents_report()
+            .map(|report| report.agents())
+            .unwrap_or_default()
+    }
+
+    /// Returns the tunnels that this machine makes, and how they are doing.
+    pub async fn tunnels(&self) -> Vec<TunnelReport> {
+        let state = self.state.lock().await;
+        let runners = state.tunnels.values();
+        runners.map(|(_, runner)| runner.report()).collect()
     }
 
     /// Returns the certificates in effect; none without a certificate report.
@@ -282,6 +309,9 @@ impl Server {
             for (_, host) in std::mem::take(&mut state.hosts).into_values() {
                 self.retire(host);
             }
+            for (_, runner) in std::mem::take(&mut state.tunnels).into_values() {
+                self.end(runner);
+            }
         }
         self.draining.close();
         self.draining.wait().await;
@@ -304,7 +334,7 @@ impl Server {
             return Err(ApplyError::ShuttingDown);
         }
         let staged = self.prepare_engines(&config).await?;
-        let plan = self.plan(&state, &config.listeners)?;
+        let plan = self.plan(&state, &config)?;
         Ok(Prepared {
             server: self,
             state,
@@ -332,15 +362,20 @@ impl Server {
         }
     }
 
-    /// Builds the services and binds the sockets that `listeners` needs. Running listeners are
-    /// not touched, so an error leaves everything as it was.
-    fn plan(
-        &self,
-        state: &State,
-        listeners: &BTreeMap<Name, Listener>,
-    ) -> Result<Plan, ApplyError> {
+    /// Builds the services and binds the sockets that `config` needs. What runs is not touched, so
+    /// an error leaves everything as it was.
+    fn plan(&self, state: &State, config: &Config) -> Result<Plan, ApplyError> {
+        let mut tunnels = BTreeMap::new();
+        for (name, tunnel) in &config.tunnels {
+            let runner = match state.tunnels.get(name) {
+                Some((running, runner)) if running == tunnel => runner.clone(),
+                _ => Arc::new(self.new_runner(name, tunnel)?),
+            };
+            tunnels.insert(name.clone(), (tunnel.clone(), runner));
+        }
+
         let mut hosts = BTreeMap::new();
-        for (name, listener) in listeners {
+        for (name, listener) in &config.listeners {
             let host = match state.hosts.get(name) {
                 Some((running, host)) if running == listener => host.clone(),
                 _ => Arc::new(self.new_host(name, listener)?),
@@ -381,7 +416,11 @@ impl Server {
                 sockets.extend(bound.map(|planned| (name.clone(), planned)));
             }
         }
-        Ok(Plan { hosts, sockets })
+        Ok(Plan {
+            hosts,
+            sockets,
+            tunnels,
+        })
     }
 
     /// Returns the service factory for `protocol`, which listener `name` uses.
@@ -396,6 +435,24 @@ impl Server {
                 listener: name.clone(),
                 protocol,
             })
+    }
+
+    /// Returns the factory of tunnels, one of which is called `name`.
+    fn tunnel_factory(&self, name: &Name) -> Result<&Arc<dyn TunnelFactory>, ApplyError> {
+        let factory = self.services.tunnels();
+        factory.ok_or_else(|| ApplyError::NoTunnels {
+            tunnel: name.clone(),
+        })
+    }
+
+    /// Builds the service of `tunnel`, which is called `name`.
+    fn new_runner(&self, name: &Name, tunnel: &Tunnel) -> Result<Runner, ApplyError> {
+        let service = self.tunnel_factory(name)?.create(name, tunnel);
+        let service = service.map_err(|source| ApplyError::Tunnel {
+            tunnel: name.clone(),
+            source,
+        })?;
+        Ok(Runner::new(name.clone(), service))
     }
 
     /// Builds the service of `listener` with the factory of its protocol.
@@ -446,6 +503,23 @@ impl Server {
             }
         }
         state.sockets = sockets;
+        // The new ones are there before the old ones leave.
+        let old = std::mem::replace(&mut state.tunnels, plan.tunnels);
+        let is_in = |runner: &Arc<Runner>, tunnels: &BTreeMap<_, (_, Arc<Runner>)>| {
+            tunnels
+                .values()
+                .any(|(_, other)| Arc::ptr_eq(other, runner))
+        };
+        for (_, runner) in state.tunnels.values() {
+            if !is_in(runner, &old) {
+                runner.start(&self.handle);
+            }
+        }
+        for (_, runner) in old.into_values() {
+            if !is_in(&runner, &state.tunnels) {
+                self.end(runner);
+            }
+        }
     }
 
     /// Closes `socket`, and waits in the background until the connections over it have ended, if it
@@ -454,6 +528,16 @@ impl Server {
         if let Some(idle) = socket.close(self.shutdown_timeout) {
             self.draining.spawn_on(idle, &self.handle);
         }
+    }
+
+    /// Tells the tunnel of `runner` to drain right away, and waits for that in the background.
+    fn end(&self, runner: Arc<Runner>) {
+        runner.begin_drain();
+        let timeout = self.shutdown_timeout;
+        self.draining.spawn_on(
+            async move { runner.finish_drain(timeout).await },
+            &self.handle,
+        );
     }
 
     /// Tells `host` to drain right away, so that it knows once the caller returns, and waits for
@@ -469,11 +553,15 @@ impl Server {
 }
 
 impl Drop for Server {
-    /// Stops accepting if [`Server::shutdown`] was not called. Open connections keep running
-    /// until they end or their runtime shuts down.
+    /// Stops accepting if [`Server::shutdown`] was not called, and has the tunnels end. Open
+    /// connections keep running until they end or their runtime shuts down.
     fn drop(&mut self) {
-        for socket in self.state.get_mut().sockets.drain(..) {
+        let state = self.state.get_mut();
+        for socket in state.sockets.drain(..) {
             drop(socket.close(Duration::ZERO));
+        }
+        for (_, runner) in state.tunnels.values() {
+            runner.begin_drain();
         }
     }
 }
@@ -545,6 +633,21 @@ pub enum ApplyError {
         /// The listener.
         listener: Name,
         /// Why the factory failed.
+        #[source]
+        source: BoxError,
+    },
+    /// There is nothing that could keep a tunnel up.
+    #[error("tunnel {tunnel}: tunnels are not available in this build")]
+    NoTunnels {
+        /// The tunnel.
+        tunnel: Name,
+    },
+    /// The service of a tunnel could not be built.
+    #[error("tunnel {tunnel}: cannot create the service")]
+    Tunnel {
+        /// The tunnel.
+        tunnel: Name,
+        /// Why that failed.
         #[source]
         source: BoxError,
     },

@@ -94,6 +94,15 @@ impl Rules {
         })
     }
 
+    /// None, so that everything goes through `direct`.
+    pub(crate) fn none(direct: Arc<Outbound>) -> Self {
+        Self {
+            rules: Vec::new(),
+            direct,
+            own_ports: Default::default(),
+        }
+    }
+
     /// Returns the ports that Wormway itself listens on for `transport`.
     pub(crate) fn own_ports(&self, transport: Transport) -> &HashSet<u16> {
         let [tcp, udp] = &self.own_ports;

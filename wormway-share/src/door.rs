@@ -307,7 +307,9 @@ impl Door {
                 password: password()?,
                 salamander: self.salamander.clone(),
             },
-            Protocol::Http | Protocol::Tcp | Protocol::Tls | Protocol::Udp => return None,
+            Protocol::Http | Protocol::Tcp | Protocol::Tls | Protocol::Udp | Protocol::Tunnel => {
+                return None;
+            }
         })
     }
 

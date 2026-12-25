@@ -2,8 +2,8 @@
 //!
 //! Static settings (`server`, `log`, `admin`, `storage`, `config`, `acme` and `dns`) are read once
 //! at startup. Dynamic settings (`listeners`, `routes`, `upstreams`, `certificates`, `consumers`,
-//! `jwt`, `rules` and `outbounds`) come from the database or from this file, as chosen by
-//! `config.source`, and can change while running.
+//! `jwt`, `rules`, `outbounds` and `tunnels`) come from the database or from this file, as chosen
+//! by `config.source`, and can change while running.
 //!
 //! [`Config::from_toml`] loads a configuration in two stages. Parsing checks the syntax and the
 //! structure and stops at the first error, which carries a line and column. Validation checks
@@ -38,6 +38,7 @@ mod subscription;
 mod template;
 mod time_format;
 mod timestamp;
+mod tunnel;
 mod upstream;
 mod uuid;
 mod validate;
@@ -93,6 +94,7 @@ pub use subscription::Subscription;
 pub use template::{CertField, Part, Placeholder, Template, UnknownPlaceholder};
 pub use time_format::{InvalidTimeFormat, TimeFormat};
 pub use timestamp::{InvalidTimestamp, Timestamp};
+pub use tunnel::{Allowed, InvalidAllowed, Tunnel, TunnelTransport};
 pub use upstream::{
     Balance, HashKey, HealthCheck, HealthCheckKind, InvalidTargetAddress, PassiveCheck,
     RouteTimeouts, Target, TargetAddress, Timeouts, Upstream, UpstreamProtocol, UpstreamTls,
@@ -160,6 +162,10 @@ pub struct Config {
     /// read from this file only when `config.source` is `"file"`.
     #[serde(default)]
     pub outbounds: BTreeMap<Name, Outbound>,
+    /// Tunnels by name: connections to other Wormways that get to destinations near this one that
+    /// way. Dynamic: read from this file only when `config.source` is `"file"`.
+    #[serde(default)]
+    pub tunnels: BTreeMap<Name, Tunnel>,
 }
 
 impl Config {
@@ -204,6 +210,7 @@ impl Config {
             jwt: self.jwt,
             rules: self.rules,
             outbounds: self.outbounds,
+            tunnels: self.tunnels,
         }
     }
 
@@ -218,6 +225,7 @@ impl Config {
         self.jwt = dynamic.jwt;
         self.rules = dynamic.rules;
         self.outbounds = dynamic.outbounds;
+        self.tunnels = dynamic.tunnels;
     }
 
     /// Whether `other` has the same static settings.
@@ -260,6 +268,9 @@ pub struct DynamicConfig {
     /// Outbounds by name.
     #[serde(default)]
     pub outbounds: BTreeMap<Name, Outbound>,
+    /// Tunnels by name.
+    #[serde(default)]
+    pub tunnels: BTreeMap<Name, Tunnel>,
 }
 
 impl DynamicConfig {
@@ -696,7 +707,7 @@ mod tests {
     /// rejected there too.
     #[test]
     fn dynamic_settings_round_trip_through_json() {
-        let json = r#"{"listeners":{"web":{"listen":["127.0.0.1:8080"],"protocol":"http"}},"routes":{"api":{"match":{"paths":["/api/"]},"upstream":"api"}},"upstreams":{"api":{"targets":["127.0.0.1:9000"]}},"certificates":{},"consumers":{},"jwt":{},"rules":{},"outbounds":{}}"#;
+        let json = r#"{"listeners":{"web":{"listen":["127.0.0.1:8080"],"protocol":"http"}},"routes":{"api":{"match":{"paths":["/api/"]},"upstream":"api"}},"upstreams":{"api":{"targets":["127.0.0.1:9000"]}},"certificates":{},"consumers":{},"jwt":{},"rules":{},"outbounds":{},"tunnels":{}}"#;
         let dynamic: DynamicConfig = serde_json::from_str(json).unwrap();
         assert_eq!(serde_json::to_string(&dynamic).unwrap(), json);
         assert!(serde_json::from_str::<DynamicConfig>(r#"{"route":{}}"#).is_err());

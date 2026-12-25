@@ -195,6 +195,16 @@ proxy = { udp = true }                   # as above, but for auth, udp_ports and
 # pass on to this listener.
 public = ["hy.example.com:443,20000-30000", { address = "relay.example.com:20443", name = "Relay" }]
 
+# Protocol "tunnel" is where machines connect that nobody can connect to, such as those behind
+# address translation, over QUIC (UDP) or over TLS (TCP). They sign in as one of [outbounds], as
+# [outbounds.home] below, which leads to what they can reach from then on. It needs no certificate,
+# since both sides show that they know the password. Machines can come in over WebSocket as well,
+# through a route that names the listener in proxy, for which it needs no addresses.
+[listeners.tunnel]
+listen = ["0.0.0.0:7443", "[::]:7443"]
+protocol = "tunnel"
+# public = ["example.com:7443"]          # where machines reach it, for the dashboard to tell
+
 # Where the connections of the proxies go: outbound is "direct", "block" or one of [outbounds].
 # Of the rules that match, the one with the highest priority decides, then the first by name;
 # without any, connections go straight to their destination. Every condition set has to hold: domains stand
@@ -270,6 +280,16 @@ protocol = "direct"
 bind = ["192.0.2.10"]                    # addresses to connect from, in turn; destinations are
                                          # reached with the versions of IP among them only
 
+# Leads to what a machine can reach that has signed in at a listener with protocol "tunnel", with
+# the name of this outbound and its password, which needs 16 bytes or more (openssl rand -base64
+# 24). An upstream with outbound = "home" has targets that this machine knows, by names or addresses
+# in its own network; rules can send the clients of the proxies there too. Several machines can
+# sign in with the same name if they reach the same: each connection goes through one of them.
+[outbounds.home]
+protocol = "tunnel"
+password = { file = "secrets/home.password" }
+udp = true                               # default
+
 # Each connection goes through one of the members, which may be "direct" and other groups too. If
 # that one does not work, another one steps in at once.
 [outbounds.auto]
@@ -281,10 +301,30 @@ pick = "fastest"                         # default; "first" takes the first one 
                                          # one after the other, "consistent_hash" the same one for
                                          # everything that goes to the same site
 url = "https://www.gstatic.com/generate_204"   # default; fetched through every member to see whether it
-                                         # works (status 200 to 399), and how long it takes
+                                         # works (status 200 to 399), and how long it takes. Without
+                                         # url, a "tunnel" works while a machine is there
 interval = "5m"                          # default; as long as something goes through the group, and
                                          # every 30 seconds through members that do not work
 timeout = "5s"                           # default
+
+# The other end of a tunnel, for the machine that nobody can connect to: it connects to a listener
+# with protocol "tunnel" of another Wormway and stays connected, so it needs no listeners of its
+# own. The other side gets to the destinations in allow, and to no others: addresses, networks,
+# names and those below a name, each with ports or without. What comes in goes straight there,
+# whatever [rules] say. transport is "auto" (QUIC, and TLS where that does not get through), "quic"
+# or "tcp".
+[tunnels.vps]
+address = "example.com:7443"
+name = "home"                            # that of the outbound on the other side
+password = { file = "secrets/home.password" }
+allow = ["192.168.1.10:5000", "nas.lan:80,443", "*.home.lan", "10.0.0.0/24:8000-8999"]
+transport = "auto"                       # default
+udp = true                               # default
+# websocket = { path = "/tunnel" }       # through a web server or a CDN in front of the other side,
+                                         # as websocket of outbounds, with tls = { sni = "..." } if
+                                         # need be
+# outbound = "office"                    # connect through one of [outbounds], such as the proxy of a
+                                         # company, over TLS only
 
 # Requests go to the matching route with the highest priority; among equal ones, the most
 # specific: exact host, then wildcard host, then any host; then exact path, then regex, then the
@@ -406,8 +446,9 @@ subscription = { title = "Example", listeners = ["hysteria", "trojan", "vless", 
 # subscription = { clash = "templates/clash.yaml", sing_box = "templates/sing-box.json" }
 
 # Or by letting clients into a proxy over WebSocket: proxy is a listener with protocol "trojan" or
-# "vless", which decides who they are and where they may go, and counts and logs what they do. The
-# path had better be one that nobody guesses; requests there that ask for no WebSocket get 404.
+# "vless", which decides who they are and where they may go, and counts and logs what they do, or
+# "tunnel", for machines that connect that way. The path had better be one that nobody guesses;
+# requests there that ask for no WebSocket get 404.
 # auth, access and rate_limit hold for the requests. Links and subscriptions tell the apps about
 # it. Behind a CDN, trusted_proxies of the listener with protocol "http" lets the proxy know where
 # clients come from.

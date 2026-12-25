@@ -16,6 +16,9 @@ const KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// How many times it asks before it gives the connection up.
 const KEEPALIVE_RETRIES: u32 = 4;
+/// How many bytes the system may hold that it cannot send yet, see [`limit_unsent`].
+#[cfg(any(target_os = "android", target_os = "linux"))]
+const MOST_UNSENT: u32 = 128 * 1024;
 
 /// Whatever bytes go through both ways.
 pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -142,6 +145,16 @@ pub fn keep_alive(socket: &impl AsFd) -> io::Result<()> {
         .with_interval(KEEPALIVE_INTERVAL)
         .with_retries(KEEPALIVE_RETRIES);
     SockRef::from(socket).set_tcp_keepalive(&settings)
+}
+
+/// Has the system take no more from the connection of `socket` than it can send soon. For
+/// connections that many things share: otherwise all that one of them has sent at once has to leave
+/// before anything else does, and there may be megabytes of it. Only Linux can do that.
+pub fn limit_unsent(socket: &impl AsFd) -> io::Result<()> {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    SockRef::from(socket).set_tcp_notsent_lowat(MOST_UNSENT)?;
+    let _ = socket;
+    Ok(())
 }
 
 #[cfg(test)]

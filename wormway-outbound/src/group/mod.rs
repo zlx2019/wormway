@@ -7,7 +7,7 @@ mod look;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwapOption;
 use tokio::time::timeout;
@@ -21,6 +21,7 @@ use crate::addresses::Addresses;
 use crate::attempts::Attempts;
 use crate::error::{ConnectError, Failure};
 use crate::trail::Trail;
+use crate::tunnel::Tunnel;
 use crate::{Connected, Outbound};
 
 /// How long a member has to itself to connect before the next one is tried at the same time.
@@ -50,13 +51,25 @@ struct Member {
     outbound: Arc<Outbound>,
     /// What the last look at it has shown.
     look: ArcSwapOption<Look>,
+    /// Whether it leads to machines that only have to be there to work, which shows without a look.
+    is_plain: bool,
 }
 
 impl Member {
     /// Whether it seems to work: neither the last look at it has shown anything else, if there was
     /// one, nor what has gone through it since.
     fn works(&self) -> bool {
-        self.has_passed() && !self.outbound.is_failing()
+        match self.presence() {
+            Some(presence) => presence.is_ok(),
+            None => self.has_passed() && !self.outbound.is_failing(),
+        }
+    }
+
+    /// Returns how far away the machine is that it leads to, or why there is none, if that shows
+    /// without a look.
+    fn presence(&self) -> Option<Result<Duration, &'static str>> {
+        let tunnel = self.outbound.tunnel().filter(|_| self.is_plain);
+        tunnel.map(Tunnel::presence)
     }
 
     /// Whether the last look at it has shown that it works, if there was one.
@@ -70,9 +83,36 @@ impl Member {
         self.works() && self.outbound.passes_datagrams()
     }
 
+    /// Whether it has turned out since the last look that it does not work.
+    fn has_failed(&self) -> bool {
+        self.presence().is_none() && self.has_passed() && self.outbound.is_failing()
+    }
+
     /// Returns how long it took to answer the last time, if it did.
     fn latency(&self) -> Option<Duration> {
-        self.look.load().as_ref()?.result.as_ref().ok().copied()
+        match self.presence() {
+            Some(presence) => presence.ok(),
+            None => self.look.load().as_ref()?.result.as_ref().ok().copied(),
+        }
+    }
+
+    /// Returns whether it works, and since when that is known.
+    fn report(&self) -> (MemberState, Option<SystemTime>) {
+        if let Some(presence) = self.presence() {
+            let down = |problem: &str| MemberState::Down(problem.to_owned());
+            let state = presence.map_or_else(down, MemberState::Up);
+            return (state, Some(SystemTime::now()));
+        }
+        let look = self.look.load();
+        let state = match look.as_ref().map(|look| &look.result) {
+            Some(Err(problem)) => MemberState::Down(problem.clone()),
+            _ if self.outbound.is_failing() => {
+                MemberState::Down("a connection has failed since the last look".to_owned())
+            }
+            Some(Ok(latency)) => MemberState::Up(*latency),
+            None => MemberState::Unknown,
+        };
+        (state, look.as_ref().map(|look| look.at))
     }
 
     /// Whether it is the outbound with this ID, or a group that it belongs to.
@@ -99,6 +139,7 @@ impl Group {
         };
         let members = members.into_iter().map(|outbound| Member {
             look: ArcSwapOption::new(known(&outbound)),
+            is_plain: outbound.tunnel().is_some() && fetch.is_usual,
             outbound,
         });
         let group = Self {
@@ -278,8 +319,7 @@ impl Group {
             return;
         };
         watch.note_use();
-        let has_failed = |member: &Member| member.has_passed() && member.outbound.is_failing();
-        if self.members.iter().any(has_failed) {
+        if self.members.iter().any(Member::has_failed) {
             watch.note_failure();
         }
     }
@@ -288,7 +328,7 @@ impl Group {
     fn settle(&self) {
         let latency = |index: usize| {
             let member: &Member = self.members.get(index)?;
-            member.latency().filter(|_| !member.outbound.is_failing())
+            member.latency().filter(|_| member.works())
         };
         let indexes = 0..self.members.len();
         let fastest = indexes.filter_map(|index| Some((latency(index)?, index)));
@@ -316,19 +356,11 @@ impl Group {
         };
         let picked = picked.map(|(index, _)| index);
         let reports = members().map(|(index, member)| {
-            let look = member.look.load();
-            let state = match look.as_ref().map(|look| &look.result) {
-                Some(Err(problem)) => MemberState::Down(problem.clone()),
-                _ if member.outbound.is_failing() => {
-                    MemberState::Down("a connection has failed since the last look".to_owned())
-                }
-                Some(Ok(latency)) => MemberState::Up(*latency),
-                None => MemberState::Unknown,
-            };
+            let (state, checked) = member.report();
             MemberReport {
                 name: member.outbound.name().clone(),
                 state,
-                checked: look.as_ref().map(|look| look.at),
+                checked,
                 is_picked: picked == Some(index),
             }
         });
@@ -362,7 +394,6 @@ fn rank(site: u64, name: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::time::SystemTime;
 
     use wormway_core::config::{CheckUrl, DnsSettings};
     use wormway_dns::Resolver;
@@ -384,6 +415,7 @@ mod tests {
         let url: CheckUrl = url.parse().unwrap();
         Arc::new(Fetch {
             url,
+            is_usual: false,
             server: Destination::parse("site.test:80").unwrap(),
             tls: None,
             interval: Duration::from_secs(60),

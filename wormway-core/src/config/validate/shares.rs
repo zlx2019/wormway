@@ -10,9 +10,11 @@ const MAX_LABEL: usize = 100;
 /// only for clients that do so.
 pub(super) fn check_listener(name: &Name, listener: &Listener, issues: &mut Vec<Issue>) {
     let at = format!("listeners.{name}.public");
-    let has_links = listener.protocol == Protocol::Http || listener.protocol.is_proxy();
+    let has_links = listener.protocol.is_proxy()
+        || [Protocol::Http, Protocol::Tunnel].contains(&listener.protocol);
     if !has_links && !listener.public.is_empty() {
-        let problem = "only with protocol \"http\" and those of proxies, such as \"trojan\"";
+        let problem =
+            "only with protocols \"http\" and \"tunnel\" and those of proxies, such as \"trojan\"";
         issues.push(Issue::new(at, problem));
         return;
     }

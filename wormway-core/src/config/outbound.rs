@@ -16,9 +16,10 @@ use super::{
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Outbound {
-    /// How connections get out: `"socks5"`, `"http_proxy"`, `"shadowsocks"`, `"trojan"`, `"vless"` or
-    /// `"hysteria2"` for another proxy that speaks it, `"direct"` for straight to their
-    /// destination, from the addresses in `bind`, or `"group"` for one of the outbounds in `group`.
+    /// How connections get out: `"socks5"`, `"http_proxy"`, `"shadowsocks"`, `"trojan"`, `"vless"`
+    /// or `"hysteria2"` for another proxy that speaks it, `"tunnel"` for a machine that has
+    /// connected to this one, `"direct"` for straight to their destination, from the addresses in
+    /// `bind`, or `"group"` for one of the outbounds in `group`.
     pub protocol: OutboundProtocol,
     /// The outbounds to choose from, and how, for `"group"`, which has no other settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,11 +35,12 @@ pub struct Outbound {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     /// The password for that: `{ env = "NAME" }` or `{ file = "path" }` refer to it, and `"text"`
-    /// is the password itself. The other protocols need it without a name: for `"vless"`, it is
-    /// the UUID of the client, or a text that stands for one, and with the methods of
-    /// `"shadowsocks"` that start with `2022`, it is the key of the server, a colon, and that of
-    /// the client if each has its own. Some servers of `"hysteria2"` want a name, a colon and the
-    /// password there.
+    /// is the password itself. The other protocols need it without a name: for `"vless"`, it is the
+    /// UUID of the client, or a text that stands for one, and with the methods of `"shadowsocks"`
+    /// that start with `2022`, it is the key of the server, a colon, and that of the client if each
+    /// has its own. Some servers of `"hysteria2"` want a name, a colon and the password there. For
+    /// `"tunnel"`, it is what the machine signs in with, next to the name of the outbound, and has
+    /// 16 bytes or more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<Secret>,
     /// How to encrypt, for `"shadowsocks"`. Default: `"2022-blake3-aes-128-gcm"`.
@@ -87,7 +89,8 @@ impl Outbound {
             OutboundProtocol::Shadowsocks
             | OutboundProtocol::Trojan
             | OutboundProtocol::Vless
-            | OutboundProtocol::Hysteria2 => self.udp.unwrap_or(true),
+            | OutboundProtocol::Hysteria2
+            | OutboundProtocol::Tunnel => self.udp.unwrap_or(true),
         }
     }
 
@@ -126,6 +129,9 @@ pub enum OutboundProtocol {
     Vless,
     /// Through a Hysteria 2 server, over QUIC: one connection carries everything.
     Hysteria2,
+    /// Through a machine that has connected to a listener with protocol `tunnel` and signed in with
+    /// the name of this outbound: it gets to destinations near it, as far as it allows that.
+    Tunnel,
     /// Through one of several other outbounds.
     Group,
 }
@@ -136,11 +142,11 @@ impl OutboundProtocol {
         matches!(self, Self::Trojan | Self::Vless)
     }
 
-    /// Whether the other proxy knows its clients by a password without a name.
+    /// Whether the other side is known by a password without a name.
     pub fn needs_password(self) -> bool {
         matches!(
             self,
-            Self::Shadowsocks | Self::Trojan | Self::Vless | Self::Hysteria2
+            Self::Shadowsocks | Self::Trojan | Self::Vless | Self::Hysteria2 | Self::Tunnel
         )
     }
 }
@@ -156,6 +162,7 @@ impl fmt::Display for OutboundProtocol {
             Self::Trojan => "trojan",
             Self::Vless => "vless",
             Self::Hysteria2 => "hysteria2",
+            Self::Tunnel => "tunnel",
             Self::Group => "group",
         })
     }
@@ -204,6 +211,8 @@ mod tests {
                 "protocol = \"group\"\ngroup = { members = [\"a\"] }\n",
                 true,
             ),
+            ("protocol = \"tunnel\"\n", true),
+            ("protocol = \"tunnel\"\nudp = false\n", false),
         ] {
             let outbound: Outbound = toml::from_str(text).unwrap();
             assert_eq!(outbound.udp(), datagrams, "{text}");
@@ -213,6 +222,7 @@ mod tests {
             ("shadowsocks", false),
             ("trojan", true),
             ("hysteria2", true),
+            ("tunnel", false),
             ("group", false),
         ] {
             let outbound = format!("protocol = \"{protocol}\"\n");

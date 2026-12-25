@@ -11,7 +11,11 @@
 //!
 //! What clients ask for counts towards the limits of their consumer, and each connection and each
 //! request gets a line in the access log.
+//!
+//! It also keeps the tunnels of the configuration up, for machines that nobody can connect to: what
+//! comes in over them is served much like what clients ask for.
 
+mod agent;
 mod association;
 mod datagrams;
 mod disguise;
@@ -33,11 +37,12 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use wormway_accounts::Accounts;
 use wormway_core::config::Protocol;
 use wormway_dns::Resolver;
-use wormway_outbound::Outbounds;
+use wormway_outbound::{Dialers, Outbounds};
 use wormway_protocols::shadowsocks::Replays;
 use wormway_runtime::{AccessLog, Connections, Handover, Services};
 use wormway_tls::Certificates;
 
+use crate::agent::Agents;
 use crate::disguise::{Registry, Users};
 use crate::guard::Guard;
 use crate::hysteria2::Hidden;
@@ -90,9 +95,14 @@ impl Proxy {
         self
     }
 
-    /// Registers the protocols of the proxies and the engine of their rules.
+    /// Registers the protocols of the proxies, what keeps tunnels up, and the engines of both.
     pub fn register(mut self, services: &mut Services) {
         telemetry::describe();
+        let (direct, dialers) = (
+            self.outbounds.direct(),
+            Dialers::new(self.outbounds.clone()),
+        );
+        dialers.register(services);
         self.shared.connections = services.connections().clone();
         self.shared.handover = services.handover().clone();
         services.add_engine(Ruling {
@@ -112,7 +122,13 @@ impl Proxy {
             target: self.shared.salamanders.clone(),
             base: self.shared.certificates.base().to_owned(),
         });
-        let listeners = ProxyListeners(Arc::new(self.shared));
+        let shared = Arc::new(self.shared);
+        services.set_tunnels(Agents {
+            shared: shared.clone(),
+            direct,
+            dialers,
+        });
+        let listeners = ProxyListeners(shared);
         for protocol in [
             Protocol::Socks5,
             Protocol::HttpProxy,

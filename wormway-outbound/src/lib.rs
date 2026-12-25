@@ -1,10 +1,14 @@
 //! The ways out of Wormway: straight to destinations, from certain addresses of this machine if
-//! that matters, through other proxies, whichever of several of these works best, or nowhere.
+//! that matters, through other proxies, through machines that have connected here for that,
+//! whichever of several of these works best, or nowhere.
 //!
 //! [`Outbounds`] is the engine that builds the outbounds of each configuration. The proxies send
 //! the connections and datagrams of their clients through the [`Outbound`] that the rules name,
 //! and the gateway reaches upstreams through them. What goes straight out has its name looked up
-//! here; other proxies look names up themselves, in whatever network they are.
+//! here; other proxies and machines look names up themselves, in whatever network they are.
+//!
+//! [`Dialers`] are for the machines at the other end: how they get to a Wormway that everybody can
+//! connect to, and sign in there.
 
 mod addresses;
 mod attempts;
@@ -18,8 +22,10 @@ mod hysteria2;
 mod prompt;
 mod relayed;
 mod server;
+mod shared;
 mod socks5;
 mod trail;
+mod tunnel;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -29,7 +35,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, timeout};
 use wormway_core::config::Name;
-use wormway_runtime::Stream;
+use wormway_runtime::{BoxFuture, Stream};
 
 pub use wormway_protocols::{Destination, Host};
 
@@ -41,6 +47,8 @@ pub use crate::error::{ConnectError, Failure};
 use crate::group::Group;
 use crate::server::Server;
 pub use crate::trail::{Noted, Trail, Trails};
+use crate::tunnel::Tunnel;
+pub use crate::tunnel::{DialError, Dialed, Dialer, Dialers};
 
 /// How long groups prefer others for datagrams after a proxy has refused them.
 const REFUSAL_COUNTS: Duration = Duration::from_secs(60);
@@ -66,6 +74,8 @@ enum Way {
     Direct(Arc<Sources>),
     /// To another proxy.
     Proxy(Arc<Server>),
+    /// To what machines can reach that have connected to this one.
+    Tunnel(Tunnel),
     /// To one of several others.
     Group(Arc<Group>),
     /// Nowhere.
@@ -77,7 +87,7 @@ enum Way {
 pub enum Kind {
     /// It connects straight to the addresses of the destination, which has to be looked up.
     Direct,
-    /// It leaves the destination to another proxy.
+    /// It leaves the destination to another proxy, or to another machine.
     Proxy,
     /// It leaves them to another outbound, whose kind counts.
     Group,
@@ -96,6 +106,9 @@ pub struct Connected {
     pub noted: Option<Noted>,
     /// The outbound that it goes through, if that is one of a group which was asked for it.
     pub member: Option<Arc<Outbound>>,
+    /// Is ready once the way there is about to close, if that is something that others wait for:
+    /// whoever does not need the connection any longer should not hold on to it then.
+    pub leaving: Option<BoxFuture<'static, ()>>,
 }
 
 impl Outbound {
@@ -126,7 +139,7 @@ impl Outbound {
     pub fn kind(&self) -> Kind {
         match self.way {
             Way::Direct(_) => Kind::Direct,
-            Way::Proxy(_) => Kind::Proxy,
+            Way::Proxy(_) | Way::Tunnel(_) => Kind::Proxy,
             Way::Group(_) => Kind::Group,
             Way::Block => Kind::Block,
         }
@@ -136,6 +149,14 @@ impl Outbound {
     pub(crate) fn group(&self) -> Option<&Arc<Group>> {
         match &self.way {
             Way::Group(group) => Some(group),
+            _ => None,
+        }
+    }
+
+    /// Returns the tunnel that it leads through, if it does.
+    pub(crate) fn tunnel(&self) -> Option<&Tunnel> {
+        match &self.way {
+            Way::Tunnel(tunnel) => Some(tunnel),
             _ => None,
         }
     }
@@ -175,11 +196,16 @@ impl Outbound {
                     stream: stream.into(),
                     noted: None,
                     member: None,
+                    leaving: None,
                 });
             }
             Way::Proxy(server) => {
                 let trail = self.follow(trail)?;
                 server.connect(destination, &trail).await
+            }
+            Way::Tunnel(tunnel) => {
+                self.follow(trail)?;
+                tunnel.connect(destination).await
             }
             Way::Group(group) => group.connect(destination, addresses, trail).await,
             Way::Block => return Err(self.block()),
@@ -197,6 +223,7 @@ impl Outbound {
         match &self.way {
             Way::Direct(_) => true,
             Way::Proxy(server) => server.datagrams,
+            Way::Tunnel(tunnel) => tunnel.takes_datagrams(),
             Way::Group(group) => group.takes_datagrams(),
             Way::Block => false,
         }
@@ -226,14 +253,20 @@ impl Outbound {
         trail: &Trail,
         limit: Duration,
     ) -> Result<Exit, ConnectError> {
-        let server = match &self.way {
+        let opening: BoxFuture<'_, _> = match &self.way {
             Way::Direct(sources) => return Ok(Exit::straight(sources.clone())),
-            Way::Proxy(server) => server,
+            Way::Proxy(server) => {
+                let trail = self.follow(trail)?;
+                Box::pin(async move { server.open_datagrams(&trail).await })
+            }
+            Way::Tunnel(tunnel) => {
+                self.follow(trail)?;
+                Box::pin(tunnel.open_datagrams())
+            }
             Way::Group(_) => return Err(ConnectError::outbound("is a group").through(&self.name)),
             Way::Block => return Err(self.block()),
         };
-        let trail = self.follow(trail)?;
-        let opened = timeout(limit, server.open_datagrams(&trail)).await;
+        let opened = timeout(limit, opening).await;
         let opened = opened.unwrap_or_else(|_| {
             Err(ConnectError {
                 failure: Failure::TimedOut,
@@ -260,6 +293,8 @@ impl Outbound {
     pub(crate) fn passes_datagrams(&self) -> bool {
         match &self.way {
             Way::Group(group) => group.passes_datagrams(),
+            // Whoever has signed in says so.
+            Way::Tunnel(tunnel) => tunnel.passes_datagrams(),
             _ => {
                 let refused = *self.refused();
                 self.takes_datagrams()

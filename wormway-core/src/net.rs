@@ -34,6 +34,12 @@ impl IpNet {
         (self.address, last)
     }
 
+    /// Whether `address` is in the network. An IPv4 address counts as one however it is written.
+    pub fn contains(&self, address: IpAddr) -> bool {
+        let (first, last) = self.bounds();
+        (first..=last).contains(&address.to_canonical())
+    }
+
     /// Whether the network is a single address.
     fn is_address(&self) -> bool {
         self.prefix == bits(self.address)

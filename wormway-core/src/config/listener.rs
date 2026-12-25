@@ -19,8 +19,8 @@ use super::{
 pub struct Listener {
     /// Addresses to listen on, such as `["0.0.0.0:443"]`. IPv6 addresses take IPv6 connections
     /// only, as in Nginx: `["0.0.0.0:443", "[::]:443"]` serves both. Only those with protocol
-    /// `trojan` or `vless` can do without any, and without `tls` then: their clients come in over
-    /// WebSocket, through the routes that name the listener in `proxy`.
+    /// `trojan`, `vless` or `tunnel` can do without any, and without `tls` then: their clients come
+    /// in over WebSocket, through the routes that name the listener in `proxy`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listen: Vec<SocketAddr>,
     /// Protocol served on these addresses.
@@ -28,12 +28,12 @@ pub struct Listener {
     /// Where clients reach the listener, for the links and the subscriptions of the consumers, if
     /// that is somewhere else than in `listen`, as behind address translation, a relay or a CDN:
     /// `["proxy.example.com:8443"]`, or
-    /// `["proxy.example.com", { address = "relay.example.com:20443", name = "Relay" }]` for several,
-    /// of which clients get each. With `hysteria2`, more ports can follow, such as
+    /// `["proxy.example.com", { address = "relay.example.com:20443", name = "Relay" }]` for
+    /// several, of which clients get each. With `hysteria2`, more ports can follow, such as
     /// `"hy.example.com:443,20000-30000"`: clients change between them, for networks that slow down
     /// whoever stays on one, and a firewall has to pass all of them on to the listener. Only with
-    /// protocol `http` and the proxies. Default: the host that a subscription is asked for at, with
-    /// the port in `listen`.
+    /// protocol `http`, the proxies and `tunnel`. Default: the host that a subscription is asked
+    /// for at, with the port in `listen`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public: Vec<PublicAddress>,
     /// Networks of the proxies in front of Wormway, such as `["10.0.0.0/8"]` for the load balancers
@@ -56,12 +56,13 @@ pub struct Listener {
     /// The most connections open at once; more are closed right away. With protocol `udp`, the
     /// most flows, one for each address and port that sends; datagrams of more are dropped. With
     /// `shadowsocks`, the sessions of clients that send datagrams count as well. With `hysteria2`,
-    /// a client has one connection for everything.
+    /// a client has one connection for everything, and so does a machine with `tunnel`.
     /// Default: no limit, and 16384 with `udp`, where anyone can start flows from addresses that
     /// are not theirs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<NonZeroU32>,
-    /// TLS termination. Without it the listener serves plain TCP.
+    /// TLS termination. Without it the listener serves plain TCP. Not with protocol `tunnel`, which
+    /// encrypts with a certificate that it makes itself: nobody goes by that one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<ListenerTls>,
     /// HTTP settings, for protocol `http`.
@@ -119,6 +120,7 @@ impl Listener {
         match self.protocol {
             Protocol::Udp | Protocol::Hysteria2 => &[Transport::Udp],
             Protocol::Shadowsocks if self.proxies_datagrams() => &[Transport::Tcp, Transport::Udp],
+            Protocol::Tunnel => &[Transport::Tcp, Transport::Udp],
             _ => &[Transport::Tcp],
         }
     }
@@ -166,6 +168,10 @@ pub enum Protocol {
     /// `name:password`, or the password alone. Needs `tls`, and firewalls have to let UDP in.
     /// Whoever shows neither gets to the listener in `fallback`, over HTTP/3.
     Hysteria2,
+    /// Where machines connect that others cannot connect to, with a tunnel each: over QUIC, for
+    /// which firewalls have to let UDP in, or over TLS. They sign in with the name and the password
+    /// of an outbound with protocol `tunnel`, which leads to destinations near them from then on.
+    Tunnel,
 }
 
 impl Protocol {
@@ -180,7 +186,8 @@ impl Protocol {
             | Self::Shadowsocks
             | Self::Trojan
             | Self::Vless
-            | Self::Hysteria2 => false,
+            | Self::Hysteria2
+            | Self::Tunnel => false,
             Self::Tcp | Self::Tls | Self::Udp => true,
         }
     }
@@ -188,7 +195,7 @@ impl Protocol {
     /// Whether clients name their destinations themselves.
     pub fn is_proxy(self) -> bool {
         match self {
-            Self::Http | Self::Tcp | Self::Tls | Self::Udp => false,
+            Self::Http | Self::Tcp | Self::Tls | Self::Udp | Self::Tunnel => false,
             Self::Socks5
             | Self::HttpProxy
             | Self::Mixed
@@ -207,12 +214,12 @@ impl Protocol {
 
     /// Whether clients can come in over WebSocket, which routes hand over.
     pub fn over_websocket(self) -> bool {
-        matches!(self, Self::Trojan | Self::Vless)
+        matches!(self, Self::Trojan | Self::Vless | Self::Tunnel)
     }
 
-    /// Whether clients come in over QUIC.
+    /// Whether what comes in over UDP is QUIC.
     pub fn is_quic(self) -> bool {
-        self == Self::Hysteria2
+        matches!(self, Self::Hysteria2 | Self::Tunnel)
     }
 }
 
@@ -231,6 +238,7 @@ impl fmt::Display for Protocol {
             Self::Trojan => "trojan",
             Self::Vless => "vless",
             Self::Hysteria2 => "hysteria2",
+            Self::Tunnel => "tunnel",
         })
     }
 }

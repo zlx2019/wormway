@@ -14,6 +14,8 @@ pub(crate) struct Refusal {
     pub(crate) reply: Reply,
     /// What the client gets to know.
     pub(crate) reason: &'static str,
+    /// What went wrong on the way to the destination, if it got that far.
+    pub(crate) failure: Option<Failure>,
     /// What only the logs say.
     detail: Option<String>,
 }
@@ -47,6 +49,7 @@ impl Refusal {
             status,
             reply,
             reason,
+            failure: None,
             detail: None,
         }
     }
@@ -107,8 +110,11 @@ impl Refusal {
     }
 
     /// There was no time left to connect to the destination.
-    pub(crate) const fn timed_out() -> Self {
-        Self::new(504, Reply::HostUnreachable, "connecting timed out")
+    pub(crate) fn timed_out() -> Self {
+        Self {
+            failure: Some(Failure::TimedOut),
+            ..Self::new(504, Reply::HostUnreachable, "connecting timed out")
+        }
     }
 
     /// The server took too long to answer.
@@ -155,10 +161,15 @@ impl From<wormway_accounts::Refusal> for Refusal {
 impl From<ConnectError> for Refusal {
     /// Clients get to know what it is about their destination, and nothing about the way there.
     fn from(error: ConnectError) -> Self {
+        let failure = Some(error.failure);
+        // The logs need nothing else either.
+        let forbidden = |reason| Self {
+            failure,
+            ..Self::forbidden(reason)
+        };
         let (status, reply, reason) = match error.failure {
-            // The logs need nothing else either.
-            Failure::Blocked => return Self::forbidden("blocked by a rule"),
-            Failure::NotPublic => return Self::forbidden("the destination is not on the internet"),
+            Failure::Blocked => return forbidden("blocked by a rule"),
+            Failure::NotPublic => return forbidden("the destination is not on the internet"),
             Failure::NoSuchHost => (502, Reply::HostUnreachable, "no such host"),
             Failure::NotLookedUp => (
                 502,
@@ -174,6 +185,7 @@ impl From<ConnectError> for Refusal {
             Failure::Outbound | Failure::Other => (502, Reply::Failed, "connecting failed"),
         };
         Self {
+            failure,
             detail: Some(error.detail),
             ..Self::new(status, reply, reason)
         }
@@ -202,8 +214,8 @@ mod tests {
         ] {
             let detail = "10.0.0.53 is down".to_owned();
             let refusal = Refusal::from(ConnectError { failure, detail });
-            let told = (refusal.status, refusal.reply);
-            assert_eq!(told, (status, reply), "{failure:?}");
+            let told = (refusal.status, refusal.reply, refusal.failure);
+            assert_eq!(told, (status, reply, Some(failure)));
             assert!(!refusal.reason.contains("10.0.0.53"));
             assert_eq!(refusal.into_error(), "10.0.0.53 is down");
         }
@@ -213,8 +225,14 @@ mod tests {
         ] {
             let detail = "outbound \"block\": leads nowhere".to_owned();
             let refusal = Refusal::from(ConnectError { failure, detail });
-            assert_eq!(refusal, Refusal::forbidden(reason));
+            let expected = Refusal {
+                failure: Some(failure),
+                ..Refusal::forbidden(reason)
+            };
+            assert_eq!(refusal, expected);
         }
+        let late = Refusal::timed_out();
+        assert_eq!((late.status, late.failure), (504, Some(Failure::TimedOut)));
     }
 
     /// Wrong credentials look the same whatever is wrong with them; consumers that may not come

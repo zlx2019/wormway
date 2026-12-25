@@ -1248,14 +1248,14 @@
           "description": "How fast to send, and whether to look like QUIC, for protocol `hysteria2`."
         },
         "listen": {
-          "description": "Addresses to listen on, such as `[\"0.0.0.0:443\"]`. IPv6 addresses take IPv6 connections\nonly, as in Nginx: `[\"0.0.0.0:443\", \"[::]:443\"]` serves both. Only those with protocol\n`trojan` or `vless` can do without any, and without `tls` then: their clients come in over\nWebSocket, through the routes that name the listener in `proxy`.",
+          "description": "Addresses to listen on, such as `[\"0.0.0.0:443\"]`. IPv6 addresses take IPv6 connections\nonly, as in Nginx: `[\"0.0.0.0:443\", \"[::]:443\"]` serves both. Only those with protocol\n`trojan`, `vless` or `tunnel` can do without any, and without `tls` then: their clients come\nin over WebSocket, through the routes that name the listener in `proxy`.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "max_connections": {
-          "description": "The most connections open at once; more are closed right away. With protocol `udp`, the\nmost flows, one for each address and port that sends; datagrams of more are dropped. With\n`shadowsocks`, the sessions of clients that send datagrams count as well. With `hysteria2`,\na client has one connection for everything.\nDefault: no limit, and 16384 with `udp`, where anyone can start flows from addresses that\nare not theirs.",
+          "description": "The most connections open at once; more are closed right away. With protocol `udp`, the\nmost flows, one for each address and port that sends; datagrams of more are dropped. With\n`shadowsocks`, the sessions of clients that send datagrams count as well. With `hysteria2`,\na client has one connection for everything, and so does a machine with `tunnel`.\nDefault: no limit, and 16384 with `udp`, where anyone can start flows from addresses that\nare not theirs.",
           "format": "uint32",
           "minimum": 1,
           "type": [
@@ -1287,7 +1287,7 @@
           ]
         },
         "public": {
-          "description": "Where clients reach the listener, for the links and the subscriptions of the consumers, if\nthat is somewhere else than in `listen`, as behind address translation, a relay or a CDN:\n`[\"proxy.example.com:8443\"]`, or\n`[\"proxy.example.com\", { address = \"relay.example.com:20443\", name = \"Relay\" }]` for several,\nof which clients get each. With `hysteria2`, more ports can follow, such as\n`\"hy.example.com:443,20000-30000\"`: clients change between them, for networks that slow down\nwhoever stays on one, and a firewall has to pass all of them on to the listener. Only with\nprotocol `http` and the proxies. Default: the host that a subscription is asked for at, with\nthe port in `listen`.",
+          "description": "Where clients reach the listener, for the links and the subscriptions of the consumers, if\nthat is somewhere else than in `listen`, as behind address translation, a relay or a CDN:\n`[\"proxy.example.com:8443\"]`, or\n`[\"proxy.example.com\", { address = \"relay.example.com:20443\", name = \"Relay\" }]` for\nseveral, of which clients get each. With `hysteria2`, more ports can follow, such as\n`\"hy.example.com:443,20000-30000\"`: clients change between them, for networks that slow down\nwhoever stays on one, and a firewall has to pass all of them on to the listener. Only with\nprotocol `http`, the proxies and `tunnel`. Default: the host that a subscription is asked\nfor at, with the port in `listen`.",
           "items": {
             "$ref": "#/definitions/PublicAddress"
           },
@@ -1313,7 +1313,7 @@
               "type": "null"
             }
           ],
-          "description": "TLS termination. Without it the listener serves plain TCP."
+          "description": "TLS termination. Without it the listener serves plain TCP. Not with protocol `tunnel`, which\nencrypts with a certificate that it makes itself: nobody goes by that one."
         },
         "trusted_proxies": {
           "description": "Networks of the proxies in front of Wormway, such as `[\"10.0.0.0/8\"]` for the load balancers\nof a cloud or the addresses of a CDN: what they tell about the client, in `http` headers\nor with the PROXY protocol, is believed. Every other address is taken for the client\nitself, whatever it tells. Default: none.",
@@ -1498,7 +1498,7 @@
               "type": "null"
             }
           ],
-          "description": "The password for that: `{ env = \"NAME\" }` or `{ file = \"path\" }` refer to it, and `\"text\"`\nis the password itself. The other protocols need it without a name: for `\"vless\"`, it is\nthe UUID of the client, or a text that stands for one, and with the methods of\n`\"shadowsocks\"` that start with `2022`, it is the key of the server, a colon, and that of\nthe client if each has its own. Some servers of `\"hysteria2\"` want a name, a colon and the\npassword there."
+          "description": "The password for that: `{ env = \"NAME\" }` or `{ file = \"path\" }` refer to it, and `\"text\"`\nis the password itself. The other protocols need it without a name: for `\"vless\"`, it is the\nUUID of the client, or a text that stands for one, and with the methods of `\"shadowsocks\"`\nthat start with `2022`, it is the key of the server, a colon, and that of the client if each\nhas its own. Some servers of `\"hysteria2\"` want a name, a colon and the password there. For\n`\"tunnel\"`, it is what the machine signs in with, next to the name of the outbound, and has\n16 bytes or more."
         },
         "pipelining": {
           "description": "Send the credentials and the request along with the first message, for `\"socks5\"`, rather\nthan wait for each answer: that saves two round trips on the way to a proxy that is far\naway. A few simple proxies cannot take it. Default: `false`.",
@@ -1513,7 +1513,7 @@
               "$ref": "#/definitions/OutboundProtocol"
             }
           ],
-          "description": "How connections get out: `\"socks5\"`, `\"http_proxy\"`, `\"shadowsocks\"`, `\"trojan\"`, `\"vless\"` or\n`\"hysteria2\"` for another proxy that speaks it, `\"direct\"` for straight to their\ndestination, from the addresses in `bind`, or `\"group\"` for one of the outbounds in `group`."
+          "description": "How connections get out: `\"socks5\"`, `\"http_proxy\"`, `\"shadowsocks\"`, `\"trojan\"`, `\"vless\"`\nor `\"hysteria2\"` for another proxy that speaks it, `\"tunnel\"` for a machine that has\nconnected to this one, `\"direct\"` for straight to their destination, from the addresses in\n`bind`, or `\"group\"` for one of the outbounds in `group`."
         },
         "tls": {
           "anyOf": [
@@ -1597,7 +1597,7 @@
           ]
         },
         "url": {
-          "description": "What is fetched through every member to find out which of them work, and how long they take:\nan address with `http://` or `https://`, which has to answer with a status from 200 to 399.\nDefault: `\"https://www.gstatic.com/generate_204\"`.",
+          "description": "What is fetched through every member to find out which of them work, and how long they take:\nan address with `http://` or `https://`, which has to answer with a status from 200 to 399.\nDefault: `\"https://www.gstatic.com/generate_204\"`, but nothing for members with protocol\n`tunnel`, which work for as long as a machine is there.",
           "type": [
             "string",
             "null"
@@ -1645,6 +1645,11 @@
         {
           "const": "hysteria2",
           "description": "Through a Hysteria 2 server, over QUIC: one connection carries everything.",
+          "type": "string"
+        },
+        {
+          "const": "tunnel",
+          "description": "Through a machine that has connected to a listener with protocol `tunnel` and signed in with\nthe name of this outbound: it gets to destinations near it, as far as it allows that.",
           "type": "string"
         },
         {
@@ -1768,6 +1773,11 @@
         {
           "const": "hysteria2",
           "description": "A Hysteria 2 server: over QUIC, which carries all connections and datagrams of a client in\none, and gets through at the speed that the client asks for where others slow down because\ntoo much is lost on the way. Clients show the name and the password of a consumer as\n`name:password`, or the password alone. Needs `tls`, and firewalls have to let UDP in.\nWhoever shows neither gets to the listener in `fallback`, over HTTP/3.",
+          "type": "string"
+        },
+        {
+          "const": "tunnel",
+          "description": "Where machines connect that others cannot connect to, with a tunnel each: over QUIC, for\nwhich firewalls have to let UDP in, or over TLS. They sign in with the name and the password\nof an outbound with protocol `tunnel`, which leads to destinations near them from then on.",
           "type": "string"
         }
       ]
@@ -2183,7 +2193,7 @@
           "type": "integer"
         },
         "proxy": {
-          "description": "The listener with protocol `trojan` or `vless` whose clients come in here over WebSocket,\nsuch as `\"chat\"`: next to a website at the same address, or through a CDN. It decides who\nthey are and where they may go, and counts and logs what they do. It takes a path that\nnobody else knows, such as `paths = [\"/chat-7f3a\"]`: requests that ask for no WebSocket get\n404 there.",
+          "description": "The listener with protocol `trojan`, `vless` or `tunnel` whose clients come in here over\nWebSocket, such as `\"chat\"`: next to a website at the same address, or through a CDN. It\ndecides who they are and where they may go, and counts and logs what they do. It takes a\npath that nobody else knows, such as `paths = [\"/chat-7f3a\"]`: requests that ask for no\nWebSocket get 404 there.",
           "pattern": "^[a-z0-9_-]{1,64}$",
           "type": [
             "string",
@@ -2892,6 +2902,112 @@
         }
       ]
     },
+    "Tunnel": {
+      "additionalProperties": false,
+      "description": "A tunnel to another Wormway, for a machine that others cannot connect to, such as one behind\naddress translation. This one connects there and stays connected, and the other one gets to\ndestinations near this one that way, through an outbound with protocol `tunnel`: its upstreams\nand its rules name that one like any other. What comes in goes straight to its destination,\nwhatever the rules of this Wormway say.",
+      "properties": {
+        "address": {
+          "description": "Where a listener with protocol `tunnel` of the other Wormway is, such as\n`\"example.com:7443\"`, or the web server in front of it with `websocket`.",
+          "type": "string"
+        },
+        "allow": {
+          "description": "Where the other side gets to, and nowhere else: `[\"192.168.1.10:5000\", \"nas.lan:80,443\",\n\"*.home.lan\", \"10.0.0.0/24\", \"127.0.0.1:3000-3999\"]`. Without ports, any port will do. A\nname stands for all of its addresses, and the network of an address for names that lead\nthere.",
+          "items": {
+            "pattern": "^[^\\s]+$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "The name of the outbound there that leads here. Several machines can have the same one: the\nother Wormway gets to its destinations through any of them.",
+          "pattern": "^[a-z0-9_-]{1,64}$",
+          "type": "string"
+        },
+        "outbound": {
+          "description": "The outbound to connect through, such as the proxy of a company. Default: `\"direct\"`.",
+          "pattern": "^[a-z0-9_-]{1,64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "password": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Secret"
+            }
+          ],
+          "description": "The password of that outbound: `{ file = \"path\" }` and `{ env = \"NAME\" }` refer to it, and\n`\"text\"` is the password itself. Both sides show that they know it, in a way that nobody in\nbetween can make use of, so it does not matter which certificate the other side has."
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UpstreamTls"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The TLS with that web server, only with `websocket`. Default: its certificate has to come\nfrom an authority that the system trusts."
+        },
+        "transport": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TunnelTransport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How to get to the other side. Default: `\"auto\"`."
+        },
+        "udp": {
+          "description": "Pass on datagrams as well. Default: `true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "websocket": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WebSocketClient"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Connect over WebSocket, where a web server or a CDN is in front of the other Wormway, such\nas with `{ path = \"/tunnel\" }`: a route there names the listener in `proxy`. What goes over\nit is encrypted for the other Wormway alone."
+        }
+      },
+      "required": [
+        "address",
+        "name",
+        "password",
+        "allow"
+      ],
+      "type": "object"
+    },
+    "TunnelTransport": {
+      "description": "How a [`Tunnel`] gets to the other side.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Over QUIC, and over TLS if that does not get through.",
+          "type": "string"
+        },
+        {
+          "const": "quic",
+          "description": "Over QUIC, which goes over UDP. It stays fast where much gets lost on the way.",
+          "type": "string"
+        },
+        {
+          "const": "tcp",
+          "description": "Over TLS, which goes over TCP. It takes less of the processor where nothing gets lost.",
+          "type": "string"
+        }
+      ]
+    },
     "UnknownSni": {
       "description": "Handling of a TLS handshake for a host name that no certificate of the listener covers.",
       "oneOf": [
@@ -3136,7 +3252,7 @@
     },
     "WebSocketClient": {
       "additionalProperties": false,
-      "description": "How an outbound with protocol `trojan` or `vless` asks for its server over WebSocket, which web\nservers and CDNs let through, such as `{ path = \"/chat\" }`. Everything goes inside of TLS with\nthe web server.",
+      "description": "How a tunnel, or an outbound with protocol `trojan` or `vless`, asks for its server over\nWebSocket, which web servers and CDNs let through, such as `{ path = \"/chat\" }`. Everything goes\ninside of TLS with the web server.",
       "properties": {
         "early_data": {
           "description": "Send the first bytes along with the request, up to this many, such as `\"2KiB\"`: that saves a\nround trip. Only for servers that know about it, as Wormway does, and Xray; at others, the\nfirst bytes would be lost. Default: none.",
@@ -3341,6 +3457,17 @@
         "data_dir": "data"
       },
       "description": "Where Wormway keeps its database and runtime state. Static: a restart applies changes."
+    },
+    "tunnels": {
+      "additionalProperties": false,
+      "default": {},
+      "description": "Tunnels by name: connections to other Wormways that get to destinations near this one that\nway. Dynamic: read from this file only when `config.source` is `\"file\"`.",
+      "patternProperties": {
+        "^[a-z0-9_-]{1,64}$": {
+          "$ref": "#/definitions/Tunnel"
+        }
+      },
+      "type": "object"
     },
     "upstreams": {
       "additionalProperties": false,

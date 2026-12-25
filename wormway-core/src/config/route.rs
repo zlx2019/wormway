@@ -78,11 +78,11 @@ pub struct Route {
     /// `{ title = "My proxies" }`. It takes a path to itself, such as `paths = ["/sub/"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<Subscription>,
-    /// The listener with protocol `trojan` or `vless` whose clients come in here over WebSocket,
-    /// such as `"chat"`: next to a website at the same address, or through a CDN. It decides who
-    /// they are and where they may go, and counts and logs what they do. It takes a path that
-    /// nobody else knows, such as `paths = ["/chat-7f3a"]`: requests that ask for no WebSocket get
-    /// 404 there.
+    /// The listener with protocol `trojan`, `vless` or `tunnel` whose clients come in here over
+    /// WebSocket, such as `"chat"`: next to a website at the same address, or through a CDN. It
+    /// decides who they are and where they may go, and counts and logs what they do. It takes a
+    /// path that nobody else knows, such as `paths = ["/chat-7f3a"]`: requests that ask for no
+    /// WebSocket get 404 there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<Name>,
     /// Changes to the path of the requests sent to the upstream, or of the files looked up.

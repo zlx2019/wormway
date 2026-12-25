@@ -25,6 +25,7 @@ use crate::refusal::Refusal;
 use crate::service::ProxyService;
 
 pub(crate) use self::hidden::{Hidden, Salamanders};
+pub(crate) use self::sessions::Open;
 
 /// What the logs call it.
 const PROTOCOL: &str = "Hysteria2";

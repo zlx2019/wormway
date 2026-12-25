@@ -15,9 +15,14 @@ use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use wormway_accounts::{Account, Accounts, Counter};
-use wormway_core::config::{Listener, Name, PortRange, Protocol, Transport};
+use wormway_core::config::{
+    Allowed, Listener, Name, PortRange, Protocol, ProxySettings, Transport,
+    Tunnel as TunnelSettings,
+};
 use wormway_dns::Resolver;
-use wormway_outbound::{Addresses, Destination, Kind, Outbound, Trails};
+use wormway_outbound::{
+    Addresses, ConnectError, Destination, Failure, Host, Kind, Outbound, Trails,
+};
 use wormway_protocols::shadowsocks::Replays;
 use wormway_runtime::{
     AccessLog, BoxError, BoxFuture, Connection, Connections, DatagramClient, Handover, Newcomer,
@@ -39,6 +44,8 @@ use crate::{disguise, http, hysteria2, shadowsocks, socks5};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a client may take until it shows which protocol it speaks.
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long something may be silent that only its two sides end. Clocks can still count that far.
+pub(crate) const FOREVER: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 /// The first byte of SOCKS5, which no HTTP method starts with.
 const SOCKS5: u8 = 5;
 /// The application protocols that TLS clients can choose from.
@@ -110,17 +117,43 @@ impl ServiceFactory for ProxyListeners {
             udp_turn: AtomicU16::new(0),
             fallback: listener.fallback.clone(),
             hysteria2: hysteria2.transpose()?,
+            confines: None,
             strangers: self.0.accounts.strangers(name),
             metrics: ListenerMetrics::new(name.clone()),
         }))
     }
 }
 
-/// Serves the clients of one listener.
+/// Where everything goes that comes in over a tunnel, in place of what the configuration says about
+/// the proxies.
+struct Confines {
+    /// No rules, so that it goes straight to its destination.
+    rules: Arc<Rules>,
+    /// The destinations that there are.
+    allowed: Box<[Allowed]>,
+}
+
+impl Confines {
+    /// Whether the name of `destination` is enough to get there, whatever its addresses are.
+    fn admit_name(&self, destination: &Destination) -> bool {
+        let Host::Name(name) = &destination.host else {
+            return false;
+        };
+        let mut allowed = self.allowed.iter();
+        allowed.any(|allowed| allowed.has_name(name.as_str(), destination.port))
+    }
+
+    /// Whether whatever is at `ip` may be reached at `port`.
+    fn admit_ip(&self, ip: IpAddr, port: u16) -> bool {
+        self.allowed.iter().any(|allowed| allowed.has_ip(ip, port))
+    }
+}
+
+/// Serves the clients of one listener, or the other side of a tunnel.
 pub(crate) struct ProxyService {
     /// What it shares with the others.
     pub(crate) shared: Arc<Shared>,
-    /// Its name.
+    /// Its name, or that of the tunnel.
     pub(crate) listener: Name,
     /// What its clients speak.
     pub(crate) protocol: Protocol,
@@ -149,6 +182,8 @@ pub(crate) struct ProxyService {
     pub(crate) fallback: Option<Name>,
     /// What it needs to speak Hysteria 2.
     pub(crate) hysteria2: Option<hysteria2::Settings>,
+    /// Where everything goes, if it comes in over a tunnel.
+    confines: Option<Confines>,
     /// Counts what goes through for clients that do not sign in.
     pub(crate) strangers: Counter,
     /// Its metrics.
@@ -208,7 +243,7 @@ impl Service for ProxyService {
 
 /// Runs what comes of `opening` the connection of a client, if anything does, until it is done. The
 /// steps up to a tunnel are boxed, so that it does not hold on to what only they need.
-async fn run(opening: Pin<Box<impl Future<Output = Option<Opened>>>>) {
+pub(crate) async fn run(opening: Pin<Box<impl Future<Output = Option<Opened>>>>) {
     match opening.await {
         Some(Opened::Tunnel(tunnel)) => tunnel.run().await,
         Some(Opened::Association(association)) => Box::pin(association.run()).await,
@@ -240,6 +275,40 @@ enum Spoken {
 }
 
 impl ProxyService {
+    /// Serves the other side of the `tunnel` called `name`, with what it has in common with the
+    /// `shared` listeners. Everything goes through `direct`, as far as the tunnel allows it.
+    pub(crate) fn for_tunnel(
+        shared: Arc<Shared>,
+        name: &Name,
+        tunnel: &TunnelSettings,
+        direct: Arc<Outbound>,
+    ) -> Self {
+        Self {
+            listener: name.clone(),
+            protocol: Protocol::Tunnel,
+            tls: None,
+            auth: false,
+            consumers: None,
+            private_networks: true,
+            connect_timeout: ProxySettings::default().connect_timeout().get(),
+            // The other side knows better when something is over.
+            idle_timeout: FOREVER,
+            udp: tunnel.udp(),
+            udp_ports: None,
+            udp_address: None,
+            udp_turn: AtomicU16::new(0),
+            fallback: None,
+            hysteria2: None,
+            confines: Some(Confines {
+                rules: Arc::new(Rules::none(direct)),
+                allowed: tunnel.allow.clone().into(),
+            }),
+            strangers: shared.accounts.strangers(name),
+            metrics: ListenerMetrics::new(name.clone()),
+            shared,
+        }
+    }
+
     /// Serves a client until it is done, or until its connection is something else than one that
     /// asks for things, which is returned.
     async fn open(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> Option<Opened> {
@@ -419,7 +488,7 @@ impl ProxyService {
         passage: &mut Passage,
     ) -> Result<Stream, Refusal> {
         let rules = self.rules()?;
-        let guard = self.guard(&rules, destination.port, Transport::Tcp);
+        let guard = self.guard(&rules, destination, Transport::Tcp);
         let addresses = Addresses::new(&self.shared.resolver, &destination.host);
         let addresses = addresses.guarded(&guard);
         let asked = passage.asks(&self.listener, destination);
@@ -431,7 +500,8 @@ impl ProxyService {
             _ => Transport::Tcp,
         };
         let trail = passage.client.trail(&self.shared.trails, transport);
-        let connected = outbound.connect(destination, &addresses, &trail).await?;
+        let connected = outbound.connect(destination, &addresses, &trail).await;
+        let connected = connected.map_err(|error| self.refuse(error))?;
         if connected.member.is_some() {
             passage.outbound = connected.member;
         }
@@ -459,31 +529,49 @@ impl ProxyService {
         Ok((SocketAddr::new(told, port), socket, datagrams))
     }
 
+    /// Returns what a client gets to know of `error`, and what the logs do.
+    fn refuse(&self, error: ConnectError) -> Refusal {
+        let is_outside = error.failure == Failure::NotPublic && self.confines.is_some();
+        let mut refusal = Refusal::from(error);
+        if is_outside {
+            refusal.reason = "the tunnel does not allow the destination";
+        }
+        refusal
+    }
+
     /// Returns the rules in effect.
     pub(crate) fn rules(&self) -> Result<Arc<Rules>, Refusal> {
+        if let Some(confines) = &self.confines {
+            return Ok(confines.rules.clone());
+        }
         let rules = self.shared.rules.load_full();
         rules.ok_or_else(|| Refusal::no_answer("no rules yet".to_owned()))
     }
 
-    /// Returns what tells the addresses that clients may get to from others, for what goes to `port`
-    /// over `transport`. The ports of Wormway itself are those in `rules`.
+    /// Returns what tells the addresses that clients may get to from others, for what goes to
+    /// `destination` over `transport`. The ports of Wormway itself are those in `rules`.
     fn guard<'a>(
         &'a self,
         rules: &'a Rules,
-        port: u16,
+        destination: &Destination,
         transport: Transport,
     ) -> impl Fn(IpAddr) -> bool + 'a {
-        let own_ports = rules.own_ports(transport);
-        move |ip| self.private_networks || self.shared.guard.admits(ip, port, own_ports)
+        let (port, own_ports) = (destination.port, rules.own_ports(transport));
+        let confines = self.confines.as_ref();
+        let confines = confines.map(|confines| (confines, confines.admit_name(destination)));
+        move |ip| match confines {
+            Some((confines, is_known)) => is_known || confines.admit_ip(ip, port),
+            None => self.private_networks || self.shared.guard.admits(ip, port, own_ports),
+        }
     }
 
     /// Finds out where the datagrams go that `asked` describes, by `rules`, and at which addresses
     /// their destination is. If there are several outbounds to choose from, it is none with an ID
     /// in `tried`.
     pub(crate) async fn find(&self, rules: &Rules, asked: &Asked<'_>, tried: &[u64]) -> Found {
-        let Destination { host, port } = asked.destination;
-        let guard = self.guard(rules, *port, asked.transport);
-        let addresses = Addresses::new(&self.shared.resolver, host).guarded(&guard);
+        let guard = self.guard(rules, asked.destination, asked.transport);
+        let addresses = Addresses::new(&self.shared.resolver, &asked.destination.host);
+        let addresses = addresses.guarded(&guard);
         let (decided, rule) = rules.decide(asked, &addresses).await;
         let chosen = decided.choose(asked.destination, tried);
         let outbound = chosen.unwrap_or_else(|| decided.clone());
@@ -494,7 +582,10 @@ impl ProxyService {
             }
             // What is there, and who may get to it, is up to the other proxy.
             Kind::Proxy => Ok(Vec::new()),
-            Kind::Direct => addresses.open().await.map_err(Refusal::from),
+            Kind::Direct => {
+                let open = addresses.open().await;
+                open.map_err(|error| self.refuse(error))
+            }
             Kind::Group => Err(Refusal::no_answer("no outbound is left to try".to_owned())),
         };
         Found {

@@ -213,6 +213,7 @@ impl Server {
             peer,
             noted: Some(noted),
             member: None,
+            leaving: None,
         })
     }
 

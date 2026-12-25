@@ -19,13 +19,14 @@ use wormway_core::config::Transport;
 use wormway_protocols::hysteria2::{HOST, PATH, SIGNED_IN, SignIn, Welcome};
 use wormway_quic::{Salamander, Socket, Speed, Stream};
 use wormway_runtime::open_datagrams;
+use wormway_tunnel::Marks;
 
 use super::Outcome;
-use super::session::Inboxes;
 use crate::datagrams;
 use crate::dial::race;
 use crate::error::ConnectError;
 use crate::server::Server;
+use crate::shared::{Inboxes, Session};
 use crate::trail::{Noted, Trail};
 
 /// How long it may take to connect and to sign in.
@@ -103,14 +104,7 @@ struct Users {
 }
 
 /// Something that uses a link, which stays for that long.
-pub(super) struct User(Arc<Link>);
-
-impl User {
-    /// Returns the link.
-    pub(super) fn link(&self) -> &Link {
-        &self.0
-    }
-}
+struct User(Arc<Link>);
 
 impl Drop for User {
     /// Leaves the link.
@@ -130,16 +124,6 @@ impl Link {
         self.peer
     }
 
-    /// Returns the connection.
-    pub(super) fn connection(&self) -> &Connection {
-        &self.connection
-    }
-
-    /// Returns where the datagrams of its sessions come in.
-    pub(super) fn inboxes(&self) -> &Arc<Inboxes> {
-        &self.inboxes
-    }
-
     /// Whether the server takes datagrams.
     pub(super) fn takes_datagrams(&self) -> bool {
         self.datagrams
@@ -151,7 +135,7 @@ impl Link {
     }
 
     /// Lets somebody use it, unless it takes nobody any longer.
-    pub(super) fn join(self: &Arc<Self>) -> Option<User> {
+    fn join(self: &Arc<Self>) -> Option<User> {
         let mut users = lock(&self.users);
         if !users.takes_more {
             return None;
@@ -190,6 +174,21 @@ impl Link {
             self.retire();
         }
         opened
+    }
+
+    /// Opens a session for the datagrams of one client, unless there has to be another link for
+    /// that. The server forgets it once nothing has come for a while.
+    pub(super) fn open_datagrams(self: &Arc<Self>) -> Option<Session> {
+        let user = self.join()?;
+        let place = self.inboxes.open();
+        Some(Session::new(
+            self.connection.clone(),
+            self.peer,
+            place,
+            async move {
+                user.0.connection.closed().await;
+            },
+        ))
     }
 
     /// Returns whether the server is there, for all that anybody knows once it was asked for
@@ -445,15 +444,9 @@ impl Keeper {
 /// What a link shows of itself: whether it is of use to anybody, and whether the server is still
 /// there.
 struct Signs {
-    /// When somebody last looked.
-    looked: Instant,
-    /// How many packets had come in by then.
-    heard: u64,
-    /// How many things had been sent that want an answer when the last packet had come in.
-    asked: u64,
-    /// Since when there are more of them, if there are.
-    waits: Option<Instant>,
-    /// How many of them were for destinations.
+    /// What the server shows.
+    server: wormway_tunnel::Signs,
+    /// How many things had been sent for destinations by the last look.
     carried: u64,
     /// When there were last some, or somebody who may have some.
     busy: Instant,
@@ -463,10 +456,7 @@ impl Signs {
     /// Those of a link that is new `now`.
     fn new(now: Instant) -> Self {
         Self {
-            looked: now,
-            heard: 0,
-            asked: 0,
-            waits: None,
+            server: wormway_tunnel::Signs::new(now),
             carried: 0,
             busy: now,
         }
@@ -477,7 +467,7 @@ impl Signs {
     /// which is a short one if it `is_last`, since nobody else can get it then.
     fn end(&mut self, link: &Link, is_last: bool) -> Option<&'static str> {
         let (now, stats) = (Instant::now(), link.connection.stats());
-        let silence = self.silence(now, &stats);
+        let silence = self.server.silence(now, Marks::from(&stats));
         if silence >= SILENCE.max(4 * stats.path.rtt) {
             link.retire();
         }
@@ -493,27 +483,11 @@ impl Signs {
         (unused >= most && link.retire_unused()).then_some("nobody needs it")
     }
 
-    /// Returns how long something has waited for a sign of the server, `now` that `stats` say what has
-    /// gone over the link.
-    fn silence(&mut self, now: Instant, stats: &ConnectionStats) -> Duration {
-        let (heard, sent) = (stats.udp_rx.datagrams, &stats.frame_tx);
-        // Whatever gets lost, one of the first two asks for an answer again and again.
-        let asked = sent.ping + sent.immediate_ack + sent.stream + sent.datagram;
-        if heard != self.heard {
-            (self.heard, self.asked, self.waits) = (heard, asked, None);
-        } else if asked != self.asked {
-            // Nobody knows when exactly.
-            self.waits.get_or_insert(self.looked);
-        }
-        self.looked = now;
-        self.waits.map_or(Duration::ZERO, |since| now - since)
-    }
-
     /// Whether the server cannot know the link any longer, `now` that it answers on another one since
     /// `replaced`: if this one had only waited for the way there to work again, it would have heard
     /// something by now, as it asks again after twice as long each time.
     fn is_forgotten(&self, now: Instant, replaced: Option<Instant>) -> bool {
-        let (Some(waits), Some(replaced)) = (self.waits, replaced) else {
+        let (Some(waits), Some(replaced)) = (self.server.waits(), replaced) else {
             return false;
         };
         waits < replaced && now - replaced >= replaced - waits + SILENCE
@@ -532,8 +506,6 @@ impl Signs {
 
 #[cfg(test)]
 mod tests {
-    use quinn::FrameStats;
-
     use super::*;
 
     /// Both sides have a say in how fast things leave, and if one does not know, that is found out.
@@ -551,39 +523,6 @@ mod tests {
         }
     }
 
-    /// A server is silent if something waits for its answer, not if there was nothing to say.
-    #[test]
-    fn notices_silence() {
-        let began = Instant::now();
-        let at = |seconds| began + Duration::from_secs(seconds);
-        let (mut signs, mut stats) = (Signs::new(began), ConnectionStats::default());
-        let seconds = Duration::from_secs;
-        stats.udp_rx.datagrams = 5;
-        stats.frame_tx.stream = 5;
-        for time in 0..60 {
-            assert_eq!(signs.silence(at(time), &stats), seconds(0), "{time}");
-        }
-        for (time, expected) in [(60, 1), (62, 3), (90, 31)] {
-            stats.frame_tx.immediate_ack += 1;
-            assert_eq!(signs.silence(at(time), &stats), seconds(expected), "{time}");
-        }
-        stats.udp_rx.datagrams += 1;
-        assert_eq!(signs.silence(at(91), &stats), seconds(0));
-        assert_eq!(signs.silence(at(99), &stats), seconds(0));
-        let asks: [fn(&mut FrameStats); 3] = [
-            |sent| sent.datagram += 1,
-            |sent| sent.stream += 1,
-            |sent| sent.ping += 1,
-        ];
-        for ask in asks {
-            ask(&mut stats.frame_tx);
-            assert_eq!(signs.silence(at(100), &stats), seconds(1));
-            assert_eq!(signs.silence(at(103), &stats), seconds(4));
-            stats.udp_rx.datagrams += 1;
-            assert_eq!(signs.silence(at(99), &stats), seconds(0));
-        }
-    }
-
     /// A link that has been silent since before there was another one is given as much time after that
     /// to hear something, and a little more. If it was not silent then, nobody can tell.
     #[test]
@@ -592,7 +531,9 @@ mod tests {
         let at = |seconds| began + Duration::from_secs(seconds);
         let mut signs = Signs::new(began);
         assert!(!signs.is_forgotten(at(60), Some(at(1))));
-        signs.waits = Some(at(10));
+        // The server has not answered since then.
+        signs.server.silence(at(10), Marks::default());
+        signs.server.silence(at(11), Marks { heard: 0, asked: 1 });
         assert!(!signs.is_forgotten(at(60), None));
         assert!(!signs.is_forgotten(at(60), Some(at(9))));
         for (time, expected) in [(14, false), (20, false), (21, true)] {

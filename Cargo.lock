@@ -5138,6 +5138,7 @@ dependencies = [
  "arc-swap",
  "base64 0.22.1",
  "bytes",
+ "getrandom 0.4.4",
  "h3",
  "h3-quinn",
  "http",
@@ -5156,6 +5157,7 @@ dependencies = [
  "wormway-runtime",
  "wormway-testing",
  "wormway-tls",
+ "wormway-tunnel",
 ]
 
 [[package]]
@@ -5184,6 +5186,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "bytes",
+ "getrandom 0.4.4",
  "h3",
  "h3-quinn",
  "http",
@@ -5211,6 +5214,7 @@ dependencies = [
  "wormway-runtime",
  "wormway-testing",
  "wormway-tls",
+ "wormway-tunnel",
 ]
 
 [[package]]

@@ -104,8 +104,10 @@ pub(super) fn check_without_address(name: &Name, listener: &Listener, issues: &m
         issues.push(Issue::new(at("listen"), "must list at least one address"));
         return;
     }
+    // Tunnels have no such setting in any case, which is reported elsewhere.
+    let has_tls = listener.tls.is_some() && listener.protocol != Protocol::Tunnel;
     for (field, set) in [
-        ("tls", listener.tls.is_some()),
+        ("tls", has_tls),
         ("fallback", listener.fallback.is_some()),
         ("trusted_proxies", !listener.trusted_proxies.is_empty()),
         ("proxy_protocol", listener.proxy_protocol.is_some()),
@@ -117,8 +119,8 @@ pub(super) fn check_without_address(name: &Name, listener: &Listener, issues: &m
     }
 }
 
-/// Route `name` leads to a proxy that can take connections over WebSocket, and limits nothing that
-/// the proxy decides.
+/// Route `name` leads to a listener that can take connections over WebSocket, and limits nothing
+/// that is decided there.
 pub(super) fn check_route(config: &Config, name: &Name, route: &Route, issues: &mut Vec<Issue>) {
     let Some(proxy) = &route.proxy else {
         return;
@@ -127,7 +129,7 @@ pub(super) fn check_route(config: &Config, name: &Name, route: &Route, issues: &
     let problem = match config.listeners.get(proxy) {
         None => Some(format!("unknown listener \"{proxy}\"")),
         Some(known) if !known.protocol.over_websocket() => Some(format!(
-            "listener \"{proxy}\" has protocol \"{}\", not \"trojan\" or \"vless\"",
+            "listener \"{proxy}\" has protocol \"{}\", not \"trojan\", \"vless\" or \"tunnel\"",
             known.protocol
         )),
         Some(_) => None,

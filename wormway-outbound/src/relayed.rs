@@ -17,7 +17,7 @@ use wormway_runtime::{Stream, connect_datagrams, send_datagram};
 
 use crate::datagrams::{Received, open};
 use crate::dial::Sources;
-use crate::hysteria2;
+use crate::shared;
 
 thread_local! {
     /// What the sessions of this thread seal datagrams into.
@@ -32,8 +32,8 @@ pub(crate) enum Relayed {
     Sealed(Box<Session>),
     /// Over a connection of their own, with the others.
     Connection(Carried),
-    /// In those of a connection for everything, with Hysteria 2.
-    Shared(Box<hysteria2::Session>),
+    /// In those of a connection for everything, with Hysteria 2 and through tunnels.
+    Shared(Box<shared::Session>),
 }
 
 impl Relayed {

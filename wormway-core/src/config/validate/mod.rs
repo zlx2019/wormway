@@ -4,6 +4,7 @@ mod outbounds;
 mod passed_on;
 mod proxies;
 mod shares;
+mod tunnels;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -13,7 +14,7 @@ use super::upstream::is_host_name;
 use super::{
     AccessLogFormat, AcmeChallenge, ApiKeyHash, Balance, Config, ConfigSource, Duration, Files,
     HashKey, HeaderName, HeaderRules, HealthCheckKind, Issue, LimitKey, Name, PathPattern,
-    Placeholder, Redirect, Rewrite, Route, Rule, Secret, Target, TargetAddress, Template,
+    Placeholder, Protocol, Redirect, Rewrite, Route, Rule, Secret, Target, TargetAddress, Template,
     TextRegex, Transport, Upstream, UpstreamProtocol, UpstreamTls, ValueCondition,
 };
 use crate::routing::{is_hidden, normalize_path};
@@ -43,6 +44,7 @@ pub(super) fn errors(config: &Config) -> Vec<Issue> {
     check_routes(config, &mut issues);
     check_upstreams(config, &mut issues);
     outbounds::check_outbounds(config, &mut issues);
+    tunnels::check_tunnels(config, &mut issues);
     check_acme(config, &mut issues);
     check_certificates(config, &mut issues);
     check_consumers(config, &mut issues);
@@ -90,6 +92,7 @@ pub(super) fn warnings(config: &Config) -> Vec<Issue> {
         ("consumers", config.consumers.is_empty()),
         ("jwt", config.jwt.is_empty()),
         ("rules", config.rules.is_empty()),
+        ("tunnels", config.tunnels.is_empty()),
     ];
     tables
         .into_iter()
@@ -287,6 +290,7 @@ fn check_listeners(config: &Config, issues: &mut Vec<Issue>) {
         passed_on::check_listener(name, listener, issues);
         proxies::check_listener(config, name, listener, issues);
         shares::check_listener(name, listener, issues);
+        tunnels::check_listener(name, listener, issues);
         let Some(tls) = &listener.tls else { continue };
         if listener.http.h2c() {
             issues.push(Issue::new(
@@ -355,6 +359,9 @@ fn check_routes(config: &Config, issues: &mut Vec<Issue>) {
                     format!(
                         "listener \"{listener}\" is a proxy, which goes by rules, not by routes"
                     )
+                }
+                Some(known) if known.protocol == Protocol::Tunnel => {
+                    format!("listener \"{listener}\" is for tunnels, which take no routes")
                 }
                 Some(_) => continue,
             };

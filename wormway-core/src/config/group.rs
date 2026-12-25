@@ -21,7 +21,8 @@ pub struct OutboundGroup {
     pub pick: Option<GroupPick>,
     /// What is fetched through every member to find out which of them work, and how long they take:
     /// an address with `http://` or `https://`, which has to answer with a status from 200 to 399.
-    /// Default: `"https://www.gstatic.com/generate_204"`.
+    /// Default: `"https://www.gstatic.com/generate_204"`, but nothing for members with protocol
+    /// `tunnel`, which work for as long as a machine is there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub url: Option<CheckUrl>,

@@ -13,7 +13,7 @@
 //! open; all of them write what they did to the [`AccessLog`]. On UDP listeners, what belongs
 //! together is a [`Flow`] of datagrams, and on those for QUIC, a client that wants to connect is a
 //! [`Newcomer`]. A connection that turns out to be for another listener goes there through a
-//! [`Handover`].
+//! [`Handover`]. Tunnels to other machines run like listeners, each with a [`TunnelService`].
 
 mod access_log;
 mod connections;
@@ -28,6 +28,7 @@ mod inbox;
 mod proxy_protocol;
 mod quic;
 mod relay;
+mod runner;
 mod server;
 mod service;
 mod shares;
@@ -37,6 +38,7 @@ mod stats;
 mod stream;
 mod telemetry;
 mod tls;
+mod tunnels;
 
 pub use access_log::{AccessLog, Endpoint, Record};
 pub use connections::{
@@ -60,5 +62,9 @@ pub use service::{BoxError, BoxFuture, Connection, Service, ServiceFactory, Serv
 pub use shares::{LinkReport, QrCode, ShareReport, SharesReport, SubscriptionReport};
 pub use snapshot::Snapshot;
 pub use stats::{PeriodReport, SeriesReport, StatsReport, TrafficReport};
-pub use stream::{Duplex, Stream, keep_alive};
+pub use stream::{Duplex, Stream, keep_alive, limit_unsent};
 pub use tls::{AcmeCertificateReport, AcmeReport, CertificateReport, TlsReport};
+pub use tunnels::{
+    AgentReport, AgentState, AgentsReport, Carriage, CrewReport, TunnelFactory, TunnelReport,
+    TunnelService, TunnelState, UplinkReport,
+};

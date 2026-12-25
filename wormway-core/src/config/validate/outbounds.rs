@@ -4,7 +4,9 @@ use std::collections::HashSet;
 
 use super::super::{
     Config, Duration, Issue, Name, Outbound, OutboundGroup, OutboundProtocol, Rule, TargetAddress,
+    WebSocketClient,
 };
+use super::tunnels::check_password;
 use super::{check_bind, check_client_tls, is_authority, is_request_path};
 
 /// The longest name and the longest password that SOCKS5 can carry.
@@ -62,8 +64,16 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
             issues.push(Issue::new(at(field), problem));
         }
     }
-    if [OutboundProtocol::Direct, OutboundProtocol::Group].contains(&outbound.protocol) {
-        return;
+    match (outbound.protocol, &outbound.password) {
+        (OutboundProtocol::Direct | OutboundProtocol::Group, _) => return,
+        (OutboundProtocol::Tunnel, Some(password)) => {
+            return check_password(at("password"), password, issues);
+        }
+        (OutboundProtocol::Tunnel, None) => {
+            let problem = "needed: machines sign in with it";
+            return issues.push(Issue::new(at("password"), problem));
+        }
+        _ => {}
     }
     match &outbound.address {
         None => issues.push(Issue::new(at("address"), "needed to reach the proxy")),
@@ -77,7 +87,9 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
     if let Some(tls) = &outbound.tls {
         check_client_tls(&at("tls"), tls, issues);
     }
-    check_websocket(name, outbound, issues);
+    if let Some(websocket) = &outbound.websocket {
+        check_websocket(&at("websocket"), websocket, issues);
+    }
     let speeds = &outbound.hysteria2;
     for (field, speed) in [("send", speeds.send), ("receive", speeds.receive)] {
         if speed.is_some_and(|speed| speed.bytes() == 0) {
@@ -87,13 +99,9 @@ fn check_outbound(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
     }
 }
 
-/// Outbound `name` asks for its server in a way that makes a sound request, if it does so over
-/// WebSocket.
-fn check_websocket(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
-    let Some(websocket) = &outbound.websocket else {
-        return;
-    };
-    let at = |field: &str| format!("outbounds.{name}.websocket.{field}");
+/// The settings at `at` for asking for a server over WebSocket make a sound request.
+pub(super) fn check_websocket(at: &str, websocket: &WebSocketClient, issues: &mut Vec<Issue>) {
+    let at = |field: &str| format!("{at}.{field}");
     if !is_request_path(websocket.path()) {
         let problem =
             "must start with \"/\" and hold only visible ASCII characters other than \"#\"";
@@ -122,11 +130,15 @@ fn check_websocket(name: &Name, outbound: &Outbound, issues: &mut Vec<Issue>) {
 
 /// Returns why outbounds with `protocol` do not have the setting `field`, if they do not.
 fn unused(protocol: OutboundProtocol, field: &str) -> Option<&'static str> {
-    use OutboundProtocol::{Direct, Group, HttpProxy, Hysteria2, Shadowsocks, Socks5};
+    use OutboundProtocol::{Direct, Group, HttpProxy, Hysteria2, Shadowsocks, Socks5, Tunnel};
     Some(match (field, protocol) {
         ("group", protocol) if protocol != Group => "only for protocol \"group\"",
         ("group", _) => return None,
         (_, Group) => "not with protocol \"group\": the members have settings of their own",
+        ("password" | "udp", Tunnel) => return None,
+        (_, Tunnel) => {
+            "not with protocol \"tunnel\": machines connect to this one, which has listeners for that"
+        }
         ("bind", _) => return None,
         (_, Direct) => "only for other proxies, not with protocol \"direct\"",
         ("username", protocol) if protocol.needs_password() => {

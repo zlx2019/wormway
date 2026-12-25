@@ -42,6 +42,9 @@ pub(super) struct Look {
 pub(crate) struct Fetch {
     /// Its address.
     pub(crate) url: CheckUrl,
+    /// Whether nobody has asked for that in particular. The machines at the other end of a tunnel
+    /// need not get there.
+    pub(crate) is_usual: bool,
     /// The server that has it.
     pub(crate) server: Destination,
     /// Makes the TLS handshake with it, for the name that its certificate has to have.
@@ -169,6 +172,7 @@ impl Group {
         let places = Arc::new(Semaphore::new(AT_ONCE));
         let mut looks = JoinSet::new();
         let members = self.members.iter().enumerate();
+        let members = members.filter(|(_, member)| member.presence().is_none());
         for (index, member) in members.filter(|(_, member)| every || !member.works()) {
             let (places, fetch) = (places.clone(), self.fetch.clone());
             let outbound = member.outbound.clone();
@@ -190,6 +194,7 @@ impl Group {
             // The first one to answer is the fastest for now.
             self.settle();
         }
+        self.settle();
     }
 }
 
@@ -312,6 +317,7 @@ mod tests {
             let url = format!("{scheme}://{}/up?x", self.address);
             Fetch {
                 url: url.parse().unwrap(),
+                is_usual: false,
                 server: Destination::parse(&self.address).unwrap(),
                 tls,
                 interval: INTERVAL,

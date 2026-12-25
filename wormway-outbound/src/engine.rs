@@ -10,8 +10,8 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 use wormway_core::config::{
-    self, ByteSize, Config, Issue, Name, OutboundGroup, OutboundProtocol, Rule, Secret,
-    TargetAddress,
+    self, ByteSize, Config, Issue, Name, OutboundGroup, OutboundProtocol, Protocol, Rule, Secret,
+    TargetAddress, WebSocketClient,
 };
 use wormway_dns::Resolver;
 use wormway_protocols::hysteria2::SignIn;
@@ -19,7 +19,9 @@ use wormway_protocols::shadowsocks::Password;
 use wormway_protocols::websocket::Target;
 use wormway_protocols::{Destination, Host, trojan, vless};
 use wormway_quic::Salamander;
-use wormway_runtime::{BoxFuture, Engine, GroupReport, GroupsReport, Services, Staged};
+use wormway_runtime::{
+    AgentsReport, BoxFuture, CrewReport, Engine, GroupReport, GroupsReport, Services, Staged,
+};
 use wormway_tls::{Certificates, ClientSettings, client_config};
 
 use crate::dial::Sources;
@@ -28,10 +30,11 @@ use crate::hysteria2::{self, Hysteria2};
 use crate::server::{Credentials, Server, Speaks};
 use crate::socks5::MAX_CREDENTIAL;
 use crate::trail::Trails;
+use crate::tunnel::{Crew, Doors, Tunnel};
 use crate::{Outbound, Way};
 
 /// The application protocol of HTTP proxies.
-const HTTP1: &[u8] = b"http/1.1";
+pub(crate) const HTTP1: &[u8] = b"http/1.1";
 /// The one that browsers would rather have, which proxies that look like a web server are offered
 /// too.
 const HTTP2: &[u8] = b"h2";
@@ -111,10 +114,13 @@ impl Outbounds {
     }
 
     /// Adds the engine that builds the outbounds of each configuration, ahead of those that ask
-    /// for them with [`Outbounds::find`], and the report of the groups.
+    /// for them with [`Outbounds::find`], the listeners where the machines sign in that some lead
+    /// to, and the reports of these and of the groups.
     pub fn register(&self, services: &mut Services) {
         services.add_engine(self.clone());
+        services.register(Protocol::Tunnel, Doors::new(self.clone()));
         services.set_groups_report(self.clone());
+        services.set_agents_report(self.clone());
     }
 
     /// Returns the outbound called `name` for an engine that prepares the same configuration. It
@@ -125,6 +131,14 @@ impl Outbounds {
             return Some(fixed.clone());
         }
         self.shared.prepared.load().get(name).cloned()
+    }
+
+    /// Returns those who have signed in for the outbound in effect that is called `name`, if it is
+    /// one that machines can sign in for.
+    pub(crate) fn crew(&self, name: &str) -> Option<Arc<Crew>> {
+        let current = self.shared.current.load();
+        let (_, outbound) = current.get(name)?;
+        outbound.tunnel().map(|tunnel| tunnel.crew().clone())
     }
 
     /// Returns what tells which outbounds something has gone through that comes in from this very
@@ -143,6 +157,11 @@ impl Outbounds {
     /// that go straight there, for whoever has nothing else to look them up with.
     pub fn resolver(&self) -> &Resolver {
         &self.shared.resolver
+    }
+
+    /// Returns what reads the files that settings refer to.
+    pub(crate) fn certificates(&self) -> &Certificates {
+        &self.shared.certificates
     }
 
     /// Returns the outbound called `name` as `loaded` says, the running one if that is the same.
@@ -207,6 +226,7 @@ impl Outbounds {
         };
         Ok(Fetch {
             url,
+            is_usual: group.url.is_none(),
             server,
             tls,
             interval: group.interval().get(),
@@ -237,6 +257,12 @@ impl Outbounds {
         if settings.protocol == OutboundProtocol::Direct {
             return Ok(Way::Direct(Arc::new(sources)));
         }
+        if settings.protocol == OutboundProtocol::Tunnel {
+            let password = loaded.password.as_deref();
+            let password = password.ok_or_else(|| issue("password", "needed".to_owned()))?;
+            let tunnel = Tunnel::new(self.crew_for(name, password), settings.udp());
+            return Ok(Way::Tunnel(tunnel));
+        }
         let server = settings.address.as_ref().and_then(destination);
         let server = server.ok_or_else(|| issue("address", "no such host or port".to_owned()))?;
         let tls = loaded.tls.as_ref().map(|client| {
@@ -245,8 +271,12 @@ impl Outbounds {
         });
         let tls = tls.transpose().map_err(|problem| issue("tls", problem))?;
         let speaks = speaks(loaded, tls.as_ref());
+        let websocket = settings.websocket.as_ref().map(|websocket| {
+            let sni = settings.tls.as_ref().and_then(|tls| tls.sni.as_deref());
+            target(websocket, sni, &server)
+        });
         Ok(Way::Proxy(Arc::new(Server {
-            websocket: target(settings, &server),
+            websocket,
             at: server,
             resolver: self.shared.resolver.clone(),
             sources,
@@ -255,6 +285,17 @@ impl Outbounds {
             datagrams: settings.udp(),
             trails: self.shared.trails.clone(),
         })))
+    }
+
+    /// Returns those who have signed in for the outbound called `name` with this `password`: they
+    /// stay whatever else about it changes.
+    fn crew_for(&self, name: &Name, password: &str) -> Arc<Crew> {
+        let current = self.shared.current.load();
+        let is_same = |loaded: &Loaded| loaded.password.as_deref() == Some(password);
+        let last = current.get(name).filter(|(loaded, _)| is_same(loaded));
+        let last = last.and_then(|(_, outbound)| outbound.tunnel());
+        let crew = last.map(|tunnel| tunnel.crew().clone());
+        crew.unwrap_or_else(|| Arc::new(Crew::new(password)))
     }
 
     /// Reads what `settings`, those of the outbound called `name`, refer to. All problems are
@@ -270,11 +311,19 @@ impl Outbounds {
             let text = text.map_err(|problem| issues.push(Issue::new(at(field), problem)));
             text.ok()
         };
-        let is_socks5 = settings.protocol == OutboundProtocol::Socks5;
-        let password = read("password", &settings.password, &|length| {
-            let is_long = is_socks5 && length > MAX_CREDENTIAL;
-            is_long.then(|| format!("SOCKS5 takes at most {MAX_CREDENTIAL} bytes"))
-        });
+        let password = read(
+            "password",
+            &settings.password,
+            &|length| match settings.protocol {
+                OutboundProtocol::Socks5 if length > MAX_CREDENTIAL => {
+                    Some(format!("SOCKS5 takes at most {MAX_CREDENTIAL} bytes"))
+                }
+                OutboundProtocol::Tunnel if length < config::Tunnel::LEAST_PASSWORD => {
+                    Some(config::Tunnel::SHORT_PASSWORD.to_owned())
+                }
+                _ => None,
+            },
+        );
         let salamander = &settings.hysteria2.salamander;
         let salamander = read("hysteria2.salamander", salamander, &|length| {
             let least = Salamander::SHORTEST;
@@ -367,7 +416,7 @@ impl Outbounds {
 }
 
 /// Returns the destination that is at `address`, if there can be one.
-fn destination(address: &TargetAddress) -> Option<Destination> {
+pub(crate) fn destination(address: &TargetAddress) -> Option<Destination> {
     match address {
         TargetAddress::Ip(address) => Destination::new(address.ip().into(), address.port()),
         TargetAddress::Name { host, port } => Destination::new(Host::parse(host)?, *port),
@@ -376,11 +425,13 @@ fn destination(address: &TargetAddress) -> Option<Destination> {
     }
 }
 
-/// Returns what to ask the web server for that is in front of the proxy at `server`, as `settings`
-/// say, if there is one.
-fn target(settings: &config::Outbound, server: &Destination) -> Option<Target> {
-    let websocket = settings.websocket.as_ref()?;
-    let sni = settings.tls.as_ref().and_then(|tls| tls.sni.as_ref());
+/// Returns what to ask the web server at `server` for that is in front of something else, as
+/// `websocket` says. Its certificate is for `sni`, if that is set.
+pub(crate) fn target(
+    websocket: &WebSocketClient,
+    sni: Option<&str>,
+    server: &Destination,
+) -> Target {
     let name = sni.map(|sni| format!("{sni}:{}", server.port));
     let name = name.unwrap_or_else(|| server.to_string());
     // Browsers leave the usual port out.
@@ -393,7 +444,7 @@ fn target(settings: &config::Outbound, server: &Destination) -> Option<Target> {
     // Validation keeps it small.
     let early_data = usize::try_from(websocket.early_data()).unwrap_or_default();
     let headers = browser.into_iter().chain(headers);
-    Some(Target::new(host, websocket.path(), headers, early_data))
+    Target::new(host, websocket.path(), headers, early_data)
 }
 
 /// Returns what the proxy speaks that `loaded` is about, and what it wants to see, with the `tls`
@@ -411,7 +462,7 @@ fn speaks(loaded: &Loaded, tls: Option<&Tls>) -> Result<Speaks, (&'static str, S
         })
     };
     Ok(match settings.protocol {
-        OutboundProtocol::Direct | OutboundProtocol::Group => {
+        OutboundProtocol::Direct | OutboundProtocol::Tunnel | OutboundProtocol::Group => {
             return Err(("protocol", "not that of a proxy".to_owned()));
         }
         OutboundProtocol::Socks5 => Speaks::Socks5 {
@@ -493,15 +544,40 @@ struct Built {
 }
 
 impl Staged for Built {
-    /// Keeps those that do not change in the next configuration, and has the members of groups
-    /// looked at. Whoever uses them has got them already.
+    /// Keeps those that do not change in the next configuration, has the members of groups looked
+    /// at, and sends the machines away that have signed in for something that is no longer there.
+    /// Whoever uses the outbounds has got them already.
     fn commit(self: Box<Self>) {
-        for (_, outbound) in self.table.values() {
+        let Self { outbounds, table } = *self;
+        for (_, outbound) in table.values() {
             if let Some(group) = outbound.group() {
                 group.start();
             }
         }
-        self.outbounds.shared.current.store(self.table);
+        let last = outbounds.shared.current.swap(table);
+        for (name, (_, outbound)) in last.iter() {
+            let Some(tunnel) = outbound.tunnel() else {
+                continue;
+            };
+            let crew = outbounds.crew(name.as_str());
+            if !crew.is_some_and(|crew| Arc::ptr_eq(&crew, tunnel.crew())) {
+                tunnel.crew().dismiss();
+            }
+        }
+    }
+}
+
+impl AgentsReport for Outbounds {
+    /// Returns those in effect that machines can sign in for.
+    fn agents(&self) -> Vec<CrewReport> {
+        let current = self.shared.current.load();
+        let crews = current.iter().filter_map(|(name, (_, outbound))| {
+            Some(CrewReport {
+                outbound: name.clone(),
+                agents: outbound.tunnel()?.report(),
+            })
+        });
+        crews.collect()
     }
 }
 
@@ -570,7 +646,9 @@ mod tests {
             );
             let settings = &parse(&text).outbounds["a"];
             let server = destination(settings.address.as_ref().unwrap()).unwrap();
-            target(settings, &server)
+            let sni = settings.tls.as_ref().and_then(|tls| tls.sni.as_deref());
+            let websocket = settings.websocket.as_ref()?;
+            Some(target(websocket, sni, &server))
         };
         let target = |host: &str, path: &str, headers: &[(&str, &str)], early_data| {
             Some(Target::new(host, path, headers.iter().copied(), early_data))

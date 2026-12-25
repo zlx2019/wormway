@@ -1,4 +1,5 @@
-//! The datagrams of one client on a connection that it shares with others.
+//! The datagrams of one client on a connection over QUIC that it shares with others, as Hysteria 2
+//! has them: each says which session it belongs to, and where it goes or comes from.
 
 use std::collections::HashMap;
 use std::io;
@@ -8,15 +9,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
+use quinn::Connection;
 use wormway_protocols::hysteria2::{self, Payload, Piece};
 use wormway_runtime::{Batch, Inbox, Reader};
 
-use super::link::{Link, User};
 use crate::datagrams::Received;
 
-/// Where the datagrams of all sessions on a link come in.
+/// Where the datagrams of all sessions on a connection come in.
 #[derive(Default)]
-pub(super) struct Inboxes {
+pub(crate) struct Inboxes {
     /// Those that there are, by the numbers of the sessions.
     open: Mutex<HashMap<u32, Arc<Inbox<()>>>>,
     /// How many there were.
@@ -25,7 +26,7 @@ pub(super) struct Inboxes {
 
 impl Inboxes {
     /// Opens one for another session.
-    fn open(self: &Arc<Self>) -> Place {
+    pub(crate) fn open(self: &Arc<Self>) -> Place {
         let (number, inbox) = (self.count.fetch_add(1, Ordering::Relaxed), Arc::default());
         self.lock().insert(number, Arc::clone(&inbox));
         Place {
@@ -36,7 +37,7 @@ impl Inboxes {
     }
 
     /// Leaves a `datagram` that has come in for its session, if there still is one.
-    pub(super) fn sort(&self, datagram: &[u8]) {
+    pub(crate) fn sort(&self, datagram: &[u8]) {
         if let Some(piece) = Piece::read(datagram)
             && let Some(inbox) = self.lock().get(&piece.session)
         {
@@ -50,11 +51,10 @@ impl Inboxes {
     }
 }
 
-/// Where the datagrams of a session come in, for as long as this is there. The server forgets it
-/// too, once nothing has come for a while.
-struct Place {
+/// Where the datagrams of a session come in, for as long as this is there.
+pub(crate) struct Place {
     /// The number of the session.
-    number: u32,
+    pub(crate) number: u32,
     /// What has come in.
     inbox: Reader<()>,
     /// All of them.
@@ -68,51 +68,54 @@ impl Drop for Place {
     }
 }
 
-/// A session on a link: like a port of the server that is only for one client.
+/// A session on a connection: like a port of the other side that is only for one client.
 pub(crate) struct Session {
-    /// Has the link stay.
-    user: User,
+    /// The connection.
+    connection: Connection,
+    /// The address of the other side.
+    peer: SocketAddr,
     /// Where datagrams come in.
     place: Place,
     /// Those that are being looked at.
     batch: Batch<()>,
     /// Knows what they say.
     ends: hysteria2::Session,
-    /// Is ready once the connection has ended, and gone after that.
+    /// Is ready once the session is over, and gone after that.
     ended: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl Session {
-    /// Opens one on `link`, unless that has ended.
-    pub(super) fn open(link: &Arc<Link>) -> Option<Self> {
-        let user = link.join()?;
-        let place = link.inboxes().open();
-        let connection = link.connection().clone();
-        Some(Self {
-            user,
+    /// The one on `connection`, which leads to `peer`, whose datagrams come in at `place`. It is
+    /// over once `ended` is, which lasts for no longer than the session.
+    pub(crate) fn new(
+        connection: Connection,
+        peer: SocketAddr,
+        place: Place,
+        ended: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        Self {
+            connection,
+            peer,
             batch: Batch::default(),
             ends: hysteria2::Session::new(place.number),
             place,
-            ended: Some(Box::pin(async move {
-                connection.closed().await;
-            })),
-        })
+            ended: Some(Box::pin(ended)),
+        }
     }
 
-    /// Returns the address of the server.
+    /// Returns the address of the other side.
     pub(crate) fn peer(&self) -> SocketAddr {
-        self.user.link().peer()
+        self.peer
     }
 
     /// Sends `payload` for the destination that is `written`, in pieces if there is no room for all of
     /// it in one datagram.
     pub(crate) fn send(&mut self, written: &[u8], payload: &[u8]) -> io::Result<()> {
-        let connection = self.user.link().connection();
-        let most = connection.max_datagram_size();
+        let most = self.connection.max_datagram_size();
         let most = most.ok_or(io::ErrorKind::Unsupported)?;
         let mut sent = Ok(());
         self.ends.write(written, payload, most, |piece| {
-            if let Err(error) = connection.send_datagram(piece) {
+            if let Err(error) = self.connection.send_datagram(piece) {
                 sent = Err(io::Error::other(error));
             }
         });
@@ -125,7 +128,7 @@ impl Session {
         self.ends.rest();
     }
 
-    /// Receives a datagram, which is put into `scratch`. It is `None` once the connection has ended.
+    /// Receives a datagram, which is put into `scratch`. It is `None` once the session is over.
     pub(crate) fn poll_receive<'a>(
         &mut self,
         cx: &mut Context<'_>,
