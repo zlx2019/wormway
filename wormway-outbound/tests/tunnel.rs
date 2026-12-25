@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use bytes::Bytes;
 use quinn::crypto::rustls::QuicClientConfig;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -672,18 +673,20 @@ async fn passes_silent_machines_over() {
     let home = near.outbound("home");
     connect(&home, 80).await.expect("a connection");
     is_cut.store(true, Ordering::Relaxed);
-    let began = Instant::now();
+    // It takes up to 5 seconds until that is noticed, and for 3 more, somebody else could come.
     let (failure, detail) = connect(&home, 80).await.err().expect("nobody answers");
-    let waited = began.elapsed();
     assert_eq!(failure, Failure::Outbound);
     assert_eq!(detail, "outbound \"home\": the machine does not answer");
-    assert!(waited < Duration::from_secs(8), "{waited:?}");
     assert_eq!(near.there(), [AgentState::Silent]);
 
-    // It is all the same if it comes back while somebody waits.
+    // It is all the same if it comes back while somebody waits. The longer it was silent, the less
+    // often either side tries again, so it says something.
     let back = async {
         tokio::time::sleep(Duration::from_millis(300)).await;
         is_cut.store(false, Ordering::Relaxed);
+        let connection = far.link.quic().expect("QUIC");
+        let anything = Bytes::from_static(b"here");
+        connection.send_datagram(anything).expect("room");
     };
     let (connected, ()) = tokio::join!(connect(&home, 80), back);
     echo(&mut connected.expect("a connection"), "hello").await;

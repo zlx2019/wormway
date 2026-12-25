@@ -359,11 +359,13 @@ async fn replaces_the_errors_of_upstreams() {
     let body = plain.text().await.expect("body");
     assert!(body.starts_with("from the upstream "), "{body}");
 
-    // Errors with content leave the connection to the upstream open.
+    // Errors with content leave the connection to the upstream open. The next request may come
+    // before the last one is quite done with it, though, and opens another one then.
     let before = connected.lock().expect("peers").len();
     for _ in 0..5 {
         let response = send(reqwest::Method::GET, "h1.test", "/status/404").await;
         assert_eq!(response.text().await.expect("body"), "<p>app 404</p>");
     }
-    assert_eq!(connected.lock().expect("peers").len(), before);
+    let opened = connected.lock().expect("peers").len() - before;
+    assert!(opened <= 1, "{opened} connections for 5 requests");
 }

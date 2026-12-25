@@ -556,8 +556,13 @@ async fn follows_the_configuration() {
 
     apply(&ends.far, "").await;
     assert!(ends.far.tunnels().await.is_empty());
-    let (_, reply) = ends.ask(&written(two)).await;
-    assert_eq!(reply, FAILED);
+    // New things still go through until the other side has heard of it.
+    let waiting = async {
+        while ends.ask(&written(two)).await.1 != FAILED {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, waiting).await.expect("in time");
     assert_eq!(
         exchange(&mut stream, b"still there", 11).await,
         b"still there"

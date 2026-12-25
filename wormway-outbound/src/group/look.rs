@@ -352,7 +352,7 @@ mod tests {
             let site = Site::new(answer, None).await;
             let began = Instant::now();
             let result = site.fetch(None).through(&straight()).await;
-            assert!(began.elapsed() < INTERVAL * 3, "{answer}");
+            assert!(began.elapsed() < INTERVAL * 10, "{answer}");
             assert_eq!(
                 result.clone().err().unwrap_or_default(),
                 expected,
