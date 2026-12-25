@@ -22,6 +22,8 @@ use pingora::protocols::{
     GetProxyDigest, GetSocketDigest, GetTimingDigest, GetTransportState, Peek, Shutdown,
     SocketDigest, Ssl, TimingDigest, TransportState, UniqueID, UniqueIDType,
 };
+use rustix::io::{Errno, retry_on_intr};
+use rustix::net::{SendFlags, send};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::Sleep;
@@ -76,25 +78,34 @@ struct Part {
     stalled: Option<Pin<Box<Sleep>>>,
 }
 
-impl Part {
-    /// Passes on how a call to send went. One that has to wait fails once the client has taken in
-    /// nothing more for as long as it may.
-    fn or_stalled(
-        &mut self,
-        cx: &mut Context<'_>,
-        sent: Poll<io::Result<usize>>,
-    ) -> Poll<io::Result<usize>> {
-        if sent.is_ready() {
-            self.stalled = None;
-            return sent;
+/// Has `send` send to `stream` once that takes more. Fails once the client has taken in nothing more
+/// for `limit`, for which `stalled` keeps the time.
+fn poll_send(
+    stream: &TcpStream,
+    cx: &mut Context<'_>,
+    limit: Duration,
+    stalled: &mut Option<Pin<Box<Sleep>>>,
+    send: impl Fn(&TcpStream) -> rustix::io::Result<usize>,
+) -> Poll<io::Result<usize>> {
+    let send = || retry_on_intr(|| send(stream));
+    while stream.poll_write_ready(cx)?.is_ready() {
+        match stream.try_io(Interest::WRITABLE, || Ok(send()?)) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            sent => {
+                *stalled = None;
+                return Poll::Ready(sent);
+            }
         }
-        let limit = self.limit;
-        let stalled = self
-            .stalled
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
-        ready!(stalled.as_mut().poll(cx));
-        Poll::Ready(Err(ErrorKind::TimedOut.into()))
     }
+    let timer = stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+    ready!(timer.as_mut().poll(cx));
+    *stalled = None;
+    // Linux tells that there is room only once a good part of what waits has left, which may take a
+    // slow client longer than this. If it has taken in anything at all, there is some room.
+    Poll::Ready(send().map_err(|error| match error {
+        Errno::AGAIN => ErrorKind::TimedOut.into(),
+        error => error.into(),
+    }))
 }
 
 impl Accepted {
@@ -148,24 +159,28 @@ impl Accepted {
         let Some(part) = lent else {
             return Poll::Ready(Err(io::Error::other("there is no file to send")));
         };
+        let Part {
+            file,
+            left,
+            limit,
+            stalled,
+        } = &mut **part;
         while !self.waiting.is_empty() {
-            let sent = poll_try(&self.stream, cx, |stream| send_more(stream, &self.waiting));
-            match ready!(part.or_stalled(cx, sent))? {
+            let send = |stream: &_| send_more(stream, &self.waiting);
+            match ready!(poll_send(&self.stream, cx, *limit, stalled, send))? {
                 0 => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
                 sent => self.waiting.advance(sent),
             }
         }
         self.waiting = BytesMut::new();
-        let next = part.left.start;
-        let count = usize::try_from(part.left.end - next).map_or(count, |left| left.min(count));
-        let sent = poll_try(&self.stream, cx, |stream| {
-            send_file(stream, &part.file, next, count)
-        });
-        match ready!(part.or_stalled(cx, sent))? {
+        let next = left.start;
+        let count = usize::try_from(left.end - next).map_or(count, |left| left.min(count));
+        let send = |stream: &_| send_file(stream, file, next, count);
+        match ready!(poll_send(&self.stream, cx, *limit, stalled, send))? {
             0 => Poll::Ready(Err(io::Error::new(ErrorKind::UnexpectedEof, SHORTER))),
             sent => {
-                part.left.start += sent as u64;
-                if part.left.is_empty() {
+                left.start += sent as u64;
+                if left.is_empty() {
                     *lent = None;
                 }
                 Poll::Ready(Ok(sent))
@@ -174,58 +189,41 @@ impl Accepted {
     }
 }
 
-/// Has `send` send to `stream` once that takes more, and again if it did not after all.
-fn poll_try(
-    stream: &TcpStream,
-    cx: &mut Context<'_>,
-    mut send: impl FnMut(&TcpStream) -> io::Result<usize>,
-) -> Poll<io::Result<usize>> {
-    loop {
-        ready!(stream.poll_write_ready(cx))?;
-        match send(stream) {
-            Err(error)
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-            sent => return Poll::Ready(sent),
-        }
-    }
-}
-
-/// Sends as much of `bytes` as `stream` takes now. The system may keep them for what comes right
-/// after.
-#[cfg(target_os = "linux")]
-fn send_more(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
-    use rustix::net::{SendFlags, send};
-
+/// Sends as much of `bytes` as `stream` takes now. Linux may keep them for what comes right after.
+fn send_more(stream: &TcpStream, bytes: &[u8]) -> rustix::io::Result<usize> {
+    #[cfg(target_os = "linux")]
     let flags = SendFlags::MORE | SendFlags::NOSIGNAL;
-    stream.try_io(Interest::WRITABLE, || Ok(send(stream, bytes, flags)?))
-}
-
-/// Sends as much of `bytes` as `stream` takes now.
-#[cfg(not(target_os = "linux"))]
-fn send_more(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
-    stream.try_write(bytes)
+    #[cfg(not(target_os = "linux"))]
+    let flags = SendFlags::empty();
+    send(stream, bytes, flags)
 }
 
 /// Has the system send up to `count` bytes of `file` from byte `first` on, as many as `stream` takes
 /// now. None are left of the file if there are 0.
 #[cfg(target_os = "linux")]
-fn send_file(stream: &TcpStream, file: &File, mut first: u64, count: usize) -> io::Result<usize> {
-    stream.try_io(Interest::WRITABLE, || {
-        Ok(rustix::fs::sendfile(stream, file, Some(&mut first), count)?)
-    })
+fn send_file(
+    stream: &TcpStream,
+    file: &File,
+    mut first: u64,
+    count: usize,
+) -> rustix::io::Result<usize> {
+    rustix::fs::sendfile(stream, file, Some(&mut first), count)
 }
 
 /// Sends up to `count` bytes of `file` from byte `first` on, as many as `stream` takes now. None are
 /// left of the file if there are 0. They pass through memory: every other system has a way of its own
 /// to do without that, and Wormway is only developed there.
 #[cfg(not(target_os = "linux"))]
-fn send_file(stream: &TcpStream, file: &File, first: u64, count: usize) -> io::Result<usize> {
-    use std::os::unix::fs::FileExt;
-
+fn send_file(
+    stream: &TcpStream,
+    file: &File,
+    first: u64,
+    count: usize,
+) -> rustix::io::Result<usize> {
     let mut bytes = vec![0; count.min(64 * 1024)];
-    let read = file.read_at(&mut bytes, first)?;
+    let read = rustix::io::pread(file, &mut bytes, first)?;
     match bytes.get(..read) {
-        Some(bytes) if read > 0 => stream.try_write(bytes),
+        Some(bytes) if read > 0 => send(stream, bytes, SendFlags::empty()),
         _ => Ok(0),
     }
 }
@@ -437,6 +435,8 @@ impl Peek for Accepted {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::future::poll_fn;
     use std::io::Write;
 
     use tokio::net::TcpListener;
@@ -637,6 +637,35 @@ mod tests {
         let sent = timeout(LIMIT, sending).await.expect("in time");
         assert_eq!(sent.expect_err("it stops").kind(), ErrorKind::TimedOut);
         drop(client);
+    }
+
+    /// Once the time is up, it takes one more try to tell a client that has stopped from one that has
+    /// not made enough room yet for the system to tell.
+    #[tokio::test]
+    async fn tries_once_more_before_it_gives_up() {
+        for (last, expected) in [
+            (Ok(5), Ok(5)),
+            (Err(Errno::AGAIN), Err(ErrorKind::TimedOut)),
+            (Err(Errno::PIPE), Err(ErrorKind::BrokenPipe)),
+        ] {
+            let (conn, _client) = pair().await;
+            let (tries, mut stalled) = (Cell::new(0), None);
+            let send = |_: &TcpStream| {
+                tries.set(tries.get() + 1);
+                if tries.get() == 1 {
+                    Err(Errno::AGAIN)
+                } else {
+                    last
+                }
+            };
+            let limit = Duration::from_millis(50);
+            let sending = poll_fn(|cx| poll_send(&conn.stream, cx, limit, &mut stalled, send));
+            let sent = timeout(LIMIT, sending).await.expect("in time");
+            assert_eq!(sent.map_err(|error| error.kind()), expected);
+            assert_eq!(tries.get(), 2);
+            // From now on it has all the time again.
+            assert!(stalled.is_none());
+        }
     }
 
     /// What was read ahead comes first, and is shown before; a client that sends too few bytes is

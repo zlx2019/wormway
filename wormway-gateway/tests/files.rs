@@ -653,7 +653,7 @@ async fn lets_clients_go_that_stop_reading() {
     let stops = async {
         let mut client = ask("huge.bin").await;
         // Only the buffers of the system fill up meanwhile.
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(Duration::from_millis(3500)).await;
         let mut got = Vec::new();
         let _ = client.read_to_end(&mut got).await;
         assert!(got.len() < LENGTH, "all of it came: {} bytes", got.len());

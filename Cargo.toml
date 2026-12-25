@@ -99,7 +99,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 # The authorities that the system trusts, for TLS to servers: hyper-rustls brings it in already.
 rustls-native-certs = "0.8.5"
 rustls-pki-types = "1.15.1"
-# How Linux sends files itself, and tells what of them is in memory. Used on Linux only.
+# How Linux sends files itself, and tells what of them is in memory.
 rustix = { version = "1.1.7", default-features = false, features = ["fs", "net", "std"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
