@@ -5118,8 +5118,17 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rcgen",
  "serde_json",
+ "tempfile",
  "tokio",
+ "wormway-accounts",
+ "wormway-core",
+ "wormway-dns",
+ "wormway-outbound",
+ "wormway-proxy",
+ "wormway-runtime",
+ "wormway-tls",
 ]
 
 [[package]]

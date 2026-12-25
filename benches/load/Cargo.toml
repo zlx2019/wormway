@@ -14,6 +14,18 @@ anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+wormway-core.workspace = true
+wormway-dns.workspace = true
+wormway-outbound.workspace = true
+wormway-runtime.workspace = true
+wormway-tls.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+wormway-accounts.workspace = true
+wormway-proxy.workspace = true
 
 [lints]
 workspace = true

@@ -30,7 +30,8 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Iterator
+import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,8 +72,8 @@ UDP_ONCE_PORT = 8083  # the same, with one answer to each datagram, which ends t
 PROXY_PORT = 11080  # Wormway as a SOCKS5 and HTTP proxy
 LOAD_PORT = 18100  # the server of wormway-load, over TCP and UDP
 
-# Idle connections that scenarios 5, 10 and 15 hold, 1000 with --quick. Each WebSocket connection
-# takes two through the proxy, and so does each one that is passed on.
+# Idle connections that scenarios 5, 10, 15 and 17 hold, 1000 with --quick. Each WebSocket
+# connection takes two through the proxy, and so does each one that is passed on.
 IDLE_CONNECTIONS = 10_000
 
 # Latency above which a rate counts as too high, in seconds, and the share of errors.
@@ -356,12 +357,36 @@ class Settings:
     # scenario but those that hold idle connections, which raise it.
     worker_connections: int = 4096
     streams: bool = False  # the listeners of scenarios 12 to 15 as well
+    encrypted: bool = False  # those of scenarios 16 and 17
 
 
 API_KEY = "bench-key-0123456789abcdef"
 # The user of the proxies in scenario 14, as wormway-load signs in by default.
 USER, PASSWORD = "bench", "secret"
 PASSWORD_HASH = "$2y$05$5671NwHDccIoDPVGb0Gxn.GwLjaqD3thVwAtQT5Tx6TkjGuQ/zNFy"
+# What the clients of the encrypted proxies show: the key of the listener for Shadowsocks, and a
+# password for the others.
+KEY, SECRET = "AAECAwQFBgcICQoLDA0ODw==", "correct horse battery staple"
+CLIENT_TLS = 'tls = { verify = false, sni = "bench.local" }'
+
+
+@dataclass(frozen=True)
+class Encrypted:
+    """An encrypted proxy of scenarios 16 and 17: its port, and how wormway-load gets there, in the
+    words of an outbound of Wormway."""
+
+    port: int
+    outbound: str
+    password: str = SECRET
+
+
+ENCRYPTED = {
+    "shadowsocks": Encrypted(11081, 'protocol = "shadowsocks"', KEY),
+    "trojan": Encrypted(11082, f'protocol = "trojan"\n{CLIENT_TLS}'),
+    "vless": Encrypted(11083, f'protocol = "vless"\n{CLIENT_TLS}'),
+    "trojan-ws": Encrypted(11084, f'protocol = "trojan"\n{CLIENT_TLS}\nwebsocket = {{ path = "/trojan" }}'),
+    "hysteria2": Encrypted(11085, f'protocol = "hysteria2"\n{CLIENT_TLS}'),
+}
 
 
 def wormway_config(work: Work, settings: Settings) -> str:
@@ -436,6 +461,8 @@ def wormway_config(work: Work, settings: Settings) -> str:
     lines += ["[upstreams.ws]", f'targets = ["127.0.0.1:{WS_PORT}"]']
     if settings.streams:
         lines += wormway_streams()
+    if settings.encrypted:
+        lines += wormway_encrypted()
     if "apikey" in settings.features:
         digest = hashlib.sha256(API_KEY.encode()).hexdigest()
         lines += ["[consumers.bench]", f'api_keys = ["sha256:{digest}"]']
@@ -473,6 +500,53 @@ def wormway_streams() -> list[str]:
         f"[consumers.{USER}]",
         f'password_hash = "{PASSWORD_HASH}"',
     ]
+
+
+def wormway_encrypted() -> list[str]:
+    """The encrypted proxies of Wormway."""
+    tls, proxy = 'tls = { certificates = ["bench"] }', "proxy = { private_networks = true }"
+    lines = [f"[consumers.{USER}]", f'password = "{SECRET}"']
+    for name in ("trojan", "vless", "hysteria2"):
+        lines += [f"[listeners.{name}]", f'listen = ["127.0.0.1:{ENCRYPTED[name].port}"]',
+                  f'protocol = "{name}"', tls, proxy]
+    return [
+        *lines,
+        "[listeners.shadowsocks]",
+        f'listen = ["127.0.0.1:{ENCRYPTED["shadowsocks"].port}"]',
+        'protocol = "shadowsocks"',
+        f'shadowsocks = {{ key = "{KEY}" }}',
+        "proxy = { private_networks = true, auth = false }",
+        "[listeners.front]",
+        f'listen = ["127.0.0.1:{ENCRYPTED["trojan-ws"].port}"]',
+        'protocol = "http"',
+        tls,
+        "[listeners.trojan-ws]",
+        'protocol = "trojan"',
+        proxy,
+        "[routes.trojan-ws]",
+        'listeners = ["front"]',
+        'match = { paths = ["/trojan"] }',
+        'proxy = "trojan-ws"',
+    ]
+
+
+def mihomo_config() -> str:
+    """The same proxies of mihomo, in JSON, which is YAML too."""
+    tls = {"certificate": "./cert.pem", "private-key": "./key.pem"}
+    users = [{"username": USER, "password": SECRET}]
+    # The one that stands for the password.
+    known = [{"username": USER, "uuid": str(uuid.uuid5(uuid.UUID(int=0), SECRET))}]
+    listeners = [
+        {"name": "shadowsocks", "type": "shadowsocks", "cipher": "2022-blake3-aes-128-gcm", "password": KEY},
+        {"name": "trojan", "type": "trojan", "users": users, **tls},
+        {"name": "vless", "type": "vless", "users": known, **tls},
+        {"name": "trojan-ws", "type": "trojan", "users": users, "ws-path": "/trojan", **tls},
+        {"name": "hysteria2", "type": "hysteria2", "users": {USER: SECRET}, **tls},
+    ]
+    for listener in listeners:
+        listener |= {"listen": "127.0.0.1", "port": ENCRYPTED[listener["name"]].port}
+    return json.dumps({"log-level": "error", "mode": "direct", "ipv6": False, "find-process-mode": "off",
+                       "listeners": listeners}, indent=1)
 
 
 def nginx_common(work: Work, name: str, workers: int, connections: int = Settings.worker_connections) -> list[str]:
@@ -664,7 +738,7 @@ class Proxy:
     """The proxy under test, started with the settings of a scenario."""
 
     def __init__(self, kind: str, binary: Path | None, work: Work, layout: Layout) -> None:
-        """A proxy of `kind`, wormway or nginx; `binary` is the Wormway to run."""
+        """A proxy of `kind`, wormway, nginx or mihomo; `binary` is the Wormway or the mihomo to run."""
         self.kind = kind
         self.binary = binary
         self.work = work
@@ -676,24 +750,35 @@ class Proxy:
         """The configuration for `settings`."""
         if self.kind == "wormway":
             return wormway_config(self.work, settings)
-        return nginx_proxy_config(self.work, settings)
+        return mihomo_config() if self.kind == "mihomo" else nginx_proxy_config(self.work, settings)
 
     def config_path(self) -> Path:
         """Where the configuration is written."""
-        return self.work.path("wormway.toml" if self.kind == "wormway" else "nginx.conf")
+        names = {"wormway": "wormway.toml", "nginx": "nginx.conf", "mihomo": "mihomo/config.yaml"}
+        return self.work.path(names[self.kind])
 
     def start(self, settings: Settings) -> None:
         """Writes the configuration and starts the proxy on its CPUs."""
         self.stop()
         self.settings = settings
+        home = self.config_path().parent
+        home.mkdir(exist_ok=True)
         self.config_path().write_text(self.config_text(settings))
         if self.kind == "wormway":
             command = [str(self.binary), "run", "-c", str(self.config_path())]
+        elif self.kind == "mihomo":
+            # It reads certificates from its own directory only.
+            for name in ("cert.pem", "key.pem"):
+                shutil.copy(self.work.path(name), home / name)
+            command = [str(self.binary), "-d", str(home), "-f", str(self.config_path())]
         else:
             command = ["nginx", "-p", str(self.work.root), "-c", str(self.config_path()),
                        "-e", str(self.work.path("nginx-error.log")), "-g", "daemon off;"]
         log = self.work.path(f"{self.kind}.log")
         self.process = Process(self.kind, self.layout.pin(self.layout.proxy, command), log)
+        if self.kind == "mihomo":
+            wait_for_port(ENCRYPTED["trojan-ws"].port, self.process)
+            return
         wait_for_port(HTTP_PORT, self.process)
         wait_for_port(HTTPS_PORT, self.process)
         self.smoke(log)
@@ -776,18 +861,28 @@ class Load:
 @dataclass
 class Exchanges:
     """How wormway-load loads the proxy, for what oha cannot: the way that it takes to its server,
-    the port of the proxy, and the flags besides rate and duration."""
+    the port of the proxy, the flags besides rate and duration, and what it signs in with."""
 
     way: str
     port: int
     clients: int = 64
     flags: tuple[str, ...] = ()
+    password: str = PASSWORD
+
+    @staticmethod
+    def through(encrypted: Encrypted, way: str = "outbound", clients: int = 64, *flags: str) -> Exchanges:
+        """Those that go through an encrypted proxy."""
+        return Exchanges(way, encrypted.port, clients, ("--settings", encrypted.outbound, *flags),
+                         encrypted.password)
+
+    def road(self) -> list[str]:
+        """The arguments that say how to get to the server."""
+        return [self.way, f"127.0.0.1:{self.port}", "--target", f"127.0.0.1:{LOAD_PORT}", "--user", USER,
+                "--password", self.password, "--clients", str(self.clients), *self.flags]
 
     def command(self, rate: float, seconds: int, output: Path | None) -> list[str]:
         """The command that starts `rate` exchanges per second and writes JSON to `output`."""
-        command = [str(load_tool()), "run", self.way, f"127.0.0.1:{self.port}", "--target",
-                   f"127.0.0.1:{LOAD_PORT}", "--user", USER, "--password", PASSWORD, "--rate", f"{rate:g}",
-                   "--seconds", str(seconds), "--clients", str(self.clients), *self.flags]
+        command = [str(load_tool()), "run", *self.road(), "--rate", f"{rate:g}", "--seconds", str(seconds)]
         return [*command, "--output", str(output)] if output else command
 
 
@@ -1008,6 +1103,26 @@ def scenario_14(proxy: Proxy, run: Run) -> None:
             ladder(proxy, run.layout, load, rates(full, quick, run.options), run.options, out / name)
 
 
+def scenario_16(proxy: Proxy, run: Run) -> None:
+    """Encrypted proxies: exchanges, a connection for each, 1 MiB and datagrams, for each protocol."""
+    if proxy.kind == "nginx":
+        print("    skipped: Nginx is no such proxy", flush=True)
+        return
+    proxy.start(run.settings(encrypted=True))
+    out = run.out(16, proxy)
+    with load_server(run):
+        for name, encrypted in ENCRYPTED.items():
+            for kind, load, full, quick in (
+                ("exchanges", Exchanges.through(encrypted, "outbound", 64, "--keep"), [20000], [5000]),
+                ("connections", Exchanges.through(encrypted), [500, 2000], [500]),
+                ("1m", Exchanges.through(encrypted, "outbound", 16, "--keep", "--bytes", str(1 << 20)),
+                 [200, 800, 1600], [100]),
+                ("datagrams", Exchanges.through(encrypted, "outbound-udp", 64, "--keep"), [20000], [5000]),
+            ):
+                print(f"   {name}: {kind}", flush=True)
+                ladder(proxy, run.layout, load, rates(full, quick, run.options), run.options, out / name / kind)
+
+
 @contextlib.contextmanager
 def load_server(run: Run) -> Iterator[None]:
     """Runs the server that wormway-load gets to, on the tool CPUs."""
@@ -1027,26 +1142,50 @@ def scenario_5(proxy: Proxy, run: Run) -> None:
                        run.work.path("ws-upstream.log"))
     wait_for_port(WS_PORT, upstream)
     try:
-        hold_connections(proxy, run, run.out(5, proxy), "ws-clients")
+        hold_connections(proxy, run, run.out(5, proxy), own_clients("ws-clients"))
     finally:
         upstream.stop()
 
 
 def scenario_10(proxy: Proxy, run: Run) -> None:
     """Memory of idle keep-alive connections: the growth of the resident memory of the proxy."""
-    hold_connections(proxy, run, run.out(10, proxy), "keepalive-clients")
+    hold_connections(proxy, run, run.out(10, proxy), own_clients("keepalive-clients"))
 
 
 def scenario_15(proxy: Proxy, run: Run) -> None:
     """Memory of idle connections that are passed on: the growth of the resident memory."""
-    hold_connections(proxy, run, run.out(15, proxy), "keepalive-clients", TCP_PORT, streams=True)
+    hold_connections(proxy, run, run.out(15, proxy), own_clients("keepalive-clients", TCP_PORT), streams=True)
 
 
-def hold_connections(proxy: Proxy, run: Run, out: Path, clients_command: str, port: int | None = None,
+def scenario_17(proxy: Proxy, run: Run) -> None:
+    """Memory of idle connections through encrypted proxies: the growth of the resident memory."""
+    if proxy.kind == "nginx":
+        print("    skipped: Nginx is no such proxy", flush=True)
+        return
+    with load_server(run):
+        for name, encrypted in ENCRYPTED.items():
+            if name == "hysteria2":
+                # All of them would be in one connection.
+                continue
+            print(f"   {name}", flush=True)
+            hold_connections(proxy, run, run.out(17, proxy) / name, clients_through(encrypted), encrypted=True)
+
+
+def clients_through(encrypted: Encrypted) -> Callable[[int], list[str]]:
+    """The clients that wormway-load is, for as many connections through `encrypted` as asked."""
+    return lambda count: [str(load_tool()), "hold", *Exchanges.through(encrypted, "outbound", count).road()]
+
+
+def own_clients(command: str, port: int = HTTP_PORT) -> Callable[[int], list[str]]:
+    """The clients that `command` of this script is, for as many connections to `port` as asked."""
+    return lambda count: [sys.executable, __file__, command, str(port), str(count)]
+
+
+def hold_connections(proxy: Proxy, run: Run, out: Path, clients_command: Callable[[int], list[str]],
                      **needs) -> None:
-    """Records in `out` the resident memory of the proxy before and while `clients_command` of this
-    script holds idle connections through its `port`, that for plain HTTP by default; the proxy is
-    started anew for each repeat, with the settings that the scenario `needs`."""
+    """Records in `out` the resident memory of the proxy before and while `clients_command` holds idle
+    connections through it, which says `ready` with their number and leaves once its standard input
+    ends; the proxy is started anew for each repeat, with the settings that the scenario `needs`."""
     count = 1000 if run.options.quick else IDLE_CONNECTIONS
     settings = run.settings(**needs)
     settings.worker_connections = max(settings.worker_connections, 2 * count + 1024)
@@ -1057,8 +1196,7 @@ def hold_connections(proxy: Proxy, run: Run, out: Path, clients_command: str, po
         time.sleep(2)
         base = Usage.of(proxy.pid)
         clients = subprocess.Popen(
-            run.layout.pin(run.layout.tools, [sys.executable, __file__, clients_command,
-                                              str(port or HTTP_PORT), str(count)]),
+            run.layout.pin(run.layout.tools, clients_command(count)),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env())
         ready = clients.stdout.readline().decode().strip() if clients.stdout else ""
         time.sleep(5)
@@ -1320,7 +1458,9 @@ def profile(proxy: Proxy, run: Run, settings: Settings, out: Path) -> None:
 
 SCENARIOS = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4, 5: scenario_5, 6: scenario_6,
              7: scenario_7, 8: scenario_8, 9: scenario_9, 10: scenario_10, 11: scenario_11, 12: scenario_12,
-             13: scenario_13, 14: scenario_14, 15: scenario_15}
+             13: scenario_13, 14: scenario_14, 15: scenario_15, 16: scenario_16, 17: scenario_17}
+# Those that mihomo takes part in, if there is one.
+ENCRYPTED_SCENARIOS = (16, 17)
 
 
 # ---- Variants of Wormway alone ----
@@ -1437,6 +1577,8 @@ def command_run(args: argparse.Namespace) -> None:
     (out / "run.json").write_text(json.dumps({
         "args": vars(args), "proxy_cpus": layout.proxy, "tool_cpus": layout.tools, "wormway": str(binary),
         "nginx": ".".join(map(str, work.nginx)),
+        "mihomo": subprocess.run([args.mihomo, "-v"], capture_output=True, text=True).stdout.strip()
+                  if args.mihomo else None,
         "oha": subprocess.run(["oha", "--version"], capture_output=True, text=True).stdout.strip(),
     }, indent=1))
     print(f"results in {out}; proxy on CPUs {layout.proxy}, load and upstream on {layout.tools}", flush=True)
@@ -1444,10 +1586,12 @@ def command_run(args: argparse.Namespace) -> None:
     try:
         scenarios = [int(number) for number in args.scenarios.split(",")] if args.scenarios else list(SCENARIOS)
         proxies = args.proxies.split(",")
+        binaries = {"wormway": binary, "mihomo": args.mihomo and Path(args.mihomo).resolve()}
         for number in scenarios:
-            for kind in proxies:
+            others = ["mihomo"] if args.mihomo and number in ENCRYPTED_SCENARIOS else []
+            for kind in proxies + others:
                 print(f"scenario {number}: {SCENARIOS[number].__doc__.splitlines()[0]} ({kind})", flush=True)
-                proxy = Proxy(kind, binary if kind == "wormway" else None, work, layout)
+                proxy = Proxy(kind, binaries.get(kind), work, layout)
                 try:
                     SCENARIOS[number](proxy, run)
                 finally:
@@ -1476,7 +1620,7 @@ def parse_cpus(text: str) -> list[int]:
 
 def command_build(_: argparse.Namespace) -> None:
     """Builds the release binary once per allocator, on Linux once more with frame pointers for
-    scenario 9, and the load tool of scenarios 13 and 14, into target/bench/."""
+    scenario 9, and the load tool of scenarios 13, 14, 16 and 17, into target/bench/."""
     BINARIES.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     if sys.platform.startswith("linux"):
@@ -1502,7 +1646,7 @@ def command_build(_: argparse.Namespace) -> None:
         if built.returncode != 0:
             sys.exit("cargo build failed with frame pointers; see its output above")
         shutil.copy2(target / "release/wormway", BINARIES / f"wormway-{FRAMES}")
-    print("building wormway-load, for scenarios 13 and 14", flush=True)
+    print("building wormway-load, for scenarios 13, 14, 16 and 17", flush=True)
     if subprocess.run(["cargo", "build", "--release", "--locked", "-p", "wormway-load"], cwd=REPO).returncode != 0:
         sys.exit("cargo build failed for wormway-load; see its output above")
     shutil.copy2(REPO / "target/release/wormway-load", BINARIES / "wormway-load")
@@ -1522,6 +1666,8 @@ def command_configs(args: argparse.Namespace) -> None:
     work.path("nginx-features.conf").write_text(nginx_proxy_config(work, all_features))
     work.path("wormway-streams.toml").write_text(wormway_config(work, Settings(streams=True)))
     work.path("nginx-streams.conf").write_text(nginx_proxy_config(work, Settings(streams=True)))
+    work.path("wormway-encrypted.toml").write_text(wormway_config(work, Settings(encrypted=True)))
+    work.path("mihomo.yaml").write_text(mihomo_config())
     work.path("upstream.conf").write_text(upstream_config(work, "upstream", UPSTREAM_PORT, True))
     print(f"configurations in {work.root}")
 
@@ -1573,7 +1719,7 @@ def summarize(out: Path) -> str:
     for scenario in sorted(results.glob("scenario-*"), key=lambda path: int(path.name.split("-")[1])):
         number = int(scenario.name.split("-")[1])
         lines += [f"## Scenario {number}: {SCENARIOS[number].__doc__.splitlines()[0]}", ""]
-        if number in (5, 10, 15):
+        if number in (5, 10, 15, 17):
             lines += memory_table(scenario)
         elif number == 9:
             lines += profile_table(scenario)
@@ -1626,12 +1772,11 @@ def memory_table(scenario: Path) -> list[str]:
     """One row per proxy and variant: connections held and the memory they took."""
     rows = ["| proxy | connections | RSS before MiB | RSS held MiB | KiB per connection |",
             "|---|---|---|---|---|"]
-    for directory in sorted(path for path in scenario.iterdir() if path.is_dir()):
+    for directory in sorted({path.parent for path in scenario.rglob("*.json")}):
         results = [json.loads(path.read_text()) for path in sorted(directory.glob("*.json"))]
-        if not results:
-            continue
         per = [r["per_connection_bytes"] for r in results if r["per_connection_bytes"] is not None]
-        rows.append(f"| {directory.name} | {statistics.median(r['connections'] for r in results):.0f} | "
+        name = directory.relative_to(scenario)
+        rows.append(f"| {name} | {statistics.median(r['connections'] for r in results):.0f} | "
                     f"{statistics.median(r['base_rss_bytes'] for r in results) / (1 << 20):.1f} | "
                     f"{statistics.median(r['held_rss_bytes'] for r in results) / (1 << 20):.1f} | "
                     f"{(statistics.median(per) / 1024) if per else float('nan'):.1f} |")
@@ -1773,6 +1918,7 @@ def main() -> None:
     run.add_argument("--no-variants", dest="variants", action="store_false",
                      help="skip the variants of Wormway (allocators, backlog, pool, upstream HTTP/2)")
     run.add_argument("--wormway", help="the binary to measure; default target/bench/wormway-jemalloc")
+    run.add_argument("--mihomo", help="a mihomo to compare the encrypted proxies with, in scenarios 16 and 17")
     run.add_argument("--warmup", type=float, default=5.0, help="seconds of warm-up before each run")
     run.add_argument("--duration", type=float, help="seconds of each run; 30, or 10 with --quick")
     run.add_argument("--repeats", type=int, help="runs of each measurement; 3, or 1 with --quick")

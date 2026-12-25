@@ -1,6 +1,7 @@
 # Benchmarks
 
-How the performance of Wormway is measured, and the scripts that measure it against Nginx.
+How the performance of Wormway is measured, and the scripts that measure it against Nginx, and
+against mihomo where it is a proxy for encrypted protocols.
 The latest results are in [RESULTS.md](RESULTS.md).
 
 ## Method
@@ -27,7 +28,7 @@ The latest results are in [RESULTS.md](RESULTS.md).
 |---|---|
 | `bench.py` | Builds Wormway once per allocator and once for profiling, runs the scenarios against Wormway and Nginx, and summarizes the results as Markdown tables. Linux only; the Python standard library only. |
 | `env.sh` | Prints the environment of a run. |
-| `load/` | `wormway-load`, which loads what oha cannot: listeners for datagrams, and proxies for SOCKS5 and HTTP. It works as oha does, at a fixed rate and with latencies from when each exchange was due, and `bench.py build` builds it. |
+| `load/` | `wormway-load`, which loads what oha cannot: listeners for datagrams, proxies for SOCKS5 and HTTP, and through an outbound of Wormway any other proxy. It works as oha does, at a fixed rate and with latencies from when each exchange was due, and `bench.py build` builds it. |
 | `load.sh URL RATE [DURATION] [CONNECTIONS]` | Warms up, then sends HTTP requests to `URL` at `RATE` per second with [oha](https://github.com/hatoo/oha), and saves the latency report and the environment in `results/`. For a quick look at one setup. |
 
 `results/` is not committed.
@@ -57,14 +58,21 @@ sets the headers that Wormway tells every upstream about the client with: `X-Rea
 | 13 | Datagrams of 64 bytes passed on, and their answers back: 64 clients that go on, then one for each datagram, as with DNS | rates from 5000 to 100000 and from 1000 to 40000 per second |
 | 14 | Wormway alone as a proxy whose clients sign in: setting up tunnels with SOCKS5 and with HTTP, exchanges of 64 bytes and of 1 MiB through kept ones, datagrams with SOCKS5, and plain HTTP requests | rates up to 10000 tunnels, 100000 exchanges and 40000 requests per second |
 | 15 | Memory of 10000 idle connections that are passed on | resident memory before and while they are held |
+| 16 | Encrypted proxies, Wormway and mihomo: Shadowsocks 2022, Trojan, VLESS, Trojan over WebSocket and Hysteria 2, each with exchanges of 64 bytes, a connection for each exchange, 1 MiB, and datagrams | 20000 exchanges, 500 and 2000 connections, up to 1600 MiB, and 20000 datagrams per second |
+| 17 | Memory of 10000 idle connections through the same proxies, but for Hysteria 2, where all of them share one | resident memory before and while they are held |
 
 A rate ladder stops at the first rate where the proxy falls more than 10% behind, p99 passes
 50 ms, or more than 1% of the requests fail.
 
-In scenarios 13 and 14, `wormway-load` is the server at the other end as well: it sends datagrams
-back, and over connections as many bytes as it is asked for. For datagrams, both proxies ask the
-system for the same room, 4 MiB, of which it gives as much as `net.core.rmem_max` allows, and Nginx
-listens with `reuseport`, without which it does not keep the datagrams of a client together.
+In scenarios 13, 14, 16 and 17, `wormway-load` is the server at the other end as well: it sends
+datagrams back, and over connections as many bytes as it is asked for. For datagrams, both proxies
+ask the system for the same room, 4 MiB, of which it gives as much as `net.core.rmem_max` allows, and
+Nginx listens with `reuseport`, without which it does not keep the datagrams of a client together.
+
+Nginx has no part in scenarios 14, 16 and 17. The last two compare Wormway with
+[mihomo](https://github.com/MetaCubeX/mihomo) if `--mihomo` says where that is, a program that many
+clients of such proxies run and that can be the server too. Both get the same clients: outbounds of
+Wormway in `wormway-load`, which it does not matter to who made the server.
 
 Then Wormway alone, against its defaults: the system and mimalloc allocators on scenarios 1,
 4, 5 and 10; a backlog of 128 on scenario 3; the default pool of idle upstream connections against a
@@ -153,6 +161,15 @@ python3 benches/bench.py run
 `--proxy-cpus` narrow a run down; `--help` lists them. `bench.py configs DIR` writes the
 configurations that the proxies get, to read them.
 
+To compare the encrypted proxies, download mihomo from its
+[releases](https://github.com/MetaCubeX/mihomo/releases), here for x86-64, and say where it is:
+
+```sh
+curl -L https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-compatible-v1.19.35.gz \
+    | gunzip > ~/mihomo && chmod +x ~/mihomo
+python3 benches/bench.py run --scenarios 16,17 --mihomo ~/mihomo
+```
+
 Each run writes `benches/results/<time>/`: the configurations, the logs, a JSON file per
 measurement and `summary.md`. To send a run, pack its directory:
 
@@ -173,6 +190,11 @@ every minute, to compare the allocators over a long run.
   `X25519MLKEM768`, which costs more than the `X25519` of OpenSSL before 3.5 (Debian 12, Ubuntu
   22.04 and 24.04), when the client offers it.
 - Wormway keeps a pool of idle upstream connections per listener; Nginx one per worker process.
+- In scenario 16 the clients cost about as much as the proxy, for they encrypt as well: with half of
+  the CPUs for each, the clients may be what ends a ladder. The CPU time per exchange tells more
+  about the proxy than the highest rate then.
+- The clients of scenarios 16 and 17 keep to the settings that both proxies understand, which are
+  the defaults of Wormway: no multiplexing but that of Hysteria 2, and no `xtls-rprx-vision`.
 - Nginx allocates the connections of each worker up front, about 450 bytes each, so its resident
   memory grows with `worker_connections`: 4096, enough for every scenario but the fifth and the
   tenth, which raise it to what their connections need.

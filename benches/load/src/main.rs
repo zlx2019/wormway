@@ -6,6 +6,8 @@
 //! wormway-load serve 127.0.0.1:18100 &
 //! wormway-load run udp 127.0.0.1:8082 --rate 20000 --seconds 10 --keep
 //! wormway-load run socks5 127.0.0.1:1080 --target 127.0.0.1:18100 --rate 1000 --seconds 10
+//! wormway-load run outbound 127.0.0.1:443 --settings 'protocol = "trojan"' --password secret \
+//!     --target 127.0.0.1:18100 --rate 1000 --seconds 10
 //! ```
 
 mod client;
@@ -14,17 +16,25 @@ mod server;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use clap::{Args, Parser, ValueEnum};
 use serde_json::json;
 use tokio::sync::mpsc;
+use wormway_core::config::{Config, DnsSettings, Issue};
+use wormway_dns::Resolver;
+use wormway_outbound::{Outbound, Outbounds};
+use wormway_runtime::Engine;
+use wormway_tls::Certificates;
 
 /// How often what is due is handed out.
 const TICK: Duration = Duration::from_micros(100);
 /// How long an answer may take, and how long the clients get at the end for their last ones.
 const PATIENCE: Duration = Duration::from_secs(1);
+/// How many connections that are to be kept are opened at once.
+const OPENED_AT_ONCE: usize = 100;
 
 /// What to do.
 #[derive(Parser)]
@@ -38,11 +48,35 @@ enum Command {
     },
     /// Load a proxy, and print how it went as JSON.
     Run(Load),
+    /// Open connections through a proxy that have nothing to do after a first exchange, say how many
+    /// there are, and keep them until the standard input ends.
+    Hold(Road),
 }
 
-/// The load, and how it gets to the server.
+/// The load.
 #[derive(Args, Clone)]
 struct Load {
+    /// How it gets to the server.
+    #[command(flatten)]
+    road: Road,
+    /// How many exchanges to start a second.
+    #[arg(long)]
+    rate: f64,
+    /// For how long.
+    #[arg(long)]
+    seconds: f64,
+    /// Keep one connection, or one UDP socket, for all exchanges of a client, rather than one for
+    /// each.
+    #[arg(long)]
+    keep: bool,
+    /// Where the report goes instead of the standard output.
+    #[arg(long, short)]
+    output: Option<PathBuf>,
+}
+
+/// The way to the server, and how much goes over it.
+#[derive(Args, Clone)]
+struct Road {
     /// The way to the server.
     way: Way,
     /// The address of the proxy.
@@ -50,31 +84,22 @@ struct Load {
     /// The address of the server, for proxies that have to be told.
     #[arg(long)]
     target: Option<SocketAddr>,
-    /// How many exchanges to start a second.
-    #[arg(long)]
-    rate: f64,
-    /// For how long.
-    #[arg(long)]
-    seconds: f64,
-    /// How many exchanges there can be at once.
+    /// How many connections there can be at once, each with one exchange at a time.
     #[arg(long, default_value_t = 64)]
-    clients: usize,
-    /// How many bytes come back in each: over UDP, as many as go out.
+    clients: u32,
+    /// How many bytes come back in each exchange: over UDP, as many as go out.
     #[arg(long, default_value_t = 64)]
     bytes: usize,
-    /// Keep one connection, or one UDP socket, for all exchanges of a client, rather than one for
-    /// each.
-    #[arg(long)]
-    keep: bool,
     /// The user of the proxy.
     #[arg(long, default_value = "bench")]
     user: String,
     /// The password.
     #[arg(long, default_value = "secret")]
     password: String,
-    /// Where the report goes instead of the standard output.
-    #[arg(long, short)]
-    output: Option<PathBuf>,
+    /// The settings of the outbound besides its address and its password, as in the configuration of
+    /// Wormway: `protocol = "trojan"` and so on, a line for each.
+    #[arg(long, default_value = "")]
+    settings: String,
 }
 
 /// How the load gets to the server.
@@ -90,6 +115,22 @@ enum Way {
     Udp,
     /// Through a SOCKS5 proxy, as datagrams.
     Socks5Udp,
+    /// Through a proxy that an outbound of Wormway gets to, whatever it speaks.
+    Outbound,
+    /// The same, as datagrams.
+    OutboundUdp,
+}
+
+impl Way {
+    /// Whether the proxy has to be told where the server is.
+    fn needs_target(self) -> bool {
+        !matches!(self, Self::Tcp | Self::Udp)
+    }
+
+    /// Whether an outbound gets to the proxy.
+    fn is_outbound(self) -> bool {
+        matches!(self, Self::Outbound | Self::OutboundUdp)
+    }
 }
 
 /// How the exchanges of a client went.
@@ -105,6 +146,7 @@ fn main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     match Command::parse() {
         Command::Serve { address } => runtime.block_on(server::serve(address)),
+        Command::Hold(road) => runtime.block_on(hold(road)),
         Command::Run(load) => {
             let report = runtime.block_on(run(&load))?;
             match &load.output {
@@ -122,17 +164,16 @@ fn main() -> anyhow::Result<()> {
 /// Runs `load` and returns the report.
 async fn run(load: &Load) -> anyhow::Result<String> {
     ensure!(
-        load.rate > 0.0 && load.clients > 0,
+        load.rate > 0.0 && load.road.clients > 0,
         "there has to be some load"
     );
-    if matches!(load.way, Way::Socks5 | Way::Http | Way::Socks5Udp) && load.target.is_none() {
-        bail!("the proxy has to be told the --target");
-    }
+    let outbound = outbound(&load.road).await?;
     let (mut tickets, mut clients) = (Vec::new(), Vec::new());
-    for _ in 0..load.clients {
+    for client in 0..load.road.clients {
         let (ticket, due) = mpsc::unbounded_channel();
         tickets.push(ticket);
-        clients.push(tokio::spawn(client::run(load.clone(), due)));
+        let client = client::run(load.clone(), outbound.clone(), client, due);
+        clients.push(tokio::spawn(client));
     }
     let started = Instant::now();
     let (rate, seconds) = (load.rate, load.seconds);
@@ -146,6 +187,54 @@ async fn run(load: &Load) -> anyhow::Result<String> {
         }
     }
     Ok(report(total, started.elapsed()))
+}
+
+/// Opens connections over `road` and keeps them until the standard input ends.
+async fn hold(road: Road) -> anyhow::Result<()> {
+    let outbound = outbound(&road).await?;
+    let mut lines = Vec::new();
+    // Not all at once, which would be about something else.
+    let clients: Vec<_> = (0..road.clients).collect();
+    for clients in clients.chunks(OPENED_AT_ONCE) {
+        let (road, outbound) = (&road, outbound.as_ref());
+        let opening = clients.iter().map(|client| {
+            let (road, outbound, client) = (road.clone(), outbound.cloned(), *client);
+            tokio::spawn(async move { client::open(&road, outbound.as_ref(), client).await })
+        });
+        for opened in opening.collect::<Vec<_>>() {
+            match opened.await? {
+                Ok(line) => lines.push(line),
+                Err(error) => eprintln!("a connection failed: {error}"),
+            }
+        }
+    }
+    println!("ready {}", lines.len());
+    let wait = || std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    tokio::task::spawn_blocking(wait).await??;
+    Ok(())
+}
+
+/// Makes the outbound that gets to the proxy on `road`, if one does, which all clients share.
+async fn outbound(road: &Road) -> anyhow::Result<Option<Arc<Outbound>>> {
+    if road.way.needs_target() && road.target.is_none() {
+        bail!("the proxy has to be told the --target");
+    }
+    if !road.way.is_outbound() {
+        return Ok(None);
+    }
+    let (address, password, settings) = (road.address, &road.password, &road.settings);
+    let text = format!(
+        "version = 1\n[outbounds.proxy]\naddress = \"{address}\"\npassword = \"{password}\"\n{settings}\n"
+    );
+    let config = Config::from_toml(&text).context("the --settings are wrong")?;
+    let resolver = Resolver::new(DnsSettings::default());
+    let outbounds = Outbounds::new(resolver, Certificates::new("."));
+    let staged = outbounds.prepare(&config).await.map_err(|issues| {
+        let issues: Vec<_> = issues.iter().map(Issue::to_string).collect();
+        anyhow!("the --settings are wrong: {}", issues.join("; "))
+    })?;
+    staged.commit();
+    outbounds.find("proxy").context("no outbound").map(Some)
 }
 
 /// Hands out what is due to the clients in turn, by `tickets` with the time that each was due at:
@@ -206,16 +295,19 @@ mod tests {
         let server = tokio::spawn(server::serve(address));
         tokio::time::sleep(Duration::from_millis(50)).await;
         let load = Load {
-            way,
-            address,
-            target: None,
+            road: Road {
+                way,
+                address,
+                target: None,
+                clients: 4,
+                bytes,
+                user: String::new(),
+                password: String::new(),
+                settings: String::new(),
+            },
             rate: 200.0,
             seconds: 0.5,
-            clients: 4,
-            bytes,
             keep,
-            user: String::new(),
-            password: String::new(),
             output: None,
         };
         let report = run(&load).await.unwrap();
