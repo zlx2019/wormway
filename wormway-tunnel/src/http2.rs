@@ -109,6 +109,12 @@ pub(crate) fn broken(error: h2::Error) -> io::Error {
     }
 }
 
+/// Returns what it means for whoever writes to a stream that it takes nothing more: it is over, and
+/// whoever reads from it gets to know why.
+fn over(_: h2::Error) -> io::Error {
+    io::ErrorKind::BrokenPipe.into()
+}
+
 /// A stream, which breaks off when it is dropped before it was shut down.
 #[derive(Debug)]
 pub(crate) struct Stream {
@@ -208,7 +214,7 @@ impl AsyncWrite for Stream {
         }
         let length = send.capacity().min(wanted);
         let piece = Bytes::copy_from_slice(&bytes[..length]);
-        send.send_data(piece, false).map_err(broken)?;
+        send.send_data(piece, false).map_err(over)?;
         Poll::Ready(Ok(length))
     }
 
@@ -221,7 +227,7 @@ impl AsyncWrite for Stream {
     fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.is_finished {
             self.is_finished = true;
-            self.send.send_data(Bytes::new(), true).map_err(broken)?;
+            self.send.send_data(Bytes::new(), true).map_err(over)?;
         }
         Poll::Ready(Ok(()))
     }

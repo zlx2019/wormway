@@ -382,6 +382,10 @@ async fn breaks_off() {
             ),
             "{transport:?}: {error:?}"
         );
+        // Nor does it take an end, which nobody has to know over QUIC.
+        if let Err(error) = stream.shutdown().await {
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{transport:?}");
+        }
     }
 }
 
