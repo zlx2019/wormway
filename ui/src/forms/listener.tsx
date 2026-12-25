@@ -55,6 +55,7 @@ const PROTOCOLS = {
   trojan: ["http", "shadowsocks", "hysteria2"],
   vless: ["http", "shadowsocks", "hysteria2"],
   hysteria2: ["http", "shadowsocks", "trusted_proxies", "proxy_protocol"],
+  tunnel: ["http", "proxy", "shadowsocks", "hysteria2", "fallback", "tls"],
 } as const
 
 /** A protocol of a listener. */
@@ -71,15 +72,22 @@ export function isProxy(protocol: Json | undefined): boolean {
   )
 }
 
+/** Whether listeners with `protocol` leave it to routes where everything goes. */
+export function takesRoutes(protocol: Json | undefined): boolean {
+  return !isProxy(protocol) && protocol !== "tunnel"
+}
+
 /** Whether the clients of listeners with `protocol` can come in over WebSocket, through a route. */
 export function takesWebSocket(protocol: Json | undefined): boolean {
-  return protocol === "trojan" || protocol === "vless"
+  return protocol === "trojan" || protocol === "vless" || protocol === "tunnel"
 }
 
 /** Whether listeners with `protocol` look like a web server to those who do not know a
  * password. */
 function isDisguised(protocol: Json | undefined): boolean {
-  return takesWebSocket(protocol) || protocol === "hysteria2"
+  return (
+    protocol === "trojan" || protocol === "vless" || protocol === "hysteria2"
+  )
 }
 
 /** The methods of Shadowsocks, with the bytes that the key of the listener has; the older ones
@@ -139,6 +147,7 @@ function ProtocolSetting({ protocol }: { protocol: Protocol }) {
         { value: "trojan", label: t("listeners.trojan") },
         { value: "vless", label: t("listeners.vless") },
         { value: "hysteria2", label: t("listeners.hysteria2") },
+        { value: "tunnel", label: t("listeners.tunnel") },
       ]}
       onChange={(next) => choose(next as Protocol)}
     />
@@ -278,6 +287,30 @@ function udpHint(protocol: Protocol) {
   }
 }
 
+/** The text that says what to listen on with `protocol`. */
+function listenHint(protocol: Protocol) {
+  if (protocol === "tunnel") {
+    return "listeners.listenTunnelHint"
+  }
+  return takesWebSocket(protocol)
+    ? "listeners.listenOrRouteHint"
+    : "listeners.listenHint"
+}
+
+/** The text that says what public addresses are for with `protocol`. */
+function publicHint(protocol: Protocol) {
+  switch (protocol) {
+    case "http":
+      return "listeners.publicHttpHint"
+    case "hysteria2":
+      return "listeners.publicPortsHint"
+    case "tunnel":
+      return "listeners.publicTunnelHint"
+    default:
+      return "listeners.publicHint"
+  }
+}
+
 /** The settings of a proxy with `protocol`: who may use it, how far it goes, and what it does
  * with datagrams. */
 function ProxySettings({ protocol }: { protocol: Protocol }) {
@@ -350,21 +383,18 @@ function ProxySettings({ protocol }: { protocol: Protocol }) {
   )
 }
 
-/** Where clients reach a listener with `protocol`, for the links of the consumers: each an address,
- * with what they call it if that is another name than the one of the listener. */
+/** Where others reach a listener with `protocol`, for the links of the consumers or the machines:
+ * each an address, with what they call it if that is another name than the one of the listener. */
 function PublicSetting({ protocol }: { protocol: Protocol }) {
   const { t } = useTranslation()
+  const nameLabel = t(
+    protocol === "tunnel" ? "entity.name" : "listeners.publicName"
+  )
   return (
     <RowsSetting
       path="public"
       label={t("listeners.public")}
-      hint={t(
-        protocol === "http"
-          ? "listeners.publicHttpHint"
-          : protocol === "hysteria2"
-            ? "listeners.publicPortsHint"
-            : "listeners.publicHint"
-      )}
+      hint={t(publicHint(protocol))}
       fresh=""
       render={(item, change, readOnly) => {
         const table = isObject(item) ? item : { address: item }
@@ -386,9 +416,9 @@ function PublicSetting({ protocol }: { protocol: Protocol }) {
               <Input
                 value={name}
                 className="w-2/5 shrink-0"
-                placeholder={t("listeners.publicName")}
+                placeholder={nameLabel}
                 disabled={readOnly}
-                aria-label={t("listeners.publicName")}
+                aria-label={nameLabel}
                 onChange={(event) => write(address, event.target.value)}
               />
             )}
@@ -418,12 +448,12 @@ export function ListenerForm() {
       <LinesSetting
         path="listen"
         label={t("listeners.listen")}
-        hint={t(
-          takesWebSocket(protocol)
-            ? "listeners.listenOrRouteHint"
-            : "listeners.listenHint"
-        )}
-        placeholder={"0.0.0.0:80\n[::]:80"}
+        hint={t(listenHint(protocol))}
+        placeholder={
+          protocol === "tunnel"
+            ? "0.0.0.0:7443\n[::]:7443"
+            : "0.0.0.0:80\n[::]:80"
+        }
         keep={true}
       />
       <ProtocolSetting protocol={protocol} />

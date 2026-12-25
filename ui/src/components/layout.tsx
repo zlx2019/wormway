@@ -20,6 +20,7 @@ const pages = [
   { to: "/consumers", title: "nav.consumers", end: false, also: ["/jwt"] },
   { to: "/rules", title: "nav.rules", end: false, also: [] },
   { to: "/outbounds", title: "nav.outbounds", end: false, also: [] },
+  { to: "/tunnels", title: "nav.tunnels", end: false, also: [] },
   { to: "/config", title: "nav.config", end: false, also: [] },
   { to: "/versions", title: "nav.versions", end: false, also: [] },
 ] as const
@@ -50,7 +51,7 @@ export function Layout() {
               </Button>
             </div>
           </div>
-          <nav className="flex gap-4 overflow-x-auto whitespace-nowrap pb-3 text-sm">
+          <nav className="flex flex-wrap gap-x-3.5 gap-y-1.5 pb-3 text-sm">
             {pages.map((page) => (
               <NavLink
                 key={page.to}

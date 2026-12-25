@@ -17,6 +17,7 @@ export const zh: Messages = {
     consumers: "调用方",
     rules: "代理规则",
     outbounds: "出站",
+    tunnels: "隧道",
     config: "配置",
     versions: "版本",
   },
@@ -65,6 +66,8 @@ export const zh: Messages = {
     lastMinute: "最近一分钟",
     sparkline: "{{name}} 最近一分钟的请求",
     targetsDown: "已摘除或不健康的上游目标：{{count}} 个",
+    tunnelsDown: "本机没有连上的隧道：{{count}} 条",
+    outboundsDeserted: "没有机器在线的隧道出站：{{count}} 个",
     certificatesTroubled:
       "需要关注的证书（未签发、即将到期或续期失败）：{{count}} 张",
   },
@@ -300,12 +303,12 @@ export const zh: Messages = {
     actionKind: "路由做什么",
     toUpstream: "转发到上游",
     toSplit: "按比例分给多个上游",
-    toProxy: "通往代理（WebSocket）",
-    proxy: "代理",
+    toProxy: "通往代理或隧道（WebSocket）",
+    proxy: "监听器",
     proxyHint:
-      "它的客户端从这里经 WebSocket 进来，可以与网站共用一个地址，也可以经过 CDN；怎么连接已写在调用方的链接里。路径最好让人猜不到，不是 WebSocket 的请求在这里得到 404。",
+      "它的客户端或机器从这里经 WebSocket 进来，可以与网站共用一个地址，也可以经过 CDN；怎么连接已写在调用方的链接和机器的接入链接里。路径最好让人猜不到，不是 WebSocket 的请求在这里得到 404。",
     noProxies:
-      "还没有可选的代理。先新建一个 Trojan 或 VLESS 监听器，它不需要地址，也不需要 TLS。",
+      "还没有可选的监听器。先新建一个 Trojan、VLESS 或隧道监听器，它不需要地址，也不需要 TLS。",
     subscription: "订阅",
     subscriptionHint:
       "调用方的客户端从这里取得使用代理所需的一切，并跟上变化：链接，或者给 Clash 与 sing-box 类客户端的完整配置；浏览器得到带二维码的网页。路径须是 /sub/ 这样的前缀，后面跟调用方的令牌，各调用方的页面上有完整地址。应答里含有密码，请使用 TLS。",
@@ -461,7 +464,8 @@ export const zh: Messages = {
     bindHint: "本机的地址，每行一个，轮流使用；留空由系统选择。",
     outbound: "出站",
     outboundHint:
-      "如何到达目标。经别的代理可以进入目标所在的网络，此时目标的主机名由那个代理解析。",
+      "如何到达目标。经别的代理或连到这里的机器可以进入目标所在的网络，此时目标的主机名由那一端解析。",
+    offers: "那边的机器允许访问：{{allow}}",
     timeouts: "超时",
     connect: "连接",
     read: "读",
@@ -508,6 +512,8 @@ export const zh: Messages = {
     listenHint: "每行一个 IP 地址加端口，如 0.0.0.0:443 或 [::]:443。",
     listenOrRouteHint:
       "每行一个 IP 地址加端口，如 0.0.0.0:443 或 [::]:443。客户端从路由经 WebSocket 进来时可以不填，此时请关掉下面的 TLS，由那条路由的监听器负责。",
+    listenTunnelHint:
+      "每行一个 IP 地址加端口，如 0.0.0.0:7443 或 [::]:7443。机器优先走 UDP 连过来，走不通时改用 TCP，因此防火墙两者都要放行。机器从路由经 WebSocket 进来时可以不填。",
     through: "经路由 {{route}}",
     protocol: "协议",
     tls: "TLS",
@@ -529,6 +535,8 @@ export const zh: Messages = {
       "客户端实际访问的地址，在主机或端口与上面不同时填写，每个都会写进调用方的链接。后面可以再跟端口，如 hy.example.com:443,20000-30000：客户端在这些端口间轮换，需要防火墙把它们都转发到这个监听器。",
     publicHttpHint:
       "浏览器和客户端实际访问的地址，在主机或端口与上面不同时填写。面板用它显示订阅地址。",
+    publicTunnelHint:
+      "机器实际连接的地址，在主机或端口与上面不同时填写，例如经过端口映射或中转。每个都会写进机器的接入链接。留空则用索取链接时的主机名和上面的端口。",
     publicName: "在客户端里的名称",
     protocolHints: {
       http: "HTTP/1.1 与 HTTP/2，每个请求按路由处理。",
@@ -548,6 +556,8 @@ export const zh: Messages = {
         "VLESS 服务端，走 TLS。客户端出示调用方的 UUID；在其他人看来，它就是下面所选的网站。",
       hysteria2:
         "Hysteria 2 服务端，走 QUIC，在丢包严重的线路上仍然很快。客户端出示调用方的密码；在其他人看来，它就是下面所选的网站，走 HTTP/3。防火墙需要放行这些地址的 UDP。",
+      tunnel:
+        "别人连不到的机器（例如在家用路由器后面）主动连到这里，并登录到某个出站；选用那个出站的上游和代理规则，就能访问机器附近的目的地。内容全部加密，不需要证书。",
     },
     mixed: "代理：SOCKS5 与 HTTP",
     socks5: "代理：SOCKS5",
@@ -556,6 +566,7 @@ export const zh: Messages = {
     trojan: "代理：Trojan",
     vless: "代理：VLESS",
     hysteria2: "代理：Hysteria 2",
+    tunnel: "其他机器的隧道",
     fallback: "其他人看到的网站",
     fallbackHint:
       "没有出示密码的连接由这个 HTTP 监听器来回答，和直接连到它一样：用它的路由、访问规则和上限。",
@@ -807,7 +818,7 @@ export const zh: Messages = {
   outbounds: {
     title: "出站",
     description:
-      "连接出去的方式，供代理规则和上游选用：经别的代理、从本机指定的地址，或在几个出站里自动选用最合适的一个。",
+      "连接出去的方式，供代理规则和上游选用：经别的代理、经连到这里的机器、从本机指定的地址，或在几个出站里自动选用最合适的一个。",
     new: "新建出站",
     protocol: "类型",
     socks5: "别的代理，SOCKS5",
@@ -816,11 +827,14 @@ export const zh: Messages = {
     trojan: "别的代理，Trojan",
     vless: "别的代理，VLESS",
     hysteria2: "别的代理，Hysteria 2",
+    tunnel: "连到这里的机器（隧道）",
     direct: "直连，从指定的地址",
     group: "由其他出站组成的分组",
     leadsTo: "通往",
     proxyHint:
       "域名由对方代理解析，能去哪里也由它决定：监听器的内网限制对它不起作用。",
+    tunnelHint:
+      "别人连不到的机器（例如在家用路由器后面）连到这里的隧道监听器，并登录到这个出站，它就通往那台机器附近、机器允许访问的目的地。可以有多台机器登录，每个连接走当前最闲的一台。",
     directHint: "从下面的地址直连目的地。",
     groupHint: "每个连接走其中一个成员，它不可用时立即换另一个。",
     members: "成员",
@@ -866,6 +880,8 @@ export const zh: Messages = {
         "对方代理凭它认出你，也可以是代表 UUID 的一段文字。$t(outbounds.passwordHint)",
       hysteria2:
         "对方代理凭它认出你。有的服务器要求填“用户名:密码”。$t(outbounds.passwordHint)",
+      tunnel:
+        "机器登录时用它和这个出站的名称，至少 16 个字符。$t(outbounds.passwordHint)",
     },
     method: "加密方法",
     methodHint: "与对方代理的设置一致。",
@@ -879,6 +895,8 @@ export const zh: Messages = {
       vless: "数据报走在连接里。关闭后，规则发到这里的数据报会被丢弃。",
       hysteria2:
         "数据报与其他流量共用一条连接，互不等待。关闭后，规则发到这里的数据报会被丢弃。",
+      tunnel:
+        "数据报与其他流量共用一条连接，发往愿意转发它们的机器。关闭后，规则发到这里的数据报会被丢弃。",
     },
     hysteria2Hint: "所有流量共用一条 QUIC 连接，丢包多的线路上依然很快。",
     send: "上行速度",
@@ -912,6 +930,73 @@ export const zh: Messages = {
       "这个协议的流量都走 TLS。不做设置时，对方的证书必须由系统信任的机构签发，并且与地址里的主机名相符。",
     tlsQuicHint:
       "QUIC 会加密所有数据。不做设置时，对方的证书必须由系统信任的机构签发，并且与地址里的主机名相符。",
+  },
+  tunnels: {
+    title: "隧道",
+    own: "本机的隧道",
+    description:
+      "从这里连到另一个 Wormway，让它能访问本机附近的目的地，即使没有人能连到本机。",
+    new: "新建隧道",
+    machines: "接入的机器",
+    machinesHint:
+      "别人连不到的机器（例如在家用路由器后面）主动连到这里，并登录到某个出站；选用那个出站的上游和代理规则，就能访问机器附近的目的地。",
+    newOutbound: "新建隧道出站",
+    noOutbounds:
+      "还没有供机器登录的出站。新建一个后，它的页面会说明怎么接入机器。",
+    noListener: "还没有其他机器能连上的隧道监听器。",
+    nobody: "没有机器在线",
+    outbound: "出站",
+    machine: "机器",
+    state: "状态",
+    up: "已连接",
+    silent: "没有回应",
+    leaving: "即将离开",
+    down: "未连接",
+    starting: "正在连接",
+    since: "自 {{time}}",
+    connection: "连接方式",
+    allow: "目的地",
+    noDatagrams: "不转发数据报（UDP）",
+    open: "使用中",
+    received: "收到",
+    sent: "发出",
+    traffic: "流量",
+    connect: "接入一台机器",
+    connectHint:
+      "这个出站经过的机器。选用它的上游和代理规则，能到达这些机器允许访问的目的地。",
+    way: "入口",
+    wantedHint:
+      "这台服务器经那台机器能到达的地方，除此之外都不行：地址、网段或域名，可以带端口，多个之间用空格隔开。",
+    command: "命令",
+    commandHint: "机器上只需要这个程序",
+    link: "链接",
+    linkHint: "机器上有自己的面板时，在它的「隧道」里使用",
+    pasteHint: "对端出站的页面上有它，粘贴后会自动填好下面的设置。",
+    pasteInvalid: "这不是隧道的链接。",
+    address: "通往",
+    addressHint:
+      "对端 Wormway 的隧道监听器，或它前面的网站：域名或 IP 地址，加上端口。",
+    as: "登录为 {{name}}",
+    name: "对端的出站",
+    nameHint: "对端通往本机的那个出站的名称。多台机器可以用同一个。",
+    password: "密码",
+    passwordHint: "那个出站的密码。$t(outbounds.passwordHint)",
+    allowHint:
+      "对端能到达的地方，除此之外都不行。每行一个地址、网段或域名，可以带端口，如 192.168.1.10:5000、10.0.0.0/24:80,443、nas.lan 或 *.home.lan。",
+    udp: "转发数据报",
+    udpHint: "用于走 UDP 的目的地。关闭后只转发连接。",
+    transport: "传输方式",
+    transportHint:
+      "QUIC 走 UDP，丢包多的线路上依然很快；TLS 走 TCP，更省处理器。经出站或 WebSocket 连接时总是用 TLS。",
+    auto: "QUIC，走不通时改用 TLS",
+    quic: "QUIC",
+    tcp: "TLS",
+    through: "经由",
+    throughHint: "本机的某个出站，例如公司的代理。",
+    websocketHint:
+      "对端 Wormway 在网站或 CDN 后面、由路由放行隧道时使用。经过的内容只有那个 Wormway 能解密。",
+    tlsHint:
+      "与那个网站之间的 TLS。不设置时，它的证书必须由系统信任的机构签发，并与地址里的域名相符。",
   },
   jwt: {
     title: "JWT 设置",

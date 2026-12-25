@@ -33,6 +33,7 @@ import {
 import { LoginPage } from "@/pages/login"
 import { NotFoundPage } from "@/pages/not-found"
 import { OverviewPage } from "@/pages/overview"
+import { TunnelsPage, tunnels } from "@/pages/tunnels"
 import { UsagePage } from "@/pages/usage"
 import { VersionPage } from "@/pages/version"
 import { VersionsPage } from "@/pages/versions"
@@ -73,6 +74,7 @@ export function App() {
             <Route path="consumers/:name" element={<ConsumerPage />} />
             {entityRoutes(rules, <RulesPage />)}
             {entityRoutes(outbounds, <OutboundsPage />)}
+            {entityRoutes(tunnels, <TunnelsPage />)}
             <Route path={`jwt/${NEW}`} element={<EntityEditor kind={jwt} />} />
             <Route path="jwt/:name" element={<EntityEditor kind={jwt} />} />
             <Route path="config" element={<ConfigPage />} />

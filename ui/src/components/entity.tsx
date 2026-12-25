@@ -66,6 +66,8 @@ export interface Kind {
   path: string
   /** The form of one entity. */
   Form: ComponentType
+  /** What the page of entity `name` shows above its form, for kinds with more to show. */
+  About?: ComponentType<{ name: string; entity: JsonObject }>
   /** A new entity before any change. */
   fresh: JsonObject
 }
@@ -80,6 +82,14 @@ export interface Column {
 
 /** Segment of the path of a new entity: no name has it, as names do not take `~`. */
 export const NEW = "~new"
+
+/** What a link to the page of an entity can bring along. */
+export interface Told {
+  /** The version that has just created the entity. */
+  created?: number | null
+  /** The settings that a new entity starts with. */
+  fresh?: JsonObject
+}
 
 /** The entities of `table` by name; none until they are loaded. */
 export function useEntities(table: Table): Record<string, JsonObject> {
@@ -265,11 +275,9 @@ function Editor({
   const location = useLocation()
   const queryClient = useQueryClient()
   const readOnly = useReadOnly()
-  // The version that created the entity, when the page of a new entity led here.
-  const created = (location.state as { created?: number | null } | null)
-    ?.created
+  const { created, fresh = kind.fresh } = (location.state ?? {}) as Told
   const [name, setName] = useState(saved ?? "")
-  const [draft, setDraft] = useState<JsonObject>(loaded?.value ?? kind.fresh)
+  const [draft, setDraft] = useState<JsonObject>(loaded?.value ?? fresh)
   const [etag, setEtag] = useState(loaded?.etag ?? null)
   const [tab, setTab] = useState("form")
   const [json, setJson] = useState("")
@@ -284,10 +292,8 @@ function Editor({
       setEtag(answer.etag)
       void queryClient.invalidateQueries()
       if (creating) {
-        void navigate(`${kind.path}/${name}`, {
-          replace: true,
-          state: { created: answer.value.version },
-        })
+        const state: Told = { created: answer.value.version }
+        void navigate(`${kind.path}/${name}`, { replace: true, state })
       }
     },
   })
@@ -418,6 +424,9 @@ function Editor({
           <RotateCwIcon />
           {t("entity.reload")}
         </Button>
+      )}
+      {loaded !== null && kind.About && (
+        <kind.About name={name} entity={loaded.value} />
       )}
       {creating && (
         <Field className="mb-6 max-w-sm">

@@ -15,7 +15,8 @@ export const en = {
     consumers: "Consumers",
     rules: "Proxy rules",
     outbounds: "Outbounds",
-    config: "Configuration",
+    tunnels: "Tunnels",
+    config: "Config",
     versions: "Versions",
   },
   common: {
@@ -63,6 +64,9 @@ export const en = {
     lastMinute: "Last minute",
     sparkline: "Requests of {{name}} in the last minute",
     targetsDown: "Upstream targets that are unhealthy or taken out: {{count}}",
+    tunnelsDown: "Tunnels of this machine that are not connected: {{count}}",
+    outboundsDeserted:
+      "Outbounds for machines that no machine is connected for: {{count}}",
     certificatesTroubled:
       "Certificates to look at, missing, expiring or failing to renew: {{count}}",
   },
@@ -315,12 +319,12 @@ export const en = {
     actionKind: "What the route does",
     toUpstream: "Pass on to an upstream",
     toSplit: "Share between upstreams",
-    toProxy: "Let clients into a proxy (WebSocket)",
-    proxy: "Proxy",
+    toProxy: "Let in clients of a proxy, or tunnels (WebSocket)",
+    proxy: "Listener",
     proxyHint:
-      "Its clients come in here over WebSocket, next to a website at the same address or through a CDN; the links of the consumers tell them how. The path had better be one that nobody guesses. Requests there that ask for no WebSocket get 404.",
+      "Its clients or machines come in here over WebSocket, next to a website at the same address or through a CDN; the links of the consumers, and those for machines, tell them how. The path had better be one that nobody guesses. Requests there that ask for no WebSocket get 404.",
     noProxies:
-      "There is none yet. First make a listener for Trojan or VLESS; it needs neither an address nor TLS.",
+      "There is none yet. First make a listener for Trojan, VLESS or tunnels; it needs neither an address nor TLS.",
     subscription: "Subscription",
     subscriptionHint:
       "The apps of the consumers fetch what they need to use the proxies, and keep up with changes: links, or a whole configuration for those made of Clash or sing-box. Browsers get a page with codes to scan. The path has to be a prefix such as /sub/, which the token of a consumer follows; the page of each consumer shows its address. The answers hold passwords, so use TLS.",
@@ -484,7 +488,8 @@ export const en = {
       "Addresses of this machine, one per line, used in turn; the system chooses when empty.",
     outbound: "Outbound",
     outboundHint:
-      "How to get to the targets. Another proxy may lead into their network, and looks up their host names then.",
+      "How to get to the targets. Another proxy or a machine that has connected here may lead into their network, and looks up their host names then.",
+    offers: "The machines there let this one get to: {{allow}}",
     timeouts: "Time limits",
     connect: "Connect",
     read: "Read",
@@ -534,6 +539,8 @@ export const en = {
       "One per line, an IP address with a port, such as 0.0.0.0:443 or [::]:443.",
     listenOrRouteHint:
       "One per line, an IP address with a port, such as 0.0.0.0:443 or [::]:443. None are needed if clients come in through a route, over WebSocket; switch TLS off below then, since it is up to the listener of the route.",
+    listenTunnelHint:
+      "One per line, an IP address with a port, such as 0.0.0.0:7443 or [::]:7443. Machines connect over UDP, or over TCP where that does not get through, so firewalls have to let both in. None are needed if they come in through a route, over WebSocket.",
     through: "through route {{route}}",
     protocol: "Protocol",
     tlsPassed: "TLS, passed on",
@@ -544,6 +551,8 @@ export const en = {
       "Where clients reach this listener, if that is another host or port than here. Each goes into the links of the consumers. More ports can follow, as in hy.example.com:443,20000-30000: clients change between them, and a firewall has to pass all of them on to this listener.",
     publicHttpHint:
       "Where browsers and apps reach this listener, if that is another host or port than here. The dashboard shows the addresses of subscriptions with it.",
+    publicTunnelHint:
+      "Where machines reach this listener, if that is another host or port than here, as behind address translation or a relay. Each goes into the links for machines. Empty: the host that the links are asked for at, with the port above.",
     publicName: "Name in the apps",
     protocolHints: {
       http: "HTTP/1.1 and HTTP/2; each request goes by the routes.",
@@ -564,6 +573,8 @@ export const en = {
         "A VLESS server, over TLS. Clients show the UUID of their consumer; to everyone else it looks like the web server chosen below.",
       hysteria2:
         "A Hysteria 2 server, over QUIC, which stays fast where much gets lost on the way. Clients show the password of their consumer; to everyone else it looks like the web server chosen below, over HTTP/3. Firewalls have to let UDP in at these addresses.",
+      tunnel:
+        "Machines that nobody can connect to, such as those behind address translation, connect here instead and sign in for an outbound. Upstreams and proxy rules that choose that one get to destinations near them. Everything is encrypted, without a certificate.",
     },
     mixed: "Proxy: SOCKS5 and HTTP",
     socks5: "Proxy: SOCKS5",
@@ -572,6 +583,7 @@ export const en = {
     trojan: "Proxy: Trojan",
     vless: "Proxy: VLESS",
     hysteria2: "Proxy: Hysteria 2",
+    tunnel: "Tunnels of other machines",
     fallback: "Web server for everyone else",
     fallbackHint:
       "The HTTP listener that answers whoever does not show a password, as if they had connected there: with its routes, access rules and limits.",
@@ -861,7 +873,7 @@ export const en = {
   outbounds: {
     title: "Outbounds",
     description:
-      "Ways out for connections, which proxy rules and upstreams choose: through another proxy, from certain addresses of this machine, or through whichever of several others works best.",
+      "Ways out for connections, which proxy rules and upstreams choose: through another proxy, through a machine that has connected here, from certain addresses of this machine, or through whichever of several others works best.",
     new: "New outbound",
     protocol: "Kind",
     socks5: "Another proxy, with SOCKS5",
@@ -870,11 +882,14 @@ export const en = {
     trojan: "Another proxy, with Trojan",
     vless: "Another proxy, with VLESS",
     hysteria2: "Another proxy, with Hysteria 2",
+    tunnel: "A machine that connects here (tunnel)",
     direct: "Straight, from certain addresses",
     group: "A group of other outbounds",
     leadsTo: "Leads to",
     proxyHint:
       "The other proxy looks names up itself, and decides who gets where: the private networks setting of listeners does not hold for it.",
+    tunnelHint:
+      "A machine that nobody can connect to, such as one behind address translation, connects to a listener for tunnels here and signs in for this outbound. It leads to destinations near that machine, as far as the machine lets others in. Several machines can sign in: each connection goes through the one with the least to do.",
     directHint:
       "Connections go straight to their destination, from the addresses below.",
     groupHint:
@@ -927,6 +942,8 @@ export const en = {
         "What the other proxy knows you by, or a text that stands for one. $t(outbounds.passwordHint)",
       hysteria2:
         "What the other proxy knows you by. Some want a name, a colon and the password here. $t(outbounds.passwordHint)",
+      tunnel:
+        "What machines sign in with, next to the name of this outbound: 16 characters or more. $t(outbounds.passwordHint)",
     },
     method: "Method",
     methodHint: "The one that the other proxy is set up for.",
@@ -942,6 +959,8 @@ export const en = {
         "They go inside of a connection. Without it, datagrams that a rule sends here are dropped.",
       hysteria2:
         "They go over the same connection as everything else, without waiting for one another. Without it, datagrams that a rule sends here are dropped.",
+      tunnel:
+        "They go over the same connection as everything else, to machines that take them. Without it, datagrams that a rule sends here are dropped.",
     },
     hysteria2Hint:
       "One connection over QUIC carries everything, which stays fast where much gets lost on the way.",
@@ -977,6 +996,76 @@ export const en = {
       "Everything goes over TLS here. Without settings, the certificate has to come from an authority that the system knows, for the host name in the address.",
     tlsQuicHint:
       "QUIC encrypts everything. Without settings, the certificate has to come from an authority that the system knows, for the host name in the address.",
+  },
+  tunnels: {
+    title: "Tunnels",
+    own: "Tunnels of this machine",
+    description:
+      "Connections from here to another Wormway, which gets to destinations near this machine that way, even if nobody can connect to this one.",
+    new: "New tunnel",
+    machines: "Machines",
+    machinesHint:
+      "Machines that nobody can connect to, such as those behind address translation, connect here and sign in for an outbound. Upstreams and proxy rules that choose it get to destinations near them.",
+    newOutbound: "New outbound for machines",
+    noOutbounds:
+      "No outbound is for machines yet. The page of one shows how to connect them.",
+    noListener: "There is no listener yet that other machines can connect to.",
+    nobody: "No machine is connected",
+    outbound: "Outbound",
+    machine: "Machine",
+    state: "State",
+    up: "connected",
+    silent: "does not answer",
+    leaving: "about to leave",
+    down: "not connected",
+    starting: "connecting",
+    since: "since {{time}}",
+    connection: "Connection",
+    allow: "Destinations",
+    noDatagrams: "no datagrams (UDP)",
+    open: "In use",
+    received: "Received",
+    sent: "Sent",
+    traffic: "Traffic",
+    connect: "Connect a machine",
+    connectHint:
+      "What this outbound leads through. Upstreams and proxy rules that choose it get to the destinations that these machines let others in to.",
+    way: "Way in",
+    wantedHint:
+      "Where this server gets to through the machine, and nowhere else: addresses, networks and names, with ports or without, and spaces in between.",
+    command: "Command",
+    commandHint: "for a machine that needs nothing but this program",
+    link: "Link",
+    linkHint: "for a machine with a dashboard of its own, under Tunnels",
+    pasteHint:
+      "The page of the outbound at the other end shows it. It fills in the settings below.",
+    pasteInvalid: "This is not the link of a tunnel.",
+    address: "Leads to",
+    addressHint:
+      "The listener for tunnels of the other Wormway, or the web server in front of it: a host name or an IP address, with the port.",
+    as: "as {{name}}",
+    name: "Outbound at the other end",
+    nameHint:
+      "The one there that leads here. Several machines can have the same one.",
+    password: "Password",
+    passwordHint: "The one of that outbound. $t(outbounds.passwordHint)",
+    allowHint:
+      "Where the other end gets to, and nowhere else. One per line: an address, a network or a name, with ports or without, such as 192.168.1.10:5000, 10.0.0.0/24:80,443, nas.lan or *.home.lan.",
+    udp: "Pass datagrams on",
+    udpHint:
+      "For destinations that take UDP. Without it, only connections go through.",
+    transport: "Transport",
+    transportHint:
+      "QUIC goes over UDP and stays fast where much gets lost on the way; TLS goes over TCP and takes less of the processor. It is always TLS through an outbound or over WebSocket.",
+    auto: "QUIC, or TLS if that does not get through",
+    quic: "QUIC",
+    tcp: "TLS",
+    through: "Connect through",
+    throughHint: "One of the outbounds here, such as the proxy of a company.",
+    websocketHint:
+      "For a Wormway behind a web server or a CDN, where a route lets tunnels in. What goes through is encrypted for that Wormway alone.",
+    tlsHint:
+      "With that web server. Without settings, its certificate has to come from an authority that the system knows, for the host name in the address.",
   },
   jwt: {
     title: "JWT settings",

@@ -97,7 +97,7 @@ export function ConsumerLinks({
               hint={t("links.subscriptionsHint")}
             >
               {subscriptions.map(({ route, url, code }) => (
-                <Row key={route} title={route} url={url}>
+                <Row key={route} title={route} text={url}>
                   {code && (
                     <CodeButton
                       onClick={() => setShown({ title: route, code })}
@@ -127,7 +127,7 @@ export function ConsumerLinks({
             </Section>
             <Section title={t("links.links")} hint={t("links.linksHint")}>
               {single.map(({ protocol, name, url, code }) => (
-                <Row key={url} title={name} detail={protocol} url={url}>
+                <Row key={url} title={name} detail={protocol} text={url}>
                   {code && (
                     <CodeButton
                       onClick={() => setShown({ title: name, code })}
@@ -155,7 +155,7 @@ function isLocal(host: string): boolean {
 }
 
 /** Asks for the `host` that leads to this server, which takes effect once it is confirmed. */
-function HostField({
+export function HostField({
   host,
   invalid,
   onChange,
@@ -219,17 +219,18 @@ function Section({
   )
 }
 
-/** An address called `title`, with what can be done with it. */
-function Row({
+/** The secret `text`, such as an address with a password, under a title, with what can be done with
+ * it. */
+export function Row({
   title,
   detail,
-  url,
+  text,
   children,
 }: {
   title: string
   detail?: string
-  url: string
-  children: ReactNode
+  text: string
+  children?: ReactNode
 }) {
   return (
     <div className="flex flex-col gap-1.5">
@@ -239,7 +240,7 @@ function Row({
           <span className="text-muted-foreground text-xs">{detail}</span>
         )}
       </div>
-      <SecretText label={title} text={url}>
+      <SecretText label={title} text={text}>
         {children}
       </SecretText>
     </div>

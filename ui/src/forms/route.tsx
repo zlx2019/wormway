@@ -32,7 +32,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Switch } from "@/components/ui/switch"
-import { isProxy, takesWebSocket } from "@/forms/listener"
+import { isProxy, takesRoutes, takesWebSocket } from "@/forms/listener"
 import { KeySetting } from "@/forms/upstream"
 import type { Json, JsonObject } from "@/lib/api"
 import { getIn, isObject, setIn, without } from "@/lib/draft"
@@ -52,9 +52,8 @@ function useProtocols(): Set<Json> {
 export function RouteForm() {
   const { t } = useTranslation()
   const listeners = useEntities("listeners")
-  // The clients of proxies name their destinations themselves: there is nothing to route.
-  const names = Object.keys(listeners).filter(
-    (name) => !isProxy(listeners[name]?.protocol)
+  const names = Object.keys(listeners).filter((name) =>
+    takesRoutes(listeners[name]?.protocol)
   )
   const protocols = useProtocols()
   const passesOn = [...protocols].some((protocol) => protocol !== "http")
@@ -615,8 +614,8 @@ function ConditionsSetting({
 const SECRET_PATH = 12
 
 /** What the route does: pass requests on to an upstream or to one of several, redirect them,
- * answer them, answer them with files, hand out subscriptions, or let clients into a proxy.
- * Connections can only be passed on. */
+ * answer them, answer them with files, hand out subscriptions, or let clients into a proxy and
+ * machines into a listener for tunnels. Connections can only be passed on. */
 function ActionSetting({ passesOn }: { passesOn: boolean }) {
   const { t } = useTranslation()
   const upstreams = useNames("upstreams")
@@ -831,7 +830,7 @@ function ActionSetting({ passesOn }: { passesOn: boolean }) {
   )
 }
 
-/** The proxy whose clients come in through the route, one of `names`. */
+/** The listener whose clients or machines come in through the route, one of `names`. */
 function ProxySetting({ names }: { names: string[] }) {
   const { t } = useTranslation()
   const { draft } = useDraft()

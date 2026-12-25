@@ -29,7 +29,13 @@ import {
   formatShare,
   formatUptime,
 } from "@/lib/format"
-import { useCertificates, useHealth, useStats, useStatus } from "@/lib/queries"
+import {
+  useCertificates,
+  useHealth,
+  useStats,
+  useStatus,
+  useTunnels,
+} from "@/lib/queries"
 
 /** Overview: version, uptime, configuration and listeners, kept up to date. */
 export function OverviewPage() {
@@ -124,19 +130,24 @@ function Figure({ label, value }: { label: string; value: string }) {
   )
 }
 
-/** What needs a look: targets that get no requests, and certificates that expire soon, are
- * missing or fail to be ordered. Nothing when all is well. */
+/** What needs a look: targets that get no requests, tunnels that are not up at either end, and
+ * certificates that expire soon, are missing or fail to be ordered. Nothing when all is well. */
 function Warnings() {
   const { t } = useTranslation()
   const health = useHealth()
   const certificates = useCertificates()
+  const { outbounds = [], tunnels = [] } = useTunnels().data ?? {}
   const down =
     health.data?.upstreams.flatMap((upstream) =>
       upstream.targets.filter(isDown)
     ).length ?? 0
   const troubled =
     certificates.data?.certificates.filter(isTroubled).length ?? 0
-  if (down === 0 && troubled === 0) {
+  const deserted = outbounds.filter(
+    ({ machines }) => !machines.some((machine) => machine.state === "up")
+  ).length
+  const lost = tunnels.filter((tunnel) => tunnel.state === "down").length
+  if (down + troubled + deserted + lost === 0) {
     return null
   }
   return (
@@ -145,6 +156,20 @@ function Warnings() {
         <State level="critical">
           <Link to="/upstreams" className="hover:underline">
             {t("overview.targetsDown", { count: down })}
+          </Link>
+        </State>
+      )}
+      {lost > 0 && (
+        <State level="critical">
+          <Link to="/tunnels" className="hover:underline">
+            {t("overview.tunnelsDown", { count: lost })}
+          </Link>
+        </State>
+      )}
+      {deserted > 0 && (
+        <State level="warning">
+          <Link to="/tunnels" className="hover:underline">
+            {t("overview.outboundsDeserted", { count: deserted })}
           </Link>
         </State>
       )}

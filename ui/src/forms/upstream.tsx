@@ -25,12 +25,25 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import type { Json, JsonObject } from "@/lib/api"
 import { isObject } from "@/lib/draft"
+import { useTunnels } from "@/lib/queries"
+
+/** Returns the destinations that the machines let others get to which have signed in for the
+ * outbound of the upstream, if it is for machines. */
+function useOffers(): string[] {
+  const outbound = useSetting("outbound").value
+  const outbounds = useTunnels().data?.outbounds ?? []
+  const machines =
+    outbounds.find(({ name }) => name === outbound)?.machines ?? []
+  return [...new Set(machines.flatMap((machine) => machine.allow))].sort()
+}
 
 /** The form of an upstream. */
 export function UpstreamForm() {
   const { t } = useTranslation()
+  const id = useId()
   const balance = useSetting("balance").value
   const outbounds = useNames("outbounds")
+  const offers = useOffers()
   return (
     <FieldGroup>
       <RowsSetting
@@ -40,9 +53,19 @@ export function UpstreamForm() {
         fresh=""
         keep={true}
         render={(item, change, readOnly) => (
-          <TargetRow item={item} change={change} readOnly={readOnly} />
+          <TargetRow
+            item={item}
+            change={change}
+            readOnly={readOnly}
+            offers={id}
+          />
         )}
       />
+      <datalist id={id}>
+        {offers.filter(isTarget).map((offer) => (
+          <option key={offer} value={offer} />
+        ))}
+      </datalist>
       <SelectSetting
         path="balance"
         label={t("upstreams.balance")}
@@ -92,7 +115,11 @@ export function UpstreamForm() {
       <SelectSetting
         path="outbound"
         label={t("upstreams.outbound")}
-        hint={t("upstreams.outboundHint")}
+        hint={
+          offers.length === 0
+            ? t("upstreams.outboundHint")
+            : t("upstreams.offers", { allow: offers.join(", ") })
+        }
         options={[
           { value: "direct", label: t("rules.direct") },
           ...outbounds.map((name) => ({ value: name, label: name })),
@@ -255,15 +282,23 @@ export function TlsSection({
   )
 }
 
-/** A target of the upstream: its address, and the settings that differ from the defaults. */
+/** Whether `offer`, what a machine lets others get to, is one address with one port. */
+function isTarget(offer: string): boolean {
+  return /^([^:*/[\]]+|\[[^\]/]+\]):\d+$/.test(offer)
+}
+
+/** A target of the upstream: its address, and the settings that differ from the defaults. The list
+ * `offers` has addresses to choose from. */
 function TargetRow({
   item,
   change,
   readOnly,
+  offers,
 }: {
   item: Json
   change: (next: Json) => void
   readOnly: boolean
+  offers: string
 }) {
   const { t } = useTranslation()
   const id = useId()
@@ -288,6 +323,7 @@ function TargetRow({
     <>
       <Input
         value={String(target.address ?? "")}
+        list={offers}
         placeholder="10.0.0.1:8080"
         className="font-mono"
         disabled={readOnly}

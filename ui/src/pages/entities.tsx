@@ -3,6 +3,7 @@ import type { TFunction } from "i18next"
 import { RefreshCwIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
+import { State } from "@/components/charts"
 import { EntityList, type Kind, useWaysTo } from "@/components/entity"
 import {
   AcmeProgress,
@@ -10,6 +11,7 @@ import {
   MemberState,
   TargetState,
 } from "@/components/states"
+import { MachineState, OutboundMachines } from "@/components/tunnels"
 import { Button } from "@/components/ui/button"
 import { CertificateForm } from "@/forms/certificate"
 import { JwtForm } from "@/forms/jwt"
@@ -18,9 +20,20 @@ import { OutboundForm } from "@/forms/outbound"
 import { RouteForm } from "@/forms/route"
 import { RuleForm } from "@/forms/rule"
 import { UpstreamForm } from "@/forms/upstream"
-import { api, type GroupHealth, type Json, type JsonObject } from "@/lib/api"
+import {
+  api,
+  type GroupHealth,
+  type Json,
+  type JsonObject,
+  type Machine,
+} from "@/lib/api"
 import { getIn, isObject } from "@/lib/draft"
-import { useCertificates, useGroups, useHealth } from "@/lib/queries"
+import {
+  useCertificates,
+  useGroups,
+  useHealth,
+  useTunnels,
+} from "@/lib/queries"
 
 /** The routes, edited with their form. */
 export const routes: Kind = {
@@ -75,6 +88,7 @@ export const outbounds: Kind = {
   table: "outbounds",
   path: "/outbounds",
   Form: OutboundForm,
+  About: OutboundMachines,
   fresh: { protocol: "socks5", address: "" },
 }
 
@@ -285,6 +299,9 @@ export function OutboundsPage() {
   const groups = new Map(
     useGroups().data?.groups.map((group) => [group.name, group]) ?? []
   )
+  const crews = new Map(
+    useTunnels().data?.outbounds.map((one) => [one.name, one.machines]) ?? []
+  )
   return (
     <EntityList
       table="outbounds"
@@ -306,6 +323,9 @@ export function OutboundsPage() {
         {
           title: t("outbounds.leadsTo"),
           render: (outbound, name) => {
+            if (outbound.protocol === "tunnel") {
+              return <Crew machines={crews.get(name) ?? []} />
+            }
             if (!isObject(outbound.group)) {
               return String(outbound.address ?? "—")
             }
@@ -323,6 +343,25 @@ export function OutboundsPage() {
         },
       ]}
     />
+  )
+}
+
+/** The `machines` that have signed in for an outbound, and whether they are still there. */
+function Crew({ machines }: { machines: Machine[] }) {
+  const { t } = useTranslation()
+  if (machines.length === 0) {
+    return <State level="warning">{t("tunnels.nobody")}</State>
+  }
+  return (
+    <div className="flex max-h-60 flex-col gap-1 overflow-y-auto">
+      {machines.map((machine) => (
+        <MachineState key={machine.id} machine={machine}>
+          <span className="font-mono text-xs">
+            {machine.host ?? machine.address}
+          </span>
+        </MachineState>
+      ))}
+    </div>
   )
 }
 

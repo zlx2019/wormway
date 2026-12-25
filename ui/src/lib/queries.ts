@@ -77,17 +77,40 @@ export function useConsumers() {
   })
 }
 
-/** What the apps of consumer `name` need, with `host` for the listeners whose settings do not tell
- * where clients reach them. Without one, and if nothing else tells, it is the one of this page. */
+/** The machines that have signed in for outbounds and the tunnels that this one makes, refreshed
+ * while shown. */
+export function useTunnels() {
+  return useQuery({
+    queryKey: ["tunnels"],
+    queryFn: api.tunnels,
+    refetchInterval: STATUS_INTERVAL,
+  })
+}
+
+/** Loads links with `load`, which takes the host for the listeners whose settings do not tell where
+ * others reach them. Without `host`, and if nothing else tells, it is the one of this page. */
+async function loadLinks<T extends { host: string | null }>(
+  load: (host?: string) => Promise<T>,
+  host: string | undefined
+): Promise<T> {
+  const links = await load(host)
+  return links.host === null ? load(window.location.hostname) : links
+}
+
+/** What the apps of consumer `name` need, with `host` as `loadLinks` takes it. */
 export function useLinks(name: string, host: string | undefined) {
   return useQuery({
     queryKey: ["links", name, host],
-    queryFn: async () => {
-      const links = await api.links(name, host)
-      return links.host === null
-        ? api.links(name, window.location.hostname)
-        : links
-    },
+    queryFn: () => loadLinks((host) => api.links(name, host), host),
+    placeholderData: keepPreviousData,
+  })
+}
+
+/** What machines sign in for outbound `name` with, with `host` as `loadLinks` takes it. */
+export function useMachineLinks(name: string, host: string | undefined) {
+  return useQuery({
+    queryKey: ["machine-links", name, host],
+    queryFn: () => loadLinks((host) => api.machineLinks(name, host), host),
     placeholderData: keepPreviousData,
   })
 }

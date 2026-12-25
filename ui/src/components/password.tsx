@@ -37,6 +37,11 @@ export function randomText(length: number): string {
   return text
 }
 
+/** Makes a random password. */
+export function randomPassword(): string {
+  return randomText(LENGTH)
+}
+
 /** Makes a random key of `length` bytes, in Base64. */
 export function randomKey(length: number): string {
   return btoa(
@@ -124,7 +129,7 @@ export function PasswordFields({
             variant="outline"
             onClick={() => {
               setShown(true)
-              onChange({ ...value, text: randomText(LENGTH) })
+              onChange({ ...value, text: randomPassword() })
             }}
           >
             <DicesIcon />

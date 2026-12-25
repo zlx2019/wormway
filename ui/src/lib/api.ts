@@ -69,6 +69,7 @@ export type Table =
   | "jwt"
   | "rules"
   | "outbounds"
+  | "tunnels"
 
 /** A value with its entity tag, which a change sends back to guard against overwriting. */
 export interface Tagged<T> {
@@ -150,6 +151,61 @@ export interface MemberHealth {
 export interface GroupHealth {
   name: string
   members: MemberHealth[]
+}
+
+/** The connection that carries a tunnel, and what goes through it. */
+export interface TunnelLink {
+  /** The address of the other end. */
+  address: string
+  over: "quic" | "tls" | "websocket"
+  /** How long it takes to get there and back, in seconds; null if nobody knows. */
+  latency: number | null
+  /** The connections, and the ways for datagrams. */
+  streams: number
+  /** The bytes that have come from the other end, and those that have gone there. */
+  received: number
+  sent: number
+}
+
+/** A machine that has signed in for an outbound. */
+export interface Machine extends TunnelLink {
+  id: string
+  /** Its name; null if it has not told that. */
+  host: string | null
+  version: string
+  /** Where it lets this one get to. */
+  allow: string[]
+  /** Whether it passes datagrams on. */
+  udp: boolean
+  since: string
+  /** One that is silent gets nothing new until it answers, and one that is leaving neither. */
+  state: "up" | "silent" | "leaving"
+}
+
+/** A tunnel that this machine makes. */
+export interface TunnelStatus {
+  name: string
+  state: "up" | "down" | "starting"
+  since: string | null
+  reason: string | null
+  /** Null unless it is up. */
+  link: TunnelLink | null
+}
+
+/** Answer of `GET /api/v1/status/tunnels`: tunnels at both ends. */
+export interface TunnelsStatus {
+  /** The outbounds that machines sign in for. */
+  outbounds: { name: string; machines: Machine[] }[]
+  tunnels: TunnelStatus[]
+}
+
+/** Answer of `GET /api/v1/outbounds/{name}/links`: what machines sign in for an outbound with. The
+ * links hold its password. */
+export interface MachineLinks {
+  /** The host that leads to the listeners without a public address; null if nobody knows any. */
+  host: string | null
+  /** One for each way into a listener for tunnels. */
+  links: { listener: string; name: string; url: string }[]
 }
 
 /** A certificate of the configuration, the one presented and how ACME is doing with it. */
@@ -442,6 +498,14 @@ export const api = {
   /** Looks at every member of the group `name`, and returns what has come of it. */
   checkGroup: (name: string) =>
     request<GroupHealth>(`/outbounds/${name}/check`, { method: "POST" }),
+
+  /** The machines that have signed in, and the tunnels that this one makes. */
+  tunnels: () => request<TunnelsStatus>("/status/tunnels"),
+
+  /** What machines sign in for the outbound `name` with, with `host` for the listeners whose settings
+   * do not tell where machines reach them. */
+  machineLinks: (name: string, host?: string) =>
+    request<MachineLinks>(`/outbounds/${name}/links${query({ host })}`),
 
   /** The certificates of the configuration in effect and how they are doing. */
   certificates: () =>

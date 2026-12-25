@@ -17,6 +17,7 @@ import {
   useSetting,
 } from "@/components/draft"
 import { useNames } from "@/components/entity"
+import { randomPassword } from "@/components/password"
 import {
   Field,
   FieldDescription,
@@ -67,6 +68,17 @@ const PROTOCOLS = {
   trojan: ["group", "username", "method", "hysteria2", "pipelining"],
   vless: ["group", "username", "method", "hysteria2", "pipelining"],
   hysteria2: ["group", "username", "method", "websocket", "pipelining"],
+  tunnel: [
+    "group",
+    "bind",
+    "address",
+    "username",
+    "method",
+    "hysteria2",
+    "tls",
+    "websocket",
+    "pipelining",
+  ],
   direct: ["group", ...OF_PROXIES],
   group: ["bind", ...OF_PROXIES],
 } as const
@@ -98,8 +110,14 @@ export function OutboundForm() {
     update((current) => {
       const rest = without(current, PROTOCOLS[next])
       const changed: JsonObject = { ...rest, protocol: next }
+      if (next === "tunnel" || current.protocol === "tunnel") {
+        // What machines sign in with here is nothing to show to other proxies.
+        delete changed.password
+      }
       if (next === "group") {
         changed.group ??= { members: [] }
+      } else if (next === "tunnel") {
+        changed.password = randomPassword()
       } else if (isSealed(next)) {
         changed.password ??= { env: "" }
       } else if (changed.username === undefined) {
@@ -112,8 +130,10 @@ export function OutboundForm() {
   const hints = {
     direct: t("outbounds.directHint"),
     group: t("outbounds.groupHint"),
+    tunnel: t("outbounds.tunnelHint"),
   }
-  const isProxy = protocol !== "direct" && protocol !== "group"
+  const isProxy =
+    protocol !== "direct" && protocol !== "group" && protocol !== "tunnel"
   return (
     <FieldGroup>
       <Choice
@@ -127,6 +147,7 @@ export function OutboundForm() {
           { value: "trojan", label: t("outbounds.trojan") },
           { value: "vless", label: t("outbounds.vless") },
           { value: "hysteria2", label: t("outbounds.hysteria2") },
+          { value: "tunnel", label: t("outbounds.tunnel") },
           { value: "direct", label: t("outbounds.direct") },
           { value: "group", label: t("outbounds.group") },
         ]}
@@ -153,7 +174,17 @@ export function OutboundForm() {
         </>
       )}
       {protocol === "hysteria2" && <Hysteria2Settings />}
-      {isProxy && protocol !== "http_proxy" && (
+      {protocol === "tunnel" && (
+        <SecretSetting
+          path="password"
+          label={t("outbounds.password")}
+          hint={t("outbounds.passwordHints.tunnel")}
+          variable="HOME_PASSWORD"
+          file="secrets/home.password"
+          generate={randomPassword}
+        />
+      )}
+      {(protocol === "tunnel" || isProxy) && protocol !== "http_proxy" && (
         <SwitchSetting
           path="udp"
           label={t("outbounds.udp")}
@@ -168,7 +199,7 @@ export function OutboundForm() {
           hint={t("outbounds.pipeliningHint")}
         />
       )}
-      {protocol !== "group" && (
+      {protocol !== "group" && protocol !== "tunnel" && (
         <LinesSetting
           path="bind"
           label={t("outbounds.bind")}
@@ -181,7 +212,7 @@ export function OutboundForm() {
       )}
       {(protocol === "trojan" || protocol === "vless") && (
         <>
-          <WebSocketSection />
+          <WebSocketSection hint={t("outbounds.websocketHint")} />
           <TlsSection hint={t("outbounds.tlsNeededHint")} needed={true} />
         </>
       )}
@@ -322,14 +353,14 @@ function Hysteria2Settings() {
   )
 }
 
-/** How a proxy behind a web server or a CDN is asked for, if it is. */
-function WebSocketSection() {
+/** How something behind a web server or a CDN is asked for, if it is, as `hint` explains. */
+export function WebSocketSection({ hint }: { hint: string }) {
   const { t } = useTranslation()
   return (
     <Section
       path="websocket"
       title="WebSocket"
-      hint={t("outbounds.websocketHint")}
+      hint={hint}
       initial={{ path: "/" }}
     >
       <TextSetting
