@@ -1,0 +1,36 @@
+[package]
+name = "wormway-tunnel"
+description = "The links of tunnels: a machine that nobody can connect to signs in, and is asked for connections"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+bytes.workspace = true
+h2.workspace = true
+http.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
+tokio-rustls.workspace = true
+wormway-protocols.workspace = true
+wormway-quic.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }
+wormway-testing.workspace = true
+wormway-tls.workspace = true
+
+[lints]
+workspace = true

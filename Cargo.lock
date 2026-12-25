@@ -5293,6 +5293,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "wormway-tunnel"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "h2",
+ "http",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "wormway-protocols",
+ "wormway-quic",
+ "wormway-testing",
+ "wormway-tls",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
