@@ -173,15 +173,10 @@ async fn passes_failures_on() {
     let told: Vec<_> = near
         .map(|line| (line["status"].clone(), line["error"].clone()))
         .collect();
+    let code = if cfg!(target_os = "macos") { 61 } else { 111 };
     let unreachable = format!(
-        "outbound \"office\": cannot reach the proxy {nobody}: Connection refused (os error 61)"
+        "outbound \"office\": cannot reach the proxy {nobody}: Connection refused (os error {code})"
     );
-    // The number is that of macOS.
-    let unreachable = if cfg!(target_os = "macos") {
-        unreachable
-    } else {
-        unreachable.replace("61", "111")
-    };
     let refused = "outbound \"office\": the proxy says: connection refused";
     let unknown = "outbound \"office\": the proxy says: host unreachable";
     let password = "outbound \"office\": the proxy refused the name and the password";
