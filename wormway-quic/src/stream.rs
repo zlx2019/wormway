@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use quinn::{ConnectionError, ReadError, RecvStream, SendStream, WriteError};
+use quinn::{Connection, ConnectionError, ReadError, RecvStream, SendStream, VarInt, WriteError};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
@@ -60,6 +60,14 @@ impl Stream {
                 () = broken.notified() => {}
             }
         }
+    }
+}
+
+/// Closes `connection` with `code`, unless it is over already. Then it stays at the reason for that,
+/// which would be lost to whatever is still open: it would look like our doing.
+pub fn close(connection: &Connection, code: VarInt) {
+    if connection.close_reason().is_none() {
+        connection.close(code, b"");
     }
 }
 

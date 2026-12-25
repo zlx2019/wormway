@@ -12,6 +12,6 @@ mod transport;
 pub use crate::congestion::Speed;
 pub use crate::salamander::Salamander;
 pub use crate::socket::Socket;
-pub use crate::stream::Stream;
+pub use crate::stream::{Stream, close};
 pub use crate::tls::server_crypto;
 pub use crate::transport::transport;

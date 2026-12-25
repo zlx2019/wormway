@@ -738,7 +738,7 @@ impl Drop for Keeper {
     fn drop(&mut self) {
         self.link.0.note_leaving();
         if let Engine::Quic { connection, .. } = &self.engine {
-            connection.close(NO_ERROR, b"");
+            wormway_quic::close(connection, NO_ERROR);
         }
     }
 }
@@ -825,7 +825,7 @@ pub async fn admit_quic(
             // Closing the connection would lose what the agent is to hear.
             let _ = control.shutdown().await;
             let _ = timeout(FAREWELL, control.delivered()).await;
-            connection.close(NO_ERROR, b"");
+            wormway_quic::close(&connection, NO_ERROR);
             Err(error)
         }
     }

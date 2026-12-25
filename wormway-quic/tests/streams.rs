@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
-use wormway_quic::{Speed, Stream};
+use wormway_quic::{Speed, Stream, close};
 
 use crate::common::{Line, Pair};
 
@@ -81,6 +81,27 @@ async fn breaks_off() {
         assert_eq!(broken.kind(), io::ErrorKind::ConnectionReset);
         let broken = client.write_all(b"more").await.unwrap_err();
         assert_eq!(broken.kind(), io::ErrorKind::ConnectionReset);
+    };
+    timeout(LIMIT, exchange).await.unwrap();
+}
+
+/// Closing a connection makes no difference to its streams if the other side has done so before.
+#[tokio::test(start_paused = true)]
+async fn keeps_the_reason() {
+    let exchange = async {
+        let (_client, mut server, pair) = stream().await;
+        pair.client.close(0_u32.into(), b"");
+        pair.server.closed().await;
+        close(&pair.server, 0_u32.into());
+        let gone = server.read_u8().await.unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::BrokenPipe);
+
+        let (mut client, mut server, pair) = stream().await;
+        close(&pair.server, 0_u32.into());
+        let gone = server.read_u8().await.unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::ConnectionAborted);
+        let gone = client.read_u8().await.unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::BrokenPipe);
     };
     timeout(LIMIT, exchange).await.unwrap();
 }

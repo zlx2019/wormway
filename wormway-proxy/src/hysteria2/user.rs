@@ -129,7 +129,7 @@ impl User {
                 break;
             }
         }
-        self.connection.close(NO_ERROR, b"");
+        wormway_quic::close(&self.connection, NO_ERROR);
         // Whatever is open notices by itself, and the access log gets to know why it has ended.
         let ended = async {
             while streams.join_next().await.is_some() {}

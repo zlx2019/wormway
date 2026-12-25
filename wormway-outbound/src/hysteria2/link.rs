@@ -436,7 +436,7 @@ impl Keeper {
             }
         };
         link.retire();
-        link.connection.close(NO_ERROR, b"");
+        wormway_quic::close(&link.connection, NO_ERROR);
         ended
     }
 }
