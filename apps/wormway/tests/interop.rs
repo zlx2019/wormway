@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use wormway_testing::free_port;
 
 use crate::common::{PATIENCE, Wormway, get, temp_config, write_certificate};
 
@@ -108,11 +109,6 @@ fn bind() -> (TcpListener, UdpSocket, SocketAddr) {
     }
 }
 
-/// Returns such a port, which nobody has a moment later either, or so one hopes.
-fn free_port() -> u16 {
-    bind().2.port()
-}
-
 /// Starts a destination that sends back whatever it gets, over TCP and over UDP.
 fn site() -> SocketAddr {
     let (listener, socket, address) = bind();
@@ -166,7 +162,9 @@ fn goes_through(way: &str, port: u16, site: SocketAddr) {
     let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let limited = socket.set_read_timeout(Some(PATIENCE));
     limited.expect("set the read timeout");
-    for size in [1, 1200, 8000] {
+    // The last one comes in several packets. Newer versions of mihomo pass on no more than 4096 bytes
+    // at once with Hysteria 2, as Hysteria itself does.
+    for size in [1, 1200, 4000] {
         let datagram = [&[0, 0, 0, 1, 127, 0, 0, 1], &to[..], &bytes[..size]].concat();
         let sent = socket.send_to(&datagram, ("127.0.0.1", relay));
         sent.expect("send a datagram");
