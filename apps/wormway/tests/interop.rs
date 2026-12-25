@@ -65,8 +65,14 @@ struct Mihomo {
 }
 
 impl Mihomo {
-    /// Starts `program` with `config` in `dir`, and returns once it listens on `port`.
-    fn start(program: &Path, dir: &Path, config: &Value, port: u16) -> Self {
+    /// Starts `program` with `config` in `dir`, and returns once it gets others to `site`. It listens
+    /// some time before that, and hangs up on everybody until then.
+    fn start(program: &Path, dir: &Path, mut config: Value, site: SocketAddr) -> Self {
+        let port = free_port();
+        let straight = json!({ "name": "straight", "type": "mixed", "listen": "127.0.0.1",
+                               "port": port, "proxy": "DIRECT" });
+        let listeners = config["listeners"].as_array_mut();
+        listeners.expect("its listeners").push(straight);
         // JSON is YAML too.
         let file = dir.join("mihomo.yaml");
         std::fs::write(&file, config.to_string()).expect("write the configuration of mihomo");
@@ -78,8 +84,8 @@ impl Mihomo {
         let child = command.stderr(output).spawn().expect("start mihomo");
         let mihomo = Self { child, log };
         let deadline = Instant::now() + PATIENCE;
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "mihomo does not listen");
+        while !leads_to(site, port) {
+            assert!(Instant::now() < deadline, "mihomo leads nowhere");
             thread::sleep(Duration::from_millis(20));
         }
         mihomo
@@ -140,6 +146,23 @@ fn ask(port: u16, command: u8, destination: &[u8]) -> (TcpStream, u16) {
     stream.read_exact(&mut reply[2..]).expect("its reply");
     assert_eq!(reply[..6], [5, 0, 5, 0, 0, 1], "the proxy does not agree");
     (stream, u16::from_be_bytes([reply[10], reply[11]]))
+}
+
+/// Whether the SOCKS5 proxy on `port` gets a byte to `site` and back.
+fn leads_to(site: SocketAddr, port: u16) -> bool {
+    let exchange = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(PATIENCE))?;
+        let mut answers = [0; 13];
+        stream.write_all(&[5, 1, 0])?;
+        stream.read_exact(&mut answers[..2])?;
+        let to = site.port().to_be_bytes();
+        stream.write_all(&[&[5, 1, 0, 1, 127, 0, 0, 1], &to[..]].concat())?;
+        stream.read_exact(&mut answers[2..12])?;
+        stream.write_all(b"?")?;
+        stream.read_exact(&mut answers[12..])
+    };
+    exchange().is_ok()
 }
 
 /// Gets to `site` through the SOCKS5 proxy on `port`, which leads there by `way`: by name over TCP,
@@ -278,9 +301,8 @@ fn takes_mihomo_in() {
     let entrances: Vec<_> = entrances.collect();
     let config = json!({ "log-level": "debug", "ipv6": false,
                          "proxies": proxies, "listeners": entrances });
-    let (_, last) = ways.last().expect("a way");
-    let _mihomo = Mihomo::start(&program, dir, &config, *last);
     let site = site();
+    let _mihomo = Mihomo::start(&program, dir, config, site);
     for (name, port) in ways {
         goes_through(name, port, site);
     }
@@ -356,15 +378,12 @@ fn gets_through_mihomo() {
             ),
         ),
     ];
-    let (mut text, mut entrances, mut last) = (START.to_owned(), Vec::new(), 0);
+    let (mut text, mut entrances) = (START.to_owned(), Vec::new());
     for (name, (mut inbound, outbound)) in servers.clone() {
         let port = free_port();
         inbound["name"] = json!(name);
         inbound["listen"] = json!("127.0.0.1");
         inbound["port"] = json!(port);
-        if inbound["type"] != "hysteria2" {
-            last = port;
-        }
         entrances.push(inbound);
         text.push_str(&format!(
             "[listeners.{name}]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"socks5\"\nproxy = {{ auth = false }}\n\
@@ -377,11 +396,11 @@ fn gets_through_mihomo() {
     write_certificate(dir, "site");
     let config = json!({ "log-level": "debug", "ipv6": false, "mode": "direct",
                          "hosts": { "site.test": "127.0.0.1" }, "listeners": entrances });
-    let _mihomo = Mihomo::start(&program, dir, &config, last);
+    let site = site();
+    let _mihomo = Mihomo::start(&program, dir, config, site);
     let mut wormway = Wormway::start(&path);
     wormway.wait_for("Wormway is ready");
     let log = wormway.drain();
-    let site = site();
     for (name, _) in &servers {
         let listening = format!("listening listener={name} addr=");
         let line = log.iter().find_map(|line| line.split_once(&listening));
