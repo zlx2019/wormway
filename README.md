@@ -11,7 +11,7 @@ A programmable network traffic proxy **library**, plus a ready-to-run **applicat
 | Pillar | What it covers |
 |---|---|
 | Gateway | Reverse proxy, forward proxy and load balancing (HTTP/1.1, HTTP/2, gRPC, WebSocket), TLS with ACME, rate limiting, authentication (Basic, API keys, JWT), health checks. The L7 engine is based on [Pingora](https://github.com/cloudflare/pingora). |
-| Proxy protocols | First batch: SOCKS5, HTTP CONNECT, Shadowsocks, Trojan, VLESS, Hysteria2. More protocols later. |
+| Proxy protocols | First batch: SOCKS5, HTTP CONNECT, Shadowsocks, Trojan, VLESS, Hysteria 2. More protocols later. |
 | Reverse tunnels | Publish services that live behind NAT through the gateway. |
 | Dashboard | A web UI and an Admin API for configuration, certificates, users and traffic. |
 
@@ -21,8 +21,8 @@ Out of scope for now: end-user proxy clients (TUN, system proxy, client-side rul
 
 ## What works today
 
-The gateway is done, and so is the proxy for SOCKS5 and HTTP. The encrypted proxy protocols
-(Shadowsocks, Trojan, VLESS and Hysteria2) and the reverse tunnels are not started.
+The gateway is done, and so are the proxies: for SOCKS5 and HTTP, and the encrypted ones for
+Shadowsocks, Trojan, VLESS and Hysteria 2. The reverse tunnels are not started.
 
 As a gateway, `wormway run` can stand in for Nginx in front of a few sites:
 
@@ -54,11 +54,20 @@ As a proxy, it is a way out for people and machines:
 
 - SOCKS5, with datagrams, and HTTP, with `CONNECT` and plain requests: on a port each or on the
   same one, and for HTTP over TLS and HTTP/2 as well.
+- Shadowsocks (the methods of 2022 and the older ones), Trojan, VLESS and Hysteria 2, with
+  datagrams, for the apps that speak them. To whoever knows no password, the last three can be a web
+  server like any other, with the routes of the gateway. Trojan and VLESS also come in over
+  WebSocket, at a path of a website or through a CDN.
+- Hysteria 2 with a congestion control of its own, which finds out how fast a line is and stays
+  there when much gets lost, and does not fill the queues of the line.
 - Consumers that sign in with a name and a password, with a traffic quota per day, week or month,
   an end date, and limits on their connections and their speed.
+- Links, codes to scan and a subscription for each consumer: as links, or as a configuration for the
+  apps made of mihomo (Clash) or sing-box, with rules and groups of your own if you like.
 - Rules by name, address, port, client and consumer: straight to the destination, nowhere, or
-  through another proxy, which upstreams of the gateway can use too. The network that Wormway is in
-  stays out of reach unless a listener opens it.
+  through another proxy with any of these protocols, which upstreams of the gateway can use too.
+  Groups of those take the fastest that works, the first, or each in turn. The network that Wormway
+  is in stays out of reach unless a listener opens it.
 - Names looked up by the name servers of the system or by others, over TLS or HTTPS if they offer
   it.
 - What every consumer and listener uses, by hour, day and month, and the connections that are open,
@@ -117,11 +126,11 @@ dynamic settings live in the database instead, where the dashboard, the Admin AP
 
 | Path | Content |
 |---|---|
-| `wormway-*/` | Library crates, one directory each: `wormway-core` (configuration model and route matching), `wormway-runtime` (listeners, configuration reloads and graceful shutdown), `wormway-gateway` (the gateway: HTTP on Pingora, and TCP, TLS and UDP passed on, with routes and load-balanced upstreams), `wormway-proxy` (the proxies for SOCKS5, HTTP and Shadowsocks, and their rules), `wormway-protocols` (the messages of the encrypted proxy protocols), `wormway-outbound` (the ways out: straight, or through other proxies), `wormway-accounts` (consumers: passwords, quotas and limits), `wormway-dns` (names looked up for the proxies), `wormway-tls` (certificates picked by the host name the client sends), `wormway-acme` (certificates from Let's Encrypt and other ACME certificate authorities, renewed before they expire) and `wormway-control` (SQLite storage with configuration versions, the Admin API, Prometheus metrics and the dashboard); `wormway-testing` makes input for their tests. |
+| `wormway-*/` | Library crates, one directory each: `wormway-core` (configuration model and route matching), `wormway-runtime` (listeners, configuration reloads and graceful shutdown), `wormway-gateway` (the gateway: HTTP on Pingora, and TCP, TLS and UDP passed on, with routes and load-balanced upstreams), `wormway-proxy` (the proxies and their rules), `wormway-protocols` (the messages of the encrypted proxy protocols), `wormway-quic` (QUIC for Hysteria 2: sockets, TLS and congestion control), `wormway-outbound` (the ways out: straight, or through other proxies and groups of them), `wormway-accounts` (consumers: passwords, quotas and limits), `wormway-share` (links, subscriptions and codes to scan for the consumers), `wormway-dns` (names looked up for the proxies), `wormway-tls` (certificates picked by the host name the client sends), `wormway-acme` (certificates from Let's Encrypt and other ACME certificate authorities, renewed before they expire) and `wormway-control` (SQLite storage with configuration versions, the Admin API, Prometheus metrics and the dashboard); `wormway-testing` makes input for their tests. |
 | `apps/wormway/` | The `wormway` binary: `wormway run` (the gateway, the proxies, the Admin API and the dashboard), `wormway check` (validate a configuration file), `wormway schema`, and `wormway config export` and `wormway config apply` (the dynamic settings of a running Wormway, through its Admin API). |
 | `ui/` | The dashboard (React and TypeScript). Wormway serves it under `/ui/` on the Admin API address, `http://127.0.0.1:9872/ui/` by default, and asks for the Admin API token. |
-| `benches/` | How performance is measured against Nginx on one Linux machine: the method, and `bench.py`, which runs the scenarios (request rates, TLS handshakes, connections and datagrams passed on, the proxies, memory of idle connections, configuration reloads, CPU profiles) and records the test environment; the latest results are in `benches/RESULTS.md`. |
-| `examples/` | Configurations to start from, one directory each: `web-server` answers like a fresh Nginx, with a welcome page and a 404 page; `reverse-proxy` puts HTTPS with a certificate from Let's Encrypt in front of an application on two machines, with health checks and a rate limit; `frontend` serves the build of a single-page application and passes `/api/` on to its backend; `port-forwarding` passes a database, HTTPS by host name and a name server on to other machines; `proxy-server` is a SOCKS5 and HTTP proxy for a few people, with passwords, quotas and rules. |
+| `benches/` | How performance is measured on one Linux machine, against Nginx, and against mihomo for the encrypted proxies: the method, and `bench.py`, which runs the scenarios (request rates, TLS handshakes, connections and datagrams passed on, the proxies, memory of idle connections, configuration reloads, CPU profiles) and records the test environment; the latest results are in `benches/RESULTS.md`. |
+| `examples/` | Configurations to start from, one directory each: `web-server` answers like a fresh Nginx, with a welcome page and a 404 page; `reverse-proxy` puts HTTPS with a certificate from Let's Encrypt in front of an application on two machines, with health checks and a rate limit; `frontend` serves the build of a single-page application and passes `/api/` on to its backend; `port-forwarding` passes a database, HTTPS by host name and a name server on to other machines; `proxy-server` is a SOCKS5 and HTTP proxy for a few people, with passwords, quotas and rules; `encrypted-proxies` puts Trojan, Hysteria 2 and VLESS behind a website on port 443, with a subscription for the apps, and has the other end for machines without an app. |
 | `wormway.example.toml` | Example configuration. |
 | `wormway.schema.json` | JSON Schema of the configuration file, generated by `wormway schema`. Editors use it for completion and validation, for example VS Code with Even Better TOML through the `#:schema` line at the top of the example. |
 

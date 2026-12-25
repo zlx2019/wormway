@@ -11,7 +11,7 @@
 | 支柱 | 内容 |
 |---|---|
 | 网关 | 反向代理、正向代理与负载均衡（HTTP/1.1、HTTP/2、gRPC、WebSocket），TLS 与 ACME，限流，鉴权（Basic、API Key、JWT），健康检查。L7 引擎基于 [Pingora](https://github.com/cloudflare/pingora)。 |
-| 代理协议 | 首批：SOCKS5、HTTP CONNECT、Shadowsocks、Trojan、VLESS、Hysteria2，之后按需增加。 |
+| 代理协议 | 首批：SOCKS5、HTTP CONNECT、Shadowsocks、Trojan、VLESS、Hysteria 2，之后按需增加。 |
 | 反向隧道 | 把位于 NAT 后的服务通过网关对外发布。 |
 | 面板 | Web 界面与 Admin API，管理配置、证书、用户与流量。 |
 
@@ -21,7 +21,7 @@
 
 ## 现在能用的
 
-网关已经完成，SOCKS5 与 HTTP 代理也已完成；加密代理协议（Shadowsocks、Trojan、VLESS、Hysteria2）和反向隧道还没有开始。
+网关已经完成，代理也已完成：SOCKS5 与 HTTP，以及加密的 Shadowsocks、Trojan、VLESS、Hysteria 2。反向隧道还没有开始。
 
 作为网关，`wormway run` 可以在几个站点前面替代 Nginx：
 
@@ -38,8 +38,11 @@
 作为代理，它为人和机器提供出口：
 
 - SOCKS5（包括 UDP）与 HTTP（`CONNECT` 和普通请求），各用一个端口或共用一个端口；HTTP 代理还可以走 TLS 与 HTTP/2。
+- Shadowsocks（2022 系列与旧的加密方法）、Trojan、VLESS、Hysteria 2，都支持 UDP，供使用这些协议的应用连接。对不知道密码的人，后三种可以表现为一个普通的网站，由网关的路由应答。Trojan 与 VLESS 还可以走 WebSocket：放在网站的某个路径上，或套在 CDN 后面。
+- Hysteria 2 使用自己实现的拥塞控制：自动测出线路的速度，丢包多时也不降速，也不会塞满线路上的队列。
 - 调用方用名字和密码登录，可以按日、周、月设流量配额，设到期时间，限制连接数与速度。
-- 按域名、地址、端口、客户端和调用方写规则：直连、拒绝，或经由另一个代理；网关的上游也可以走这些代理。除非监听器明确放开，否则到不了 Wormway 所在的内网。
+- 每个调用方有自己的链接、二维码与订阅：订阅可以是链接，也可以是给 mihomo（Clash）或 sing-box 类应用的完整配置，并可加入自己的规则与分组。
+- 按域名、地址、端口、客户端和调用方写规则：直连、拒绝，或经由另一个代理（以上协议都可以）；网关的上游也可以走这些代理。多个代理可以组成一组，取最快的、按顺序取第一个可用的，或轮流使用。除非监听器明确放开，否则到不了 Wormway 所在的内网。
 - 域名用系统的或指定的 DNS 服务器解析，支持 DNS over TLS 与 DNS over HTTPS。
 - 按小时、天、月统计每个调用方和监听器的流量；面板可以查看并断开在线连接。
 
@@ -87,11 +90,11 @@ target/release/wormway run -c wormway.toml
 
 | 路径 | 内容 |
 |---|---|
-| `wormway-*/` | 库 crate，每个一个目录：`wormway-core`（配置模型与路由匹配）、`wormway-runtime`（监听器、配置热更新与优雅关闭）、`wormway-gateway`（网关：基于 Pingora 的 HTTP，以及 TCP、TLS、UDP 的原样转发，路由与负载均衡的上游）、`wormway-proxy`（SOCKS5 与 HTTP 代理及其规则）、`wormway-outbound`（出口：直连或经由其他代理）、`wormway-accounts`（调用方：密码、配额与限制）、`wormway-dns`（代理的域名解析）、`wormway-tls`（按客户端发送的主机名选择证书）、`wormway-acme`（从 Let's Encrypt 等 ACME 证书颁发机构申请证书，到期前自动续期）、`wormway-control`（SQLite 存储与配置版本、Admin API、Prometheus 指标、面板）；`wormway-testing` 只为测试生成输入。 |
+| `wormway-*/` | 库 crate，每个一个目录：`wormway-core`（配置模型与路由匹配）、`wormway-runtime`（监听器、配置热更新与优雅关闭）、`wormway-gateway`（网关：基于 Pingora 的 HTTP，以及 TCP、TLS、UDP 的原样转发，路由与负载均衡的上游）、`wormway-proxy`（各种代理及其规则）、`wormway-protocols`（加密代理协议的报文）、`wormway-quic`（Hysteria 2 用的 QUIC：套接字、TLS 与拥塞控制）、`wormway-outbound`（出口：直连，或经由其他代理及其分组）、`wormway-accounts`（调用方：密码、配额与限制）、`wormway-share`（给调用方的链接、订阅与二维码）、`wormway-dns`（代理的域名解析）、`wormway-tls`（按客户端发送的主机名选择证书）、`wormway-acme`（从 Let's Encrypt 等 ACME 证书颁发机构申请证书，到期前自动续期）、`wormway-control`（SQLite 存储与配置版本、Admin API、Prometheus 指标、面板）；`wormway-testing` 只为测试生成输入。 |
 | `apps/wormway/` | `wormway` 二进制：`wormway run`（网关、代理、Admin API 与面板）、`wormway check`（校验配置文件）、`wormway schema`，以及 `wormway config export` 和 `wormway config apply`（通过 Admin API 导出、应用运行中 Wormway 的动态配置）。 |
 | `ui/` | 面板（React 与 TypeScript）。Wormway 在 Admin API 地址的 `/ui/` 下提供面板，默认是 `http://127.0.0.1:9872/ui/`，登录时输入 Admin API 的 token。 |
-| `benches/` | 在一台 Linux 机器上与 Nginx 对比性能的方法，以及 `bench.py`：运行各个场景（请求速率、TLS 握手、连接与数据报的转发、代理、空闲连接的内存、配置热更新、CPU 采样）并记录测试环境；最近一次的结果见 `benches/RESULTS.md`。 |
-| `examples/` | 可以直接上手的配置，每个一个目录：`web-server` 像刚装好的 Nginx 一样，提供欢迎页和 404 页；`reverse-proxy` 为部署在两台机器上的应用提供 HTTPS（Let's Encrypt 证书），带健康检查与限流；`frontend` 发送单页应用的构建产物，并把 `/api/` 转给后端；`port-forwarding` 把数据库、按主机名区分的 HTTPS 和 DNS 转发到其他机器；`proxy-server` 是给几个人用的 SOCKS5 与 HTTP 代理，带密码、配额和规则。 |
+| `benches/` | 在一台 Linux 机器上测量性能的方法（与 Nginx 对比，加密代理与 mihomo 对比），以及 `bench.py`：运行各个场景（请求速率、TLS 握手、连接与数据报的转发、代理、空闲连接的内存、配置热更新、CPU 采样）并记录测试环境；最近一次的结果见 `benches/RESULTS.md`。 |
+| `examples/` | 可以直接上手的配置，每个一个目录：`web-server` 像刚装好的 Nginx 一样，提供欢迎页和 404 页；`reverse-proxy` 为部署在两台机器上的应用提供 HTTPS（Let's Encrypt 证书），带健康检查与限流；`frontend` 发送单页应用的构建产物，并把 `/api/` 转给后端；`port-forwarding` 把数据库、按主机名区分的 HTTPS 和 DNS 转发到其他机器；`proxy-server` 是给几个人用的 SOCKS5 与 HTTP 代理，带密码、配额和规则；`encrypted-proxies` 把 Trojan、Hysteria 2 与 VLESS 放在一个网站后面，共用 443 端口，用订阅告诉应用怎样连接，并附带给没有应用的机器用的另一端。 |
 | `wormway.example.toml` | 示例配置。 |
 | `wormway.schema.json` | 配置文件的 JSON Schema，由 `wormway schema` 生成。编辑器用它补全和校验，例如 VS Code 装上 Even Better TOML 后，示例开头的 `#:schema` 一行即可生效。 |
 

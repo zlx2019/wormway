@@ -64,12 +64,14 @@ fn schema_file_is_up_to_date() {
 /// produce no warnings.
 #[test]
 fn example_configs_are_valid() {
+    let entries = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).expect("read examples/");
+        entries.map(|entry| entry.expect("read examples/").path())
+    };
     let mut files = vec![repo_file("wormway.example.toml")];
-    for entry in std::fs::read_dir(repo_file("examples")).expect("read examples/") {
-        let file = entry.expect("read examples/").path().join("wormway.toml");
-        if file.is_file() {
-            files.push(file);
-        }
+    for dir in entries(&repo_file("examples")).filter(|path| path.is_dir()) {
+        let configs = entries(&dir).filter(|file| file.extension() == Some(OsStr::new("toml")));
+        files.extend(configs);
     }
     assert!(files.len() > 1, "no configurations in examples/");
     for file in files {

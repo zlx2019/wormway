@@ -303,6 +303,56 @@ async fn tells_everybody_what_is_theirs() {
     assert_eq!(world.share("frank", None), None);
 }
 
+/// The example with encrypted proxies tells of each of its ways in, and of the subscription, all at
+/// the address of the website that they are behind.
+#[tokio::test]
+async fn understands_the_example() {
+    let world = World::new("").await;
+    let text = include_str!("../../examples/encrypted-proxies/wormway.toml");
+    let example = Config::from_toml(text).expect("a sound configuration");
+    let mut people = example.clone();
+    people.listeners.clear();
+    people.routes.clear();
+    world.server.apply(people).await.expect("apply");
+    let staged = world.shares.prepare(&example).await;
+    staged.expect("nothing wrong").commit();
+
+    let report = world.share("alice", None).expect("a consumer");
+    let subscription = &report.subscriptions[0].url;
+    assert!(
+        subscription.starts_with("https://example.com/sub/"),
+        "{subscription}"
+    );
+    let links = report.links.iter();
+    let links: Vec<_> = links
+        .map(|link| (link.listener.as_str(), &*link.url))
+        .collect();
+    let [
+        ("hysteria", hysteria),
+        ("trojan", trojan),
+        ("websocket", websocket),
+    ] = links[..]
+    else {
+        panic!("other links: {links:?}");
+    };
+    assert_eq!(
+        hysteria,
+        "hysteria2://change-me-alice@example.com:443/?sni=example.com#hysteria"
+    );
+    assert_eq!(
+        trojan,
+        "trojan://change-me-alice@example.com:443?security=tls&sni=example.com&type=tcp#trojan"
+    );
+    assert!(
+        websocket.contains("@example.com:443?encryption=none&security=tls&"),
+        "{websocket}"
+    );
+    assert!(
+        websocket.contains("&type=ws&host=example.com&path=%2Flive-"),
+        "{websocket}"
+    );
+}
+
 /// Reads the certificate in `pem`.
 fn pem_to_der(pem: &[u8]) -> Vec<u8> {
     use base64::Engine;

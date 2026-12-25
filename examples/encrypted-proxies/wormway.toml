@@ -1,0 +1,105 @@
+#:schema ../../wormway.schema.json
+# Encrypted proxies for a few people, behind a website: a browser that opens https://example.com
+# sees the site, and an app that knows a password gets to the internet, over Trojan, over Hysteria 2,
+# which stays fast on bad lines, or over WebSocket, which a CDN can pass on. All of them share port
+# 443, and a subscription tells the apps about them. Replace example.com, the passwords and the path
+# of the WebSocket with your own, see README.md.
+#
+#   sudo wormway run -c examples/encrypted-proxies/wormway.toml   # ports 80 and 443 need root
+#
+# The settings live in this file: edit it and send SIGHUP to apply the changes.
+
+version = 1
+
+[config]
+source = "file"
+
+# A line of JSON for every request and every connection: who, where to, how long and how much.
+[log.access]
+path = "logs/access.log"
+format = "json"
+
+# Names are looked up over TLS, so that the network does not see where clients go.
+[dns]
+servers = ["tls://1.1.1.1", "tls://8.8.8.8"]
+
+# Using Let's Encrypt agrees to its terms of service. Try the setup with "letsencrypt-staging"
+# first: apps do not trust its certificates, but its rate limits are far higher.
+[acme]
+directory = "letsencrypt"
+
+[certificates.site]
+acme = { domains = ["example.com"] }
+
+# Port 80 answers the challenges of Let's Encrypt, and sends browsers to HTTPS.
+[listeners.http]
+listen = ["0.0.0.0:80"]            # add "[::]:80" for IPv6, and so on below
+protocol = "http"
+
+[routes.to-https]
+listeners = ["http"]
+redirect = { to = "https://{host}{uri}", status = 301 }
+
+# Trojan has port 443 over TCP. Connections that do not begin with the password of a consumer go on
+# to the website: to them this is a web server like any other.
+[listeners.trojan]
+listen = ["0.0.0.0:443"]
+protocol = "trojan"
+tls = { certificates = ["site"] }
+fallback = "site"
+
+# Hysteria 2 has the same port over UDP, and is a web server for everyone else as well, with HTTP/3.
+[listeners.hysteria]
+listen = ["0.0.0.0:443"]
+protocol = "hysteria2"
+tls = { certificates = ["site"] }
+fallback = "site"
+hysteria2 = { ignore_client_bandwidth = true }   # finds out how fast each client is
+
+# The website, which the two above lead to: here a page in site/, but it can be anything that
+# Wormway does as a gateway, such as passing requests on to an application. public is where the
+# others get to it, for the links that Wormway makes.
+[listeners.site]
+listen = ["127.0.0.1:8080"]
+protocol = "http"
+public = ["example.com:443"]
+
+[routes.site]
+listeners = ["site"]
+files = { root = "site" }
+response_headers = { set = { "Alt-Svc" = 'h3=":443"; ma=86400' } }   # tells browsers about HTTP/3
+
+# VLESS over WebSocket, at a path of the website that nobody guesses: openssl rand -hex 8 makes one.
+# It needs no address of its own. With a CDN, public = ["cdn.example.com:443"] tells the apps the
+# name that it answers for.
+[listeners.websocket]
+protocol = "vless"
+
+[routes.websocket]
+listeners = ["site"]
+match = { paths = ["/live-5b8e2f90c1d7a364"] }
+proxy = "websocket"
+
+# https://example.com/sub/<token> is the subscription of a consumer. The dashboard shows it on the
+# page of each of them, as a link and as a code to scan.
+[routes.subscription]
+listeners = ["site"]
+match = { paths = ["/sub/"] }
+subscription = { title = "Example" }
+
+# Trojan and VLESS need the passwords themselves, not hashes: openssl rand -base64 18 makes a good
+# one. password = { file = "secrets/alice" } or { env = "ALICE_PASSWORD" } keeps it out of this file.
+[consumers.alice]
+password = "change-me-alice"
+quota = { traffic = "500GiB", per = "month" }
+
+[consumers.bob]
+password = "change-me-bob"
+quota = { traffic = "500GiB", per = "month" }
+limits = { connections = 200, bandwidth = "10MiB" }
+
+# Everything goes straight to where the client wants to, but for mail: spam would get the address of
+# this machine onto block lists.
+[rules.no-mail]
+match = { ports = [25, 465, 587] }
+outbound = "block"

@@ -1,0 +1,49 @@
+#:schema ../../wormway.schema.json
+# The other end of wormway.toml next to this file, for a machine without an app of its own, such as a
+# server: programs on it use a SOCKS5 and HTTP proxy without a password, and their connections go
+# through whichever of the encrypted proxies works best.
+#
+#   wormway run -c examples/encrypted-proxies/client.toml
+#   curl -x socks5h://127.0.0.1:1080 https://example.org/
+
+version = 1
+
+[config]
+source = "file"
+
+# Another port than that of the server, to try both on one machine.
+[admin]
+listen = "127.0.0.1:9873"
+
+[storage]
+data_dir = "client-data"
+
+[listeners.local]
+listen = ["127.0.0.1:1080"]
+protocol = "mixed"
+proxy = { auth = false }           # only for programs on this machine
+
+# Without other rules, everything goes there; the proxies look up the names.
+[rules.all]
+outbound = "auto"
+
+# Goes through the fastest one, and at once through another if that does not work.
+[outbounds.auto]
+protocol = "group"
+group = { members = ["hysteria", "trojan", "websocket"], pick = "fastest" }
+
+[outbounds.hysteria]
+protocol = "hysteria2"
+address = "example.com:443"
+password = "change-me-alice"
+
+[outbounds.trojan]
+protocol = "trojan"
+address = "example.com:443"
+password = "change-me-alice"
+
+[outbounds.websocket]
+protocol = "vless"
+address = "example.com:443"
+password = "change-me-alice"       # stands for the UUID
+websocket = { path = "/live-5b8e2f90c1d7a364", early_data = "2KiB" }
