@@ -4,10 +4,10 @@
 use std::fmt;
 use std::io::{self, IoSlice};
 use std::os::unix::io::AsRawFd;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -17,8 +17,10 @@ use pingora::protocols::{
     ALPN, GetProxyDigest, GetSocketDigest, GetTimingDigest, GetTransportState, Peek, Shutdown,
     SocketDigest, Ssl, TimingDigest, TransportState, UniqueID, UniqueIDType,
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter, Interest, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter, ReadBuf};
 use wormway_runtime::{Inside, Unwrapped};
+
+use crate::accepted::transport_state;
 
 /// How many bytes wait for the end of a small answer, so that its header and its body leave in one
 /// record of TLS.
@@ -179,18 +181,9 @@ impl GetSocketDigest for Handed {
 }
 
 impl GetTransportState for Handed {
-    /// Asks the socket whether the client is still there, as Pingora does with its own, without
-    /// waiting or reading. Nothing else can tell.
+    /// Asks the socket whether the client is still there. Nothing else can tell.
     fn get_transport_state(&self) -> Option<TransportState> {
-        let tcp = self.stream.get_ref().tcp()?;
-        let ready = pin!(tcp.ready(Interest::READABLE | Interest::ERROR));
-        match ready.poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Pending => Some(TransportState::Open),
-            Poll::Ready(Ok(ready)) if ready.is_error() => Some(TransportState::Reset),
-            Poll::Ready(Ok(ready)) if ready.is_read_closed() => Some(TransportState::Closed),
-            Poll::Ready(Ok(_)) => Some(TransportState::Open),
-            Poll::Ready(Err(_)) => None,
-        }
+        transport_state(self.stream.get_ref().tcp()?)
     }
 }
 

@@ -344,7 +344,8 @@ impl ProxyHttp for Proxy {
                 respond(session, fixed, &route.response_headers, &ctx.facts()).await?;
             }
             Handler::Files(files) => {
-                let refusal = files::serve(session, &route, files, &ctx.facts()).await?;
+                let (facts, limit) = (ctx.facts(), self.send_timeout);
+                let refusal = files::serve(session, &route, files, &facts, limit).await?;
                 if let Some(refusal) = refusal {
                     let headers = refusal.header.into_iter().collect();
                     self.answer_error(session, ctx, refusal.status, headers)

@@ -11,6 +11,7 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -109,6 +110,20 @@ fn site() -> TempDir {
 fn write(path: &Path, content: &[u8]) {
     std::fs::create_dir_all(path.parent().expect("parent")).expect("directories");
     std::fs::write(path, content).expect("write");
+}
+
+/// Returns what `compressed` was before gzip.
+fn unzip(compressed: &[u8]) -> Vec<u8> {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("content.gz");
+    write(&path, compressed);
+    let unzipped = std::process::Command::new("gzip")
+        .arg("-dc")
+        .arg(&path)
+        .output()
+        .expect("gzip");
+    assert!(unzipped.status.success(), "no gzip");
+    unzipped.stdout
 }
 
 /// Starts a server with [`ROUTES`] on the files of `site`, and returns it with its address.
@@ -300,6 +315,19 @@ async fn redirects_directories_to_their_slash() {
     assert_eq!(get(web, "any", "/static/").await.status, 404);
     let script = get(web, "any", "/static/app.js").await;
     assert_eq!((script.status, script.text()), (200, SCRIPT));
+
+    // A directory that only lets through to what is in it.
+    let about = site.path().join("site/about");
+    let mode = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&about, permissions).expect("mode");
+    };
+    mode(0o311);
+    let moved = get(web, "any", "/about").await;
+    let index = get(web, "any", "/about/").await;
+    mode(0o755);
+    assert_eq!(moved.header("location"), Some("/about/"));
+    assert_eq!((index.status, index.text()), (200, "about"));
 }
 
 /// A request of [`keeps_route_headers_to_files`], by method, path and headers, then the status of
@@ -356,6 +384,7 @@ async fn keeps_to_the_files_it_may_send() {
     let outside = tempfile::tempdir().expect("temporary directory");
     write(&outside.path().join("shared.txt"), b"shared");
     std::os::unix::fs::symlink(outside.path(), site.path().join("site/linked")).expect("link");
+    write(&site.path().join("site/assets/more/index.html"), b"more");
     let fifo = site.path().join("site/pipe");
     let made = std::process::Command::new("mkfifo")
         .arg(&fifo)
@@ -376,8 +405,14 @@ async fn keeps_to_the_files_it_may_send() {
     assert_eq!(get(web, "any", "/index.html%00.txt").await.status, 404);
     let long = format!("/{}", "a".repeat(300));
     assert_eq!(get(web, "any", &long).await.status, 404);
+    // A file is no directory.
+    assert_eq!(get(web, "any", "/index.html/").await.status, 404);
+    assert_eq!(get(web, "any", "/index.html/more").await.status, 404);
 
     assert_eq!(get(web, "asked", "/?file=app.js").await.status, 200);
+    // The path of the request ends with a slash, that of the directory does not.
+    let index = get(web, "asked", "/?file=more").await;
+    assert_eq!((index.status, index.text()), (200, "more"));
     let above = get(web, "asked", "/?file=../index.html").await;
     assert_eq!(above.status, 400);
 
@@ -522,6 +557,154 @@ async fn streams_large_files() {
         get_over_h2c(web, "any", "/").await,
         (200, HOME.as_bytes().to_vec())
     );
+
+    // One after the other on one connection, and parts of it.
+    let mut client = TcpStream::connect(web).await.expect("connect");
+    for (path, range, expected) in [
+        ("/assets/large.bin", "", &large[..]),
+        ("/", "", HOME.as_bytes()),
+        ("/assets/large.bin", "bytes=5-", &large[5..]),
+        (
+            "/assets/large.bin",
+            "bytes=70000-1000000",
+            &large[70_000..1_000_001],
+        ),
+        ("/assets/app.js", "", SCRIPT.as_bytes()),
+    ] {
+        let (head, content) = ask(&mut client, path, range).await;
+        let status = if range.is_empty() { "200" } else { "206" };
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert!(content == expected, "{path} differs for {range:?}");
+    }
+
+    // One that asks for the headers alone leaves nothing behind for the next one.
+    let request = b"HEAD /assets/large.bin HTTP/1.1\r\nHost: any\r\n\r\n";
+    client.write_all(request).await.expect("send");
+    let head = read_head(&mut client).await;
+    let length = format!("\r\nContent-Length: {LARGE}\r\n");
+    assert!(head.contains(&length), "{head}");
+    let (_, content) = ask(&mut client, "/", "").await;
+    assert_eq!(content, HOME.as_bytes());
+}
+
+/// Reads the head of a response from `client`.
+async fn read_head(client: &mut TcpStream) -> String {
+    let reading = async {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.expect("head"));
+        }
+        String::from_utf8(head).expect("text")
+    };
+    tokio::time::timeout(LIMIT, reading)
+        .await
+        .expect("the head comes in time")
+}
+
+/// Asks for `range` of `path`, or for all of it, over the connection `client`, and returns the head
+/// and the content of the response.
+async fn ask(client: &mut TcpStream, path: &str, range: &str) -> (String, Vec<u8>) {
+    let exchange = async {
+        let mut request = format!("GET {path} HTTP/1.1\r\nHost: any\r\n");
+        if !range.is_empty() {
+            request += &format!("Range: {range}\r\n");
+        }
+        request += "\r\n";
+        client.write_all(request.as_bytes()).await.expect("send");
+        let head = read_head(client).await;
+        let length = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")?
+                    .parse()
+                    .ok()
+            })
+            .expect("length");
+        let mut content = vec![0; length];
+        client.read_exact(&mut content).await.expect("content");
+        (head, content)
+    };
+    tokio::time::timeout(LIMIT, exchange)
+        .await
+        .expect("the exchange ends in time")
+}
+
+/// A client that takes in nothing of a file is let go, rather than holding its connection and the
+/// file. One that is slow gets all of it, however long that takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lets_clients_go_that_stop_reading() {
+    const LENGTH: usize = 64 * 1024 * 1024;
+    const LESS: usize = 3 * 1024 * 1024;
+    let site = site();
+    for (name, length) in [("huge.bin", LENGTH), ("less.bin", LESS)] {
+        let file = std::fs::File::create(site.path().join("site").join(name)).expect("create");
+        file.set_len(length as u64).expect("length");
+    }
+    let listener = WEB.replace("h2c = true", "send_timeout = \"1s\"");
+    let server = common::start(&format!("{listener}{ROUTES}"), site.path()).await;
+    let web = addr(&server, "web").await;
+    let ask = async |name: &str| {
+        let mut client = TcpStream::connect(web).await.expect("connect");
+        let request = format!("GET /{name} HTTP/1.1\r\nHost: any\r\nConnection: close\r\n\r\n");
+        client.write_all(request.as_bytes()).await.expect("send");
+        client
+    };
+    let stops = async {
+        let mut client = ask("huge.bin").await;
+        // Only the buffers of the system fill up meanwhile.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let mut got = Vec::new();
+        let _ = client.read_to_end(&mut got).await;
+        assert!(got.len() < LENGTH, "all of it came: {} bytes", got.len());
+    };
+    let slow = async {
+        let mut client = ask("less.bin").await;
+        let (mut piece, mut got) = (vec![0; 256 * 1024], 0);
+        loop {
+            match client.read(&mut piece).await.expect("read") {
+                0 => break,
+                read => got += read,
+            }
+            // A mebibyte takes longer than the limit.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert!(got > LESS, "only {got} bytes came");
+    };
+    let both = async { tokio::join!(stops, slow) };
+    tokio::time::timeout(2 * LIMIT, both)
+        .await
+        .expect("the connections end in time");
+}
+
+/// Changes to the files count from the next request on: a new content, another release behind a
+/// symbolic link, a file that was not there before and one that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notices_changes() {
+    let site = site();
+    let (_server, web) = start(&site).await;
+    let root = site.path().join("site");
+    let link = |release: &str| {
+        let next = root.join("next");
+        std::os::unix::fs::symlink(release, &next).expect("link");
+        std::fs::rename(&next, root.join("current")).expect("rename");
+    };
+    write(&root.join("v1/page.txt"), b"one");
+    write(&root.join("v2/page.txt"), b"two!");
+    link("v1");
+    // Asked for more than once, so that it is known by then.
+    for _ in 0..3 {
+        assert_eq!(get(web, "any", "/current/page.txt").await.text(), "one");
+        assert_eq!(get(web, "any", "/new.txt").await.status, 404);
+    }
+    link("v2");
+    assert_eq!(get(web, "any", "/current/page.txt").await.text(), "two!");
+    write(&root.join("v2/page.txt"), b"three");
+    assert_eq!(get(web, "any", "/current/page.txt").await.text(), "three");
+    write(&root.join("new.txt"), b"new");
+    assert_eq!(get(web, "any", "/new.txt").await.text(), "new");
+    std::fs::remove_file(root.join("v2/page.txt")).expect("remove");
+    assert_eq!(get(web, "any", "/current/page.txt").await.status, 404);
 }
 
 /// The copy of a file compressed ahead of time goes to clients that accept its coding, with
@@ -600,6 +783,20 @@ async fn compresses_text_files_on_the_fly() {
     )
     .await;
     assert_eq!(again.status, 304);
+
+    // More than is read at once.
+    let text = css().repeat(100);
+    write(&site.path().join("site/assets/large.css"), text.as_bytes());
+    let path_of_large = "/assets/large.css";
+    let compressed = fetch(web, "GET", "compressed", path_of_large, &[gzip]).await;
+    assert_eq!(compressed.header("content-encoding"), Some("gzip"));
+    assert!(unzip(&compressed.body) == text.as_bytes(), "it differs");
+    let plain = get(web, "compressed", path_of_large).await;
+    assert!(plain.body == text.as_bytes(), "it differs");
+    // Not worth it for this type.
+    let same = fetch(web, "GET", "compressed", "/assets/large.bin", &[gzip]).await;
+    assert!(same.header("content-encoding").is_none());
+    assert!(same.body == large(), "it differs");
 
     // Long enough to compress, were it not a part.
     let part = fetch(

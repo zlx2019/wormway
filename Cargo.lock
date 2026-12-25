@@ -5092,6 +5092,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "rustix",
  "rustls",
  "serde_json",
  "tempfile",

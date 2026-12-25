@@ -17,6 +17,7 @@
 //! at targets are counted in the metrics of the process-wide recorder of the `metrics` crate.
 //! Pingora types do not appear in the public API.
 
+mod accepted;
 mod auth;
 mod changes;
 mod client;

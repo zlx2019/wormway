@@ -84,6 +84,8 @@ enum Reply {
     Keep(&'static str),
     /// Sends the response and closes the connection.
     Close(&'static str),
+    /// The same, with a pause in between.
+    Pause(&'static str),
     /// Closes the connection without a response.
     Drop,
 }
@@ -109,12 +111,20 @@ async fn raw_upstream(
                 let mut index = 0;
                 while read_request(&mut stream).await {
                     counted.fetch_add(1, Ordering::SeqCst);
-                    let (response, keep) = match reply(index) {
-                        Reply::Keep(response) => (response, true),
-                        Reply::Close(response) => (response, false),
+                    let reply = reply(index);
+                    let response = match reply {
+                        Reply::Keep(response) | Reply::Close(response) | Reply::Pause(response) => {
+                            response
+                        }
                         Reply::Drop => return,
                     };
-                    if stream.write_all(response.as_bytes()).await.is_err() || !keep {
+                    if stream.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if matches!(reply, Reply::Pause(_)) {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    if !matches!(reply, Reply::Keep(_)) {
                         return;
                     }
                     index += 1;
@@ -136,6 +146,37 @@ async fn read_request(stream: &mut TcpStream) -> bool {
         }
     }
     true
+}
+
+/// A response that breaks off reaches the client as far as it has come, however little that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_on_the_start_of_responses_that_break_off() {
+    let start_of_it = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial";
+    let (cutting, _) = raw_upstream(move |_| Reply::Pause(start_of_it)).await;
+    let server = start(&format!(
+        r#"
+        [routes.cutting]
+        upstream = "cutting"
+        [upstreams.cutting]
+        targets = ["{cutting}"]
+        "#
+    ))
+    .await;
+    let mut client = TcpStream::connect(addr(&server, "web").await)
+        .await
+        .expect("connect");
+    let request = b"GET / HTTP/1.1\r\nHost: any\r\n\r\n";
+    client.write_all(request).await.expect("send");
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.read_to_string(&mut response),
+    )
+    .await
+    .expect("the connection ends in time")
+    .expect("read");
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response:?}");
+    assert!(response.ends_with("\r\n\r\npartial"), "{response:?}");
 }
 
 /// Round robin follows the weights, and random reaches every target.

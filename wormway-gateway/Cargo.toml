@@ -37,6 +37,9 @@ wormway-runtime.workspace = true
 wormway-share.workspace = true
 wormway-tls.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 axum.workspace = true
 bcrypt.workspace = true

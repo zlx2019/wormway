@@ -2,7 +2,6 @@
 //! listeners with TLS their own TLS settings.
 
 use std::any::Any;
-use std::os::unix::io::AsRawFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,13 +11,11 @@ use async_trait::async_trait;
 use pingora::apps::{HttpServerApp, HttpServerOptions, ServerApp};
 use pingora::listeners::TlsAccept;
 use pingora::listeners::tls::Acceptor;
-use pingora::protocols::l4::stream::{L4BufferSettings, Stream as L4Stream};
+use pingora::protocols::Stream;
 use pingora::protocols::tls::TlsRef;
 use pingora::protocols::tls::server::handshake_with_callback;
-use pingora::protocols::{GetSocketDigest, SocketDigest, Stream};
 use pingora::proxy::{HttpProxy, http_proxy};
 use pingora::server::configuration::ServerConf;
-use tokio::io::AsyncReadExt;
 use tracing::debug;
 use wormway_accounts::Accounts;
 use wormway_core::config::{Listener, Name};
@@ -27,6 +24,7 @@ use wormway_runtime::{
 };
 use wormway_tls::{Certificates, ClientIdentity};
 
+use crate::accepted::Accepted;
 use crate::handed::Handed;
 use crate::proxy::Proxy;
 use crate::snapshot::GatewaySnapshot;
@@ -170,21 +168,24 @@ impl Service for HttpService {
     fn serve(self: Arc<Self>, conn: Connection, shutdown: Shutdown) -> BoxFuture<'static> {
         Box::pin(async move {
             let peer = conn.peer;
-            let stream = l4_stream(conn);
+            let mut conn = Accepted::new(conn);
+            if self.h2c {
+                let start = conn.read_ahead(PREFACE_LEN);
+                if !matches!(
+                    tokio::time::timeout(PREFACE_TIMEOUT, start).await,
+                    Ok(Ok(()))
+                ) {
+                    debug!(%peer, "no request started in time");
+                    return;
+                }
+            }
             let stream: Stream = match &self.tls {
-                None if self.h2c => match read_preface(stream, PREFACE_TIMEOUT).await {
-                    Some(stream) => Box::new(stream),
-                    None => {
-                        debug!(%peer, "no request started in time");
-                        return;
-                    }
-                },
-                None => Box::new(stream),
+                None => Box::new(conn),
                 Some(acceptor) => {
                     // Boxed: the handshake needs several KiB, which this future would otherwise
                     // hold for as long as the connection lasts.
                     let handshake =
-                        Box::pin(handshake_with_callback(acceptor, stream, &ReadIdentity));
+                        Box::pin(handshake_with_callback(acceptor, conn, &ReadIdentity));
                     match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
                         Ok(Ok(tls)) => Box::new(tls),
                         Ok(Err(error)) => {
@@ -241,94 +242,9 @@ impl TlsAccept for ReadIdentity {
     }
 }
 
-/// Reads the first bytes of a connection, from which Pingora tells HTTP/2 from HTTP/1.1, within
-/// `limit`, and puts them back for Pingora to read. Returns `None` if the client sends fewer in
-/// time or closes the connection first.
-async fn read_preface(mut stream: L4Stream, limit: Duration) -> Option<L4Stream> {
-    let mut preface = [0; PREFACE_LEN];
-    match tokio::time::timeout(limit, stream.read_exact(&mut preface)).await {
-        Ok(Ok(_)) => {
-            stream.rewind(&preface);
-            Some(stream)
-        }
-        Ok(Err(_)) | Err(_) => None,
-    }
-}
-
-/// Turns an accepted connection into a Pingora stream that knows the address of its client.
-fn l4_stream(conn: Connection) -> L4Stream {
-    // The same digest as Pingora's own listeners set up, so that `client_addr()` works: here it is
-    // the client, who may have come through a proxy.
-    let digest = SocketDigest::from_raw_fd(conn.stream.as_raw_fd());
-    let _ = digest.peer_addr.set(Some(conn.peer.into()));
-    let mut stream = L4Stream::from(conn.stream);
-    // The write buffer of Pingora's own listeners, so that a small response leaves with its
-    // header at once, instead of a write each. Reads stay unbuffered: Pingora reads into
-    // buffers of its own.
-    stream.set_buffer(L4BufferSettings::default().read(0));
-    stream.set_socket_digest(digest);
-    stream
-}
-
 #[cfg(test)]
 mod tests {
-    use tokio::net::TcpStream;
-
     use super::*;
-
-    /// The first bytes come back for Pingora to read, and a client that sends too few in time
-    /// is let go.
-    #[tokio::test]
-    async fn waits_for_the_preface_within_a_limit() {
-        use tokio::io::AsyncWriteExt;
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let request = b"GET /a/long/enough/path HTTP/1.1\r\n";
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        client.write_all(request).await.unwrap();
-        let (server, _) = listener.accept().await.unwrap();
-        let mut stream = read_preface(L4Stream::from(server), Duration::from_secs(5))
-            .await
-            .expect("enough bytes");
-        let mut read = vec![0; request.len()];
-        stream.read_exact(&mut read).await.unwrap();
-        assert_eq!(read, request);
-
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        client.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
-        let (server, _) = listener.accept().await.unwrap();
-        let short = read_preface(L4Stream::from(server), Duration::from_millis(100)).await;
-        assert!(short.is_none());
-    }
-
-    /// Small writes wait for the flush and leave together.
-    #[tokio::test]
-    async fn buffers_small_writes_until_flushed() {
-        use tokio::io::AsyncWriteExt;
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (server, peer) = listener.accept().await.unwrap();
-        let mut stream = l4_stream(Connection {
-            stream: server,
-            peer,
-            proxy: None,
-        });
-        stream.write_all(b"head").await.unwrap();
-        stream.write_all(b"body").await.unwrap();
-
-        let mut read = [0; 8];
-        let early = tokio::time::timeout(Duration::from_millis(100), client.read(&mut read)).await;
-        assert!(early.is_err(), "nothing arrives before the flush");
-        stream.flush().await.unwrap();
-        client.read_exact(&mut read).await.unwrap();
-        assert_eq!(&read, b"headbody");
-    }
 
     /// Timeouts round up to whole seconds; zero turns HTTP/1.1 keep-alive off and leaves
     /// HTTP/2 one second.
