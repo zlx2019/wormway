@@ -46,8 +46,8 @@ pub use connections::{
 };
 pub use consumers::{AccountsReport, ConsumerReport, ConsumerState};
 pub use datagram::{
-    DatagramClient, Flow, StartedFlow, bind_datagrams, connect_datagrams, open_datagrams,
-    send_datagram, send_datagram_to,
+    DatagramClient, Flow, StartedFlow, bind_datagrams, connect_datagrams, datagram_error,
+    open_datagrams, send_datagram, send_datagram_to,
 };
 pub use engine::{Engine, Staged};
 pub use groups::{GroupReport, GroupsReport, MemberReport, MemberState};

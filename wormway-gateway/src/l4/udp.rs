@@ -11,7 +11,7 @@
 //! sends next starts another one.
 
 use std::cell::RefCell;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
@@ -23,17 +23,18 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use pingora::lb::Backend;
 use pingora::{Error, ErrorType};
+use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 use wormway_core::config::{Listener, Name, Transport};
 use wormway_runtime::{
     BoxError, CLOSED, Counted, DatagramClient, Direction, Flow, Listing, Service, ServiceFactory,
-    Shutdown, StartedFlow, datagram_header,
+    Shutdown, StartedFlow, datagram_error, datagram_header,
 };
 
 use super::detour::Step;
-use super::way::{Answers, Way, refused};
+use super::way::{Answers, Way, is_too_long, refused};
 use super::{CUT, Common, Ends, Outcome, Recorders, Refusal, Trip, count_traffic, pick};
 use crate::changes;
 use crate::limit::Pace;
@@ -498,6 +499,7 @@ impl Passage {
                 () = poll_fn(|cx| answers.poll_pass_on(cx)) => {}
             }
         }
+        let mut failing = pin!(self.fails(answers.socket()));
         loop {
             tokio::select! {
                 biased;
@@ -511,6 +513,7 @@ impl Passage {
                 event = poll_fn(|cx| self.poll_answers(cx, answers, client, progress)) => {
                     return event;
                 }
+                error = &mut failing => return Event::Failed(error),
                 () = timer.as_mut() => match self.look(progress) {
                     Ok(at) => {
                         timer.as_mut().reset(at);
@@ -523,6 +526,21 @@ impl Passage {
                     timer.as_mut().reset(Instant::now());
                 }
             }
+        }
+    }
+
+    /// Waits until the system knows that what goes through `socket` does not get to the target. On
+    /// Linux, those who wait for answers do not hear of that.
+    async fn fails(&self, socket: Option<Arc<UdpSocket>>) -> Box<Error> {
+        let Some(socket) = socket else {
+            return pending().await;
+        };
+        loop {
+            let error = datagram_error(&socket).await;
+            if !is_too_long(&error) {
+                return refused(error);
+            }
+            self.lose(Direction::Up);
         }
     }
 

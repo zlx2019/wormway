@@ -130,6 +130,17 @@ pub fn open_datagrams(peer: SocketAddr, local: Option<IpAddr>) -> io::Result<Udp
     UdpSocket::from_std(socket.into())
 }
 
+/// Waits until the system finds something wrong with what was sent over `socket`, which is connected
+/// to the server that gets it, and returns what that is, such as that nobody listens there. Whoever
+/// waits for an answer does not get to know on Linux, and is the only one who does elsewhere.
+pub async fn datagram_error(socket: &UdpSocket) -> io::Error {
+    let found = socket.async_io(Interest::ERROR, || {
+        let error = SockRef::from(socket).take_error()?;
+        error.ok_or_else(|| io::ErrorKind::WouldBlock.into())
+    });
+    found.await.unwrap_or_else(|error| error)
+}
+
 /// Opens a socket for datagrams at `addr` with room for bursts of them. One for IPv6 takes
 /// nothing else.
 pub fn bind_datagrams(addr: SocketAddr) -> io::Result<UdpSocket> {
@@ -427,6 +438,24 @@ mod tests {
 
     /// How long any exchange of a test may take, so that one that hangs fails instead.
     const LIMIT: Duration = Duration::from_secs(10);
+
+    /// Whoever waits for an answer and for errors gets to know that nobody listens.
+    #[tokio::test]
+    async fn tells_that_nobody_listens() {
+        let socket = open_datagrams(wormway_testing::closed_port(), None).unwrap();
+        for _ in 0..2 {
+            send_datagram(&socket, b"any", b"body").unwrap();
+            let mut buffer = [0; 16];
+            let waiting = async {
+                tokio::select! {
+                    received = socket.recv(&mut buffer) => received.unwrap_err(),
+                    error = datagram_error(&socket) => error,
+                }
+            };
+            let error = tokio::time::timeout(LIMIT, waiting).await.unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        }
+    }
 
     /// Datagrams come with the address that they were sent to, also on sockets for every address,
     /// and answers leave from there, however long they are.
