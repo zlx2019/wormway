@@ -173,11 +173,28 @@ impl CompiledUpstream {
         header: &[u8],
         first: &[u8],
     ) -> pingora::Result<Stream> {
-        let limit = self.timeouts.connect().get();
+        let limit = self.connect_timeout();
         match tokio::time::timeout(limit, self.connect.open(target, header, first)).await {
             Ok(result) => result,
             Err(_) => Err(Error::new_up(ErrorType::ConnectTimedout)),
         }
+    }
+
+    /// Returns how long it may take to connect to a target.
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.timeouts.connect().get()
+    }
+
+    /// Returns the way to `target` through the outbound that leads to the targets, if there is one.
+    pub(crate) fn through(&self, target: &Backend) -> pingora::Result<Option<Through>> {
+        let exit = self.connect.outbound.as_ref();
+        exit.map(|exit| Through::new(exit, target)).transpose()
+    }
+
+    /// Whether its targets are reached in the same way as those of `other`: from the same addresses,
+    /// and through the same outbound, nothing about which has changed.
+    pub(crate) fn is_reached_like(&self, other: &Self) -> bool {
+        self.connect.group_key == other.connect.group_key
     }
 
     /// Opens a UDP socket that sends datagrams to `target`, and gets those from there only.
@@ -385,11 +402,11 @@ impl Exit {
 }
 
 /// The way to a target through an outbound.
-struct Through {
+pub(crate) struct Through {
     /// The outbound.
-    exit: Exit,
+    pub(crate) exit: Exit,
     /// The target.
-    destination: Destination,
+    pub(crate) destination: Destination,
 }
 
 impl fmt::Debug for Through {
@@ -421,16 +438,20 @@ impl Through {
         // process, whose rules send them the same way, that one stops them.
         let trail = Trail::default();
         let connected = outbound.connect(&self.destination, &addresses, &trail);
-        connected.await.map_err(|error: ConnectError| {
-            let kind = match error.failure {
-                Failure::Refused => ErrorType::ConnectRefused,
-                Failure::TimedOut => ErrorType::ConnectTimedout,
-                Failure::NetworkUnreachable | Failure::HostUnreachable => ErrorType::ConnectNoRoute,
-                _ => ErrorType::ConnectError,
-            };
-            Error::because(kind, "through an outbound", error).into_up()
-        })
+        connected.await.map_err(no_way)
     }
+}
+
+/// Returns what Pingora calls it when nothing gets to a target through an outbound because of
+/// `error`.
+pub(crate) fn no_way(error: ConnectError) -> Box<Error> {
+    let kind = match error.failure {
+        Failure::Refused => ErrorType::ConnectRefused,
+        Failure::TimedOut => ErrorType::ConnectTimedout,
+        Failure::NetworkUnreachable | Failure::HostUnreachable => ErrorType::ConnectNoRoute,
+        _ => ErrorType::ConnectError,
+    };
+    Error::because(kind, "through an outbound", error).into_up()
 }
 
 #[async_trait]

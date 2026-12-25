@@ -4,12 +4,12 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use wormway_protocols::address::{MAX_LEN, Written};
-use wormway_runtime::{bind_datagrams, send_datagram_to};
+use wormway_runtime::{BoxFuture, bind_datagrams, send_datagram_to};
 
 use crate::dial::Sources;
 use crate::error::ConnectError;
@@ -23,6 +23,18 @@ pub struct Exit {
     way: Way,
     /// Keeps the note about what goes to another proxy.
     _noted: Option<Noted>,
+    /// How long it may be used.
+    term: Term,
+}
+
+/// How long a way may be used, besides that it may be closed any time.
+enum Term {
+    /// As long as somebody needs it.
+    Open,
+    /// Until this is ready.
+    Until(BoxFuture<'static, ()>),
+    /// No longer.
+    Over,
 }
 
 /// Where the way of datagrams leads.
@@ -61,6 +73,7 @@ impl Exit {
                 v6: None,
             }),
             _noted: None,
+            term: Term::Open,
         }
     }
 
@@ -69,7 +82,14 @@ impl Exit {
         Self {
             way: Way::Proxy(relayed),
             _noted: noted,
+            term: Term::Open,
         }
+    }
+
+    /// Has it be closed once `over` is ready.
+    pub(crate) fn until(self, over: impl Future<Output = ()> + Send + 'static) -> Self {
+        let term = Term::Until(Box::pin(over));
+        Self { term, ..self }
     }
 
     /// Sends `payload` to a destination for the first time: straight to `port` at the first of
@@ -128,15 +148,31 @@ impl Exit {
     }
 
     /// Receives a datagram, with `scratch` as the room for it and what it is marked with. It is
-    /// `None` once the way is closed.
+    /// `None` once the way is closed: there may be another one then.
     pub fn poll_receive<'a>(
         &mut self,
         cx: &mut Context<'_>,
         scratch: &'a mut [u8],
     ) -> Poll<Option<Received<'a>>> {
-        match &mut self.way {
+        let received = match &mut self.way {
             Way::Straight(sockets) => sockets.poll_receive(cx, scratch).map(Some),
             Way::Proxy(relayed) => relayed.poll_receive(cx, scratch),
+        };
+        if received.is_pending() && self.poll_over(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        received
+    }
+
+    /// Is ready once the way may not be used any longer.
+    fn poll_over(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Term::Until(over) = &mut self.term {
+            ready!(over.as_mut().poll(cx));
+            self.term = Term::Over;
+        }
+        match self.term {
+            Term::Over => Poll::Ready(()),
+            _ => Poll::Pending,
         }
     }
 }

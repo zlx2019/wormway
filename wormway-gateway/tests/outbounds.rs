@@ -2,6 +2,8 @@
 //! listener of the same server here, leads to targets that only it knows by their names.
 
 mod common;
+#[path = "common/datagrams.rs"]
+mod datagrams;
 #[path = "common/log_file.rs"]
 mod log_file;
 
@@ -11,14 +13,17 @@ use std::time::Duration;
 
 use axum::extract::ConnectInfo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use wormway_runtime::{Server, TargetState};
 
 use crate::common::{addr, parse, start_logged, upstream};
+use crate::datagrams::{ask, ask_within, client, echo};
 use crate::log_file::LogFile;
 
 /// How long any exchange may take, so that a test that hangs fails instead.
 const LIMIT: Duration = Duration::from_secs(10);
+/// How long to wait for an answer that must not come.
+const SILENCE: Duration = Duration::from_millis(200);
 /// What the proxies know and the system does not, but for the last one: names of this machine.
 const HOSTS: &str = "[dns.hosts]\n\"inside.test\" = [\"127.0.0.1\"]\n\"six.test\" = [\"::1\"]\n\
      localhost = [\"127.0.0.1\"]\n";
@@ -282,6 +287,182 @@ async fn passes_connections_on_through_proxies() {
             (&line["status"], &line["error"]),
             (&200.into(), &serde_json::Value::Null)
         );
+    }
+}
+
+/// A listener for datagrams, which go to `target` through the outbound `through`, with the settings
+/// `more` for the route.
+fn udp(target: &str, through: &str, more: &str) -> String {
+    format!(
+        "[listeners.udp]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"udp\"\n\
+         [routes.udp]\nlisteners = [\"udp\"]\nupstream = \"udp\"\n{more}\n\
+         [upstreams.udp]\ntargets = [\"{target}\"]\noutbound = \"{through}\"\n\
+         [outbounds.gone]\nprotocol = \"socks5\"\naddress = \"127.0.0.1:1\"\n\
+         [outbounds.first]\nprotocol = \"group\"\n\
+         group = {{ members = [\"gone\", \"office\"], pick = \"first\", url = \"http://127.0.0.1:1/\" }}\n\
+         [outbounds.last]\nprotocol = \"group\"\n\
+         group = {{ members = [\"gone\", \"direct\"], pick = \"first\", url = \"http://127.0.0.1:1/\" }}\n\
+         [outbounds.here]\nprotocol = \"direct\"\nbind = [\"127.0.0.1\"]\n"
+    )
+}
+
+/// Datagrams go through outbounds of every kind too, with a way of its own for each client, and
+/// what the client sends next takes another way when something about the outbound has changed.
+#[tokio::test]
+async fn passes_datagrams_on_through_proxies() {
+    let port = echo("inside").await.port();
+    let (name, address) = (format!("inside.test:{port}"), format!("127.0.0.1:{port}"));
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let text = listeners("protocol = \"socks5\"");
+    let server = start(&text, dir.path(), &file).await;
+    let office = office("socks5", &addr(&server, "far").await.to_string(), "");
+    let other = office.replace(
+        "[outbounds.office]",
+        "[outbounds.office]\nbind = [\"127.0.0.1\"]",
+    );
+    let config = |office: &str, target: &str, through: &str, more: &str| {
+        format!("{text}{office}{}", udp(target, through, more))
+    };
+    apply(&server, &config(&office, &name, "office", "")).await;
+    let (one, two) = (
+        client(addr(&server, "udp").await).await,
+        client(addr(&server, "udp").await).await,
+    );
+    let mut last = 0;
+    for (office, target, through) in [
+        (&office, &name, "office"),
+        (&other, &name, "office"),
+        (&office, &address, "office"),
+        (&office, &name, "first"),
+        (&office, &name, "last"),
+        (&office, &address, "here"),
+    ] {
+        apply(&server, &config(office, target, through, "")).await;
+        let (up, first, answer) = ask(&one, "a").await;
+        assert_eq!((&*up, &*answer), ("inside", "a"), "{through}");
+        assert_ne!(first, last, "{through}");
+        assert_ne!(ask(&two, "b").await.1, first, "{through}");
+        let long = "x".repeat(8000);
+        let again = ask(&one, &long).await;
+        assert_eq!(again, ("inside".to_owned(), first, long), "{through}");
+        last = first;
+    }
+    let told = config(&office, &name, "office", "proxy_protocol = \"v2\"");
+    apply(&server, &told).await;
+    let answer = ask(&client(addr(&server, "udp").await).await, "c").await.2;
+    assert!(answer.starts_with("\r\n\r\n\0\r\nQUIT\n") && answer.ends_with('c'));
+    // Nobody is there who could pass anything on.
+    apply(&server, &config(&office, &name, "gone", "")).await;
+    let lost = client(addr(&server, "udp").await).await;
+    assert_eq!(ask_within(&lost, "d", SILENCE).await, None);
+    drop(server);
+    let from = lost.local_addr().expect("an address").port();
+    let lines = file.lines(1).await;
+    let line = lines.iter().find(|line| line["client_port"] == from);
+    let line = line.expect("a line");
+    assert_eq!(
+        (&line["status"], &line["target"]),
+        (&502.into(), &name.into())
+    );
+    let error = line["error"].as_str().expect("an error");
+    assert!(error.contains("outbound \"gone\""), "{error}");
+}
+
+/// When the outbound that a group has chosen does not work any longer, what a client sends next goes
+/// through another one, though nothing says that the first way is closed.
+#[tokio::test]
+async fn leaves_outbounds_that_do_not_work() {
+    let target = format!("inside.test:{}", echo("inside").await.port());
+    let web = web().await;
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let key = "EPLPmjCJLT5pzPhDIbk7Xg==";
+    let sealed = format!(
+        "[listeners.sealed]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"shadowsocks\"\n\
+         shadowsocks = {{ key = \"{key}\" }}\nproxy = {{ auth = false, private_networks = true }}\n"
+    );
+    let first = start(&sealed, dir.path(), &file).await;
+    let sealed = format!(
+        "[outbounds.sealed]\nprotocol = \"shadowsocks\"\naddress = \"{}\"\npassword = \"{key}\"\n",
+        addr(&first, "sealed").await
+    );
+    let text = listeners("protocol = \"socks5\"");
+    let server = start(&text, dir.path(), &file).await;
+    let office = office("socks5", &addr(&server, "far").await.to_string(), "");
+    let udp = udp(&target, "first", "")
+        .replace("\"gone\", \"office\"", "\"sealed\", \"office\"")
+        .replace(
+            "url = \"http://127.0.0.1:1/\"",
+            &format!("url = \"http://{web}/\", interval = \"1s\""),
+        );
+    apply(&server, &format!("{text}{office}{sealed}{udp}")).await;
+    let client = client(addr(&server, "udp").await).await;
+    let (_, port, _) = ask(&client, "a").await;
+    assert_eq!(ask(&client, "a").await.1, port);
+    first.shutdown().await;
+    assert_eq!(ask_within(&client, "b", SILENCE).await, None);
+    let asking = async { while ask_within(&client, "b", SILENCE).await.is_none() {} };
+    let asked = tokio::time::timeout(LIMIT, asking).await;
+    asked.expect("another outbound in time");
+}
+
+/// While answers have to wait because of a limit, what the client sends goes on.
+#[tokio::test]
+async fn sends_on_while_answers_wait() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let port = target.local_addr().expect("local address").port();
+    let (sender, mut came) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut buffer = [0; 100];
+        while let Ok((_, client)) = target.recv_from(&mut buffer).await {
+            let _ = sender.send(());
+            let _ = target.send_to(&[b'x'; 5000], client).await;
+        }
+    });
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let text = listeners("protocol = \"socks5\"");
+    let server = start(&text, dir.path(), &file).await;
+    let office = office("socks5", &addr(&server, "far").await.to_string(), "");
+    let limit = "bandwidth_limit = { rate = \"1KiB\" }";
+    let udp = udp(&format!("inside.test:{port}"), "office", limit);
+    apply(&server, &format!("{text}{office}{udp}")).await;
+    let client = client(addr(&server, "udp").await).await;
+    ask_within(&client, "a", LIMIT).await.expect("an answer");
+    came.recv().await.expect("the first one");
+    client.send(b"b").await.expect("send");
+    let next = tokio::time::timeout(Duration::from_secs(1), came.recv()).await;
+    next.expect("no wait").expect("the second one");
+}
+
+/// What somebody else sends is not for the client, as far as anybody can tell.
+#[tokio::test]
+async fn takes_answers_of_targets_only() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let port = target.local_addr().expect("local address").port();
+    tokio::spawn(async move {
+        let stranger = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let mut buffer = [0; 100];
+        while let Ok((length, client)) = target.recv_from(&mut buffer).await {
+            let _ = stranger.send_to(b"from somebody else", client).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = target.send_to(&buffer[..length], client).await;
+        }
+    });
+    let dir = tempfile::tempdir().expect("directory");
+    let file = LogFile::open(dir.path());
+    let text = listeners("protocol = \"socks5\"");
+    let server = start(&text, dir.path(), &file).await;
+    let office = office("socks5", &addr(&server, "far").await.to_string(), "");
+    for through in ["office", "here"] {
+        let udp = udp(&format!("127.0.0.1:{port}"), through, "");
+        apply(&server, &format!("{text}{office}{udp}")).await;
+        let client = client(addr(&server, "udp").await).await;
+        for text in ["a", "b"] {
+            let answer = ask_within(&client, text, LIMIT).await;
+            assert_eq!(answer.as_deref(), Some(text), "{through}");
+        }
     }
 }
 

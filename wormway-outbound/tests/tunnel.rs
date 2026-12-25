@@ -5,7 +5,7 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use quinn::crypto::rustls::QuicClientConfig;
 use tempfile::TempDir;
@@ -232,11 +232,19 @@ impl Far {
         })
     }
 
-    /// Signs in for `home` at `near` over `carrier` as the machine called `agent`.
+    /// Signs in for `home` at `near` over `carrier` as the machine called `agent`, and waits until
+    /// that has it.
     async fn come(near: &Near, carrier: Transport, agent: &str) -> Self {
-        let introduction = introduction("home", agent);
+        let (introduction, began) = (introduction("home", agent), SystemTime::now());
         let signing_in = Self::sign_in(near.address, carrier, PASSWORD, &introduction);
-        soon(signing_in).await.expect("a sound password")
+        let far = soon(signing_in).await.expect("a sound password");
+        let is_there = || {
+            let crews = near.server.agents();
+            let mut agents = crews.iter().flat_map(|crew| &crew.agents);
+            agents.any(|other| other.id == agent && other.since >= began)
+        };
+        until(is_there).await;
+        far
     }
 
     /// Returns how many streams it has had.
@@ -379,6 +387,16 @@ async fn echo_datagram(exit: &mut Exit, payload: &[u8]) {
     assert!(returned == payload);
 }
 
+/// Waits for what happens next to `exit`, and returns whether that is its end.
+async fn is_over(exit: &mut Exit) -> bool {
+    let mut scratch = vec![0; 65_536];
+    let next = poll_fn(|cx| {
+        let received = exit.poll_receive(cx, &mut scratch);
+        received.map(|received| received.is_none())
+    });
+    soon(next).await
+}
+
 /// Datagrams go through the machine too, however long they are, and the way ends with its link.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn passes_datagrams_on() {
@@ -403,13 +421,32 @@ async fn passes_datagrams_on() {
         until(|| near.server.agents()[0].agents[0].streams == 1).await;
         echo_datagram(&mut first, b"still there").await;
         far.vanish();
-        let mut scratch = vec![0; 65_536];
-        let ended = poll_fn(|cx| {
-            first
-                .poll_receive(cx, &mut scratch)
-                .map(|received| received.is_none())
-        });
-        assert!(soon(ended).await, "{carrier:?}");
+        assert!(is_over(&mut first).await, "{carrier:?}");
+    }
+}
+
+/// A way for datagrams does not keep its machine: it is over soon after that has begun to leave.
+/// What is on its way by then still gets there and back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ends_ways_of_machines_that_leave() {
+    for carrier in BOTH {
+        let near = Near::start(&outbound("home")).await;
+        let mut far = Far::come(&near, carrier, "one").await;
+        let home = near.outbound("home");
+        let opened = home.open_datagrams(&Trail::default(), LIMIT).await;
+        let mut exit = opened.expect("a way");
+        echo_datagram(&mut exit, b"hello").await;
+        far.link.leave();
+        until(|| near.there() == [AgentState::Leaving]).await;
+        let began = Instant::now();
+        echo_datagram(&mut exit, b"still there").await;
+        assert!(is_over(&mut exit).await, "{carrier:?}");
+        let took = began.elapsed();
+        let (least, most) = (Duration::from_millis(800), Duration::from_secs(3));
+        assert!(took >= least && took < most, "{carrier:?}: {took:?}");
+        assert!(is_over(&mut exit).await, "it stays over");
+        drop(exit);
+        far.hears_end().await;
     }
 }
 

@@ -1,7 +1,7 @@
 //! The UDP listeners. The datagrams of each client go to a target of the upstream of its route,
-//! through a socket of their own, so that the target sees a flow for each client and its answers
-//! find the way back. A flow ends once both sides have been silent for a while, or as soon as
-//! every answer has come if the route tells how many there are.
+//! through a socket of their own or a way of their own through an outbound, so that the target sees
+//! a flow for each client and its answers find the way back. A flow ends once both sides have been
+//! silent for a while, or as soon as every answer has come if the route tells how many there are.
 //!
 //! Nothing says that a target is there before it answers. When the system learns that nobody
 //! listens, another target gets what the client has just sent. A flow can go on for days, so its
@@ -22,19 +22,18 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use pingora::lb::Backend;
-use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
 use pingora::{Error, ErrorType};
-use tokio::io::ReadBuf;
-use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 use wormway_core::config::{Listener, Name, Transport};
 use wormway_runtime::{
     BoxError, CLOSED, Counted, DatagramClient, Direction, Flow, Listing, Service, ServiceFactory,
-    Shutdown, StartedFlow, datagram_header, send_datagram,
+    Shutdown, StartedFlow, datagram_header,
 };
 
+use super::detour::Step;
+use super::way::{Answers, Way, refused};
 use super::{CUT, Common, Ends, Outcome, Recorders, Refusal, Trip, count_traffic, pick};
 use crate::changes;
 use crate::limit::Pace;
@@ -100,9 +99,9 @@ struct UdpService {
 }
 
 impl Service for UdpService {
-    /// Finds the route of a client and opens a socket to a target of its upstream, unless the
-    /// route turns the client away: its datagrams are dropped then, one by one, without a line
-    /// in the access log for each.
+    /// Finds the route of a client and opens the way to a target of its upstream, unless the route
+    /// turns the client away: its datagrams are dropped then, one by one, without a line in the
+    /// access log for each.
     fn start_flow(
         self: Arc<Self>,
         client: DatagramClient,
@@ -117,7 +116,7 @@ impl Service for UdpService {
         };
         let (mut trip, mut tried) = (Trip::default(), Vec::new());
         match self.open(ends, &mut trip, &mut tried) {
-            Ok(passage) => {
+            Ok((passage, answers)) => {
                 self.common.strangers.connect();
                 passage.take(&client, first);
                 let passage = Arc::new(passage);
@@ -130,6 +129,7 @@ impl Service for UdpService {
                 };
                 let mut run = Run {
                     passage: passage.clone(),
+                    answers,
                     trip,
                     tried,
                     client,
@@ -156,14 +156,14 @@ impl Service for UdpService {
 }
 
 impl UdpService {
-    /// Finds the route of a client and opens a socket to a target of its upstream, unless the
-    /// route turns the client away. Notes in `trip` how far it got, and in `tried` the targets.
+    /// Finds the route of a client and opens the way to a target of its upstream, unless the route
+    /// turns the client away. Notes in `trip` how far it got, and in `tried` the targets.
     fn open(
         self: &Arc<Self>,
         ends: Ends,
         trip: &mut Trip,
         tried: &mut Vec<Backend>,
-    ) -> Result<Passage, Refusal> {
+    ) -> Result<(Passage, Answers), Refusal> {
         // Counted first: after a change in between, the flow looks again.
         let checked = changes::count();
         let snapshot = self.snapshot.load();
@@ -179,13 +179,13 @@ impl UdpService {
         };
         let mut failure = None;
         let way = next_way(upstream, &ends, trip, tried, &mut failure);
-        let way = way.ok_or_else(|| Refusal::no_target(failure.as_deref()))?;
+        let (way, answers) = way.ok_or_else(|| Refusal::no_target(failure.as_deref()))?;
         let (Some(route), Some(upstream)) = (trip.route.clone(), trip.upstream.clone()) else {
             // Not expected: both were just found.
             return Err(Refusal::new(500, "route without upstream"));
         };
         let kept = (upstream.retries() > 0).then(Vec::new);
-        Ok(Passage {
+        let passage = Passage {
             service: self.clone(),
             ends,
             route,
@@ -201,16 +201,9 @@ impl UdpService {
             kept: Mutex::new(kept),
             failure: Mutex::default(),
             wake: Notify::new(),
-        })
+        };
+        Ok((passage, answers))
     }
-}
-
-/// The way to a target.
-struct Way {
-    /// The socket, which sends to the target and gets what comes from there only.
-    socket: UdpSocket,
-    /// The address of the target.
-    target: PeerAddr,
 }
 
 /// Opens the way to the next target of `upstream` that is not among `tried`, to which it adds
@@ -222,19 +215,14 @@ fn next_way(
     trip: &mut Trip,
     tried: &mut Vec<Backend>,
     failure: &mut Option<Box<Error>>,
-) -> Option<Way> {
+) -> Option<(Way, Answers)> {
     while tried.len() <= upstream.retries() as usize {
         let picked = pick(upstream, ends.client.ip(), tried)?;
         trip.inflight = picked.inflight;
         tried.push(picked.target.clone());
         let target = trip.target.insert(picked.target);
-        match upstream.open_datagrams(target) {
-            Ok(socket) => {
-                return Some(Way {
-                    socket,
-                    target: target.addr.clone(),
-                });
-            }
+        match Way::open(upstream, target) {
+            Ok(opened) => return Some(opened),
             Err(error) => {
                 upstream.runtime.failed(target, &error);
                 upstream.attempts.record(attempt_result(Some(&error)));
@@ -375,6 +363,7 @@ impl Passage {
             .find_route(&snapshot, None, ip)
             .filter(|route| route.access.admits(ip))
             .and_then(|route| route.upstream_named(self.upstream.name()))
+            .filter(|upstream| upstream.is_reached_like(&self.upstream))
             .is_some_and(|upstream| upstream.runtime.keeps(&self.way.load().target));
         if belongs {
             self.checked.store(changes, Ordering::Relaxed);
@@ -385,7 +374,7 @@ impl Passage {
     /// Sends `datagram` to the target, behind the header if there is one. It is lost if the system
     /// has no room for it, or cannot send one as long.
     fn send(&self, datagram: &[u8]) {
-        let Err(error) = send_datagram(&self.way.load().socket, &self.header, datagram) else {
+        let Err(error) = self.way.load().send(&self.header, datagram) else {
             return;
         };
         use io::ErrorKind::{ConnectionRefused, HostUnreachable, NetworkUnreachable};
@@ -395,8 +384,8 @@ impl Passage {
         ) {
             *lock(&self.failure) = Some(error);
             self.wake.notify_one();
-        } else if let Some(metrics) = self.metrics() {
-            metrics.lose(Direction::Up);
+        } else {
+            self.lose(Direction::Up);
         }
     }
 
@@ -417,6 +406,13 @@ impl Passage {
         self.service.common.strangers.add(direction, bytes as u64);
         if let Some(metrics) = self.metrics() {
             metrics.pass(direction, bytes);
+        }
+    }
+
+    /// Counts a datagram that got lost here on its way in `direction`.
+    fn lose(&self, direction: Direction) {
+        if let Some(metrics) = self.metrics() {
+            metrics.lose(direction);
         }
     }
 
@@ -485,11 +481,11 @@ impl Passage {
         }
     }
 
-    /// Passes on the answers that come over `socket` to `client`, until something else is to be
-    /// done, or `end` is cancelled. `timer` goes off when it may be time for something.
+    /// Passes `answers` on to `client`, until something else is to be done, or `end` is cancelled.
+    /// `timer` goes off when it may be time for something.
     async fn next_event(
         &self,
-        socket: &UdpSocket,
+        answers: &mut Answers,
         client: &DatagramClient,
         progress: &mut Progress,
         mut timer: Pin<&mut Sleep>,
@@ -497,23 +493,29 @@ impl Passage {
         end: &CancellationToken,
     ) -> Event {
         if let Some(until) = progress.paused.take() {
-            tokio::time::sleep_until(until).await;
+            tokio::select! {
+                () = tokio::time::sleep_until(until) => {}
+                () = poll_fn(|cx| answers.poll_pass_on(cx)) => {}
+            }
         }
         loop {
             tokio::select! {
                 biased;
                 () = self.wake.notified() => {
                     if let Some(error) = lock(&self.failure).take() {
-                        return Event::Failed(error);
+                        return Event::Failed(refused(error));
                     }
                     return Event::Moved;
                 }
                 () = end.cancelled() => return Event::Closed,
-                event = poll_fn(|cx| self.poll_answers(cx, socket, client, progress)) => {
+                event = poll_fn(|cx| self.poll_answers(cx, answers, client, progress)) => {
                     return event;
                 }
                 () = timer.as_mut() => match self.look(progress) {
-                    Ok(at) => timer.as_mut().reset(at),
+                    Ok(at) => {
+                        timer.as_mut().reset(at);
+                        answers.rest();
+                    }
                     Err(event) => return event,
                 },
                 _ = shutdown.changed(), if !progress.draining => {
@@ -524,12 +526,21 @@ impl Passage {
         }
     }
 
+    /// Sends `client` this `answer`, and counts it.
+    fn answer(&self, client: &DatagramClient, answer: &[u8]) {
+        self.answered_at.store(self.now(), Ordering::Relaxed);
+        self.count(Direction::Down, answer.len());
+        if client.send(answer).is_err() {
+            self.lose(Direction::Down);
+        }
+    }
+
     /// Does the part of [`Passage::next_event`] that receives and sends, for as long as there is
     /// something to receive.
     fn poll_answers(
         &self,
         cx: &mut Context<'_>,
-        socket: &UdpSocket,
+        answers: &mut Answers,
         client: &DatagramClient,
         progress: &mut Progress,
     ) -> Poll<Event> {
@@ -543,24 +554,25 @@ impl Passage {
                 {
                     return Poll::Ready(Event::Complete);
                 }
-                let mut buffer = ReadBuf::new(scratch);
-                if let Err(error) = ready!(socket.poll_recv(cx, &mut buffer)) {
-                    return Poll::Ready(Event::Failed(error));
-                }
-                let answer = buffer.filled();
-                self.answered_at.store(self.now(), Ordering::Relaxed);
-                self.count(Direction::Down, answer.len());
-                if client.send(answer).is_err()
-                    && let Some(metrics) = self.metrics()
-                {
-                    metrics.lose(Direction::Down);
+                let mut length = 0;
+                let polled = answers.poll_next(cx, scratch, |step| match step {
+                    Step::Answer(answer) => {
+                        length = answer.len();
+                        self.answer(client, answer);
+                    }
+                    Step::Lost => self.lose(Direction::Up),
+                });
+                match ready!(polled) {
+                    Ok(true) => {}
+                    Ok(false) => return Poll::Ready(Event::Left),
+                    Err(error) => return Poll::Ready(Event::Failed(error)),
                 }
                 progress.answers += 1;
                 let now = Instant::now();
                 let pause = progress
                     .pace
                     .as_mut()
-                    .and_then(|pace| pace.pause(answer.len(), now.into_std()));
+                    .and_then(|pace| pace.pause(length, now.into_std()));
                 progress.paused = pause.map(|pause| now + pause);
                 if progress.answers == 1 {
                     return Poll::Ready(Event::Answered);
@@ -608,10 +620,12 @@ enum Event {
     Overdue,
     /// The client belongs somewhere else by now.
     Moved,
+    /// The way through the outbound is of no use any longer.
+    Left,
     /// Somebody has asked for the end of the flow.
     Closed,
     /// The target cannot be reached.
-    Failed(io::Error),
+    Failed(Box<Error>),
 }
 
 /// A flow, as its task sees it. It is counted and gets its line in the access log when it is
@@ -619,6 +633,8 @@ enum Event {
 struct Run {
     /// What the loop that receives from the client has.
     passage: Arc<Passage>,
+    /// Where the answers of the target come from.
+    answers: Answers,
     /// The route, the upstream and the target.
     trip: Trip,
     /// The targets tried so far.
@@ -677,10 +693,9 @@ impl Run {
         let mut timer = pin!(tokio::time::sleep_until(passage.started + idle));
         let mut sent = Instant::now();
         let failure = loop {
-            let way = passage.way.load_full();
             let event = passage
                 .next_event(
-                    &way.socket,
+                    &mut self.answers,
                     &self.client,
                     &mut progress,
                     timer.as_mut(),
@@ -690,7 +705,7 @@ impl Run {
                 .await;
             let (overdue, gone) = (
                 matches!(event, Event::Overdue),
-                matches!(event, Event::Failed(_)),
+                matches!(event, Event::Failed(_) | Event::Left),
             );
             let error = match event {
                 Event::Answered => {
@@ -709,15 +724,14 @@ impl Run {
                     return;
                 }
                 Event::Complete => break None,
-                Event::Silent if !passage.owes(progress.answers) => break None,
+                // What the client sends next takes another way.
+                Event::Silent | Event::Left if !passage.owes(progress.answers) => break None,
                 Event::Silent | Event::Overdue => Error::new_up(ErrorType::ReadTimedout),
-                Event::Failed(error) => {
-                    let kind = match error.kind() {
-                        io::ErrorKind::ConnectionRefused => ErrorType::ConnectRefused,
-                        _ => ErrorType::ConnectError,
-                    };
-                    Error::because(kind, "a UDP socket", error).into_up()
+                Event::Left => {
+                    let problem = "the way through the outbound was closed";
+                    Error::explain(ErrorType::ConnectionClosed, problem).into_up()
                 }
+                Event::Failed(error) => error,
             };
             if progress.end.is_none()
                 && let Some(target) = &self.trip.target
@@ -738,11 +752,13 @@ impl Run {
                 break failure;
             }
             let (ends, trip) = (&passage.ends, &mut self.trip);
-            let Some(way) = next_way(upstream, ends, trip, &mut self.tried, &mut failure) else {
+            let next = next_way(upstream, ends, trip, &mut self.tried, &mut failure);
+            let Some((way, answers)) = next else {
                 break failure;
             };
             sent = Instant::now();
             passage.go_over(way);
+            self.answers = answers;
             self.list();
         };
         self.end(progress.answers > 0, failure.as_deref());

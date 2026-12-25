@@ -5,7 +5,9 @@
 use std::mem;
 use std::ops::RangeBounds;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
+
+use tokio::task::coop::poll_proceed;
 
 use crate::datagram::{DatagramClient, Flow};
 
@@ -170,9 +172,11 @@ impl<C: Clone + PartialEq> Reader<C> {
     }
 
     /// Has `batch`, all of which was taken out, hold what has come in since the last time, once
-    /// there is something.
+    /// there is something. Now and then it lets other tasks have their turn first, however much
+    /// comes in.
     pub fn poll_batch(&self, cx: &mut Context<'_>, batch: &mut Batch<C>) -> Poll<()> {
         batch.clear();
+        let turn = ready!(poll_proceed(cx));
         let mut waiting = self.0.lock();
         if waiting.batch.ends.is_empty() {
             let known = waiting.waker.as_ref();
@@ -182,6 +186,7 @@ impl<C: Clone + PartialEq> Reader<C> {
             return Poll::Pending;
         }
         mem::swap(&mut waiting.batch, batch);
+        turn.made_progress();
         Poll::Ready(())
     }
 
@@ -207,6 +212,8 @@ impl<C> Drop for Reader<C> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
+
     use super::*;
 
     /// Returns what is in `batch` with who has sent it.
@@ -248,6 +255,25 @@ mod tests {
         assert!(!inbox.is_closed());
         drop(reader);
         assert!(inbox.is_closed() && !inbox.put(&3, b"late"));
+    }
+
+    /// However much comes in, other tasks have their turn now and then.
+    #[tokio::test]
+    async fn lets_others_have_their_turn() {
+        let inbox = Arc::new(Inbox::default());
+        let (reader, mut batch) = (Reader::new(inbox.clone()), Batch::default());
+        for _ in 0..2 {
+            let count = poll_fn(|cx| {
+                let more = (0..10_000).take_while(|_| {
+                    inbox.put(&1, b"more");
+                    reader.poll_batch(cx, &mut batch).is_ready()
+                });
+                Poll::Ready(more.count())
+            });
+            let count = count.await;
+            assert!(count > 0 && count < 10_000, "{count}");
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Only so much waits, however long the datagrams are, but any single one gets in. Room for

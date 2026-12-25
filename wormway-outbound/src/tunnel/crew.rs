@@ -3,15 +3,17 @@
 
 use std::cmp::Reverse;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use wormway_runtime::{AgentReport, AgentState, Carriage, Stream};
 use wormway_tunnel::{Answer, Answered, Frames, Introduction, Key, Link, Request, Transport};
 
+use crate::datagrams::Exit;
 use crate::error::ConnectError;
 use crate::relayed::Relayed;
 use crate::shared::{Inboxes, Session};
@@ -25,6 +27,13 @@ const JUST_NOW: Duration = Duration::from_secs(10);
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 /// How long it may take until there is room for another stream on a link.
 const ROOM_WITHIN: Duration = Duration::from_secs(1);
+/// How many ways for datagrams there may be on a link: half as many as streams. Anybody can have a
+/// listener of the gateway open some, from addresses that are not theirs, and connections still
+/// have to get through then.
+const MOST_WAYS: usize = 8192;
+/// How long a way for datagrams goes on when its link is about to end, for the answers that are on
+/// their way. There is another link by then, or none.
+const LAST_ANSWERS: Duration = Duration::from_secs(1);
 
 /// The machines that have signed in with one password, for as long as that is good for the same
 /// outbound.
@@ -61,7 +70,12 @@ pub(crate) struct Member {
     since: SystemTime,
     /// Where datagrams come in.
     inboxes: Arc<Inboxes>,
+    /// How many ways for datagrams there are.
+    ways: AtomicUsize,
 }
+
+/// One of the ways for datagrams through a member, until it is dropped.
+struct Share(Arc<Member>);
 
 /// Why there is no machine to go through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +88,8 @@ enum Absence {
     Silent,
     /// Those that are there take no datagrams.
     NoDatagrams,
+    /// There are too many ways for datagrams.
+    Full,
 }
 
 impl Absence {
@@ -88,6 +104,7 @@ impl Absence {
             Self::Long | Self::Short => "no machine is signed in",
             Self::Silent => "the machine does not answer",
             Self::NoDatagrams => "the machine takes no datagrams",
+            Self::Full => "too many clients send datagrams through the machine",
         }
     }
 }
@@ -154,6 +171,7 @@ impl Crew {
             carriage,
             since: SystemTime::now(),
             inboxes: Arc::default(),
+            ways: AtomicUsize::new(0),
         });
         state.members.push(member.clone());
         drop(state);
@@ -205,7 +223,9 @@ impl Crew {
             let members = state.members.iter().enumerate();
             members.filter(|(_, member)| member.link.takes_more())
         };
-        let fits = |member: &Member| !for_datagrams || member.introduction.datagrams;
+        let takes_any = |member: &Member| !for_datagrams || member.introduction.datagrams;
+        let has_room = |member: &Member| !for_datagrams || member.has_room();
+        let fits = |member: &Member| takes_any(member) && has_room(member);
         let answers = there().filter(|(_, member)| fits(member) && !member.link.is_silent());
         // Among several, the one that came last is the most likely to be there.
         let best = answers.min_by_key(|(place, member)| (member.link.streams(), Reverse(*place)));
@@ -214,6 +234,8 @@ impl Crew {
         }
         Err(if there().any(|(_, member)| fits(member)) {
             Absence::Silent
+        } else if there().any(|(_, member)| takes_any(member)) {
+            Absence::Full
         } else if there().next().is_some() {
             Absence::NoDatagrams
         } else if !state.is_dismissed && state.left.elapsed() < JUST_NOW {
@@ -276,7 +298,27 @@ impl Drop for Place {
     }
 }
 
+impl Share {
+    /// Adds another one to those through `member`.
+    fn of(member: &Arc<Member>) -> Self {
+        member.ways.fetch_add(1, Ordering::Relaxed);
+        Self(member.clone())
+    }
+}
+
+impl Drop for Share {
+    /// There is one less.
+    fn drop(&mut self) {
+        self.0.ways.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Member {
+    /// Whether there may be another way for datagrams.
+    fn has_room(&self) -> bool {
+        self.ways.load(Ordering::Relaxed) < MOST_WAYS
+    }
+
     /// Returns its address.
     pub(crate) fn peer(&self) -> SocketAddr {
         self.peer
@@ -313,9 +355,21 @@ impl Member {
         }
     }
 
-    /// Opens a way for the datagrams of one client, which have nothing to wait for, or returns
-    /// `None` if there has to be another link for that.
-    pub(crate) async fn open_datagrams(&self) -> Option<Relayed> {
+    /// Opens a way for the datagrams of one client, or returns `None` if there has to be another
+    /// link for that. It is over soon after the link has begun to leave, so that this does not have
+    /// to wait for it.
+    pub(crate) async fn open_datagrams(self: &Arc<Self>) -> Option<Exit> {
+        let share = Share::of(self);
+        let relayed = self.relay_datagrams().await?;
+        let over = async move {
+            share.0.leaves().await;
+            sleep(LAST_ANSWERS).await;
+        };
+        Some(Exit::through(relayed, None).until(over))
+    }
+
+    /// Opens the way itself, on which datagrams do not wait for the answer.
+    async fn relay_datagrams(&self) -> Option<Relayed> {
         let Some(connection) = self.link.quic() else {
             let stream = self.open(&Request::Datagrams(0)).await?;
             let stream = Stream::boxed(Answered::new(stream));
@@ -415,9 +469,10 @@ mod tests {
         (machine, introduction, keeper)
     }
 
-    /// A machine that has signed in just before the outbound went has no place there any longer.
+    /// A machine takes only so many ways for datagrams, and one that has signed in just before the
+    /// outbound went has no place there any longer.
     #[tokio::test]
-    async fn takes_nobody_once_it_is_over() {
+    async fn has_limits() {
         let crew = Arc::new(Crew::new("correct horse battery"));
         let (_machine, introduction, keeper) = meet(&crew).await;
         let join = || {
@@ -427,6 +482,13 @@ mod tests {
         };
         let place = join().expect("a place");
         assert_eq!(crew.report().len(), 1);
+        let member = crew.find(true).expect("a machine");
+        // However many clients send datagrams, there is room for connections.
+        member.ways.store(MOST_WAYS - 1, Ordering::Relaxed);
+        let share = Share::of(&member);
+        assert_eq!(crew.find(true).err(), Some(Absence::Full));
+        assert!(crew.find(false).is_ok());
+        drop(share);
         assert!(crew.find(true).is_ok());
         crew.dismiss();
         assert!(!keeper.link().takes_more());

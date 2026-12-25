@@ -521,8 +521,9 @@ retry_on_reset = false                   # default; true: also idempotent reques
 retry_on_status = [502, 503]             # default none: also idempotent requests that a target
                                          # answers with one of these
 # bind = ["192.0.2.10", "192.0.2.11"]    # addresses of this machine to connect from, in turn
-# outbound = "office"                    # connect through one of [outbounds], such as a proxy that
-                                         # leads into the network of the targets; not with UDP
+# outbound = "office"                    # connect through one of [outbounds], such as a proxy or a
+                                         # tunnel that leads into the network of the targets, where
+                                         # their names are looked up then
 # Probe every target, and new ones before they get requests; kind "tcp" only connects.
 health_check = { kind = "http", path = "/healthz", interval = "5s", timeout = "2s", healthy = 2, unhealthy = 3 }
 # Off unless set: a target whose requests fail max_fails times within fail_timeout gets none for

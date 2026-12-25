@@ -3069,7 +3069,7 @@
           "description": "Probe the targets at an interval and send requests only to those that pass."
         },
         "outbound": {
-          "description": "Connect to the targets through this entry in `outbounds`, such as another proxy that leads\ninto their network, which then looks up the host names of the targets. Default: straight.",
+          "description": "Connect to the targets through this entry in `outbounds`, such as another proxy or a tunnel\nthat leads into their network, where the host names of the targets are looked up then. For\nlisteners with protocol `udp`, it has to take datagrams. Default: straight.",
           "pattern": "^[a-z0-9_-]{1,64}$",
           "type": [
             "string",

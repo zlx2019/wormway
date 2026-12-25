@@ -208,7 +208,7 @@ fn within<'a>(config: &'a Config, name: &'a Name) -> HashSet<&'a Name> {
 
 /// Whether datagrams get out through the outbound called `name`, for groups through one of the
 /// members.
-fn takes_datagrams(config: &Config, name: &Name) -> bool {
+pub(super) fn takes_datagrams(config: &Config, name: &Name) -> bool {
     within(config, name).into_iter().any(|name| {
         let outbound = config.outbounds.get(name);
         name.as_str() == Rule::DIRECT
@@ -340,6 +340,18 @@ mod tests {
             [upstreams.app]
             targets = ["10.8.0.7:80"]
             outbound = "office"
+            [upstreams.any]
+            targets = ["dns.inside:53"]
+            outbound = "any"
+            [upstreams.straight]
+            targets = ["10.0.0.1:53"]
+            outbound = "direct"
+            [listeners.dns]
+            listen = ["127.0.0.1:53"]
+            protocol = "udp"
+            [routes.dns]
+            listeners = ["dns"]
+            split = [{ upstream = "app", weight = 1 }, { upstream = "any", weight = 1 }, { upstream = "straight", weight = 1 }]
         "#;
         assert_eq!(problems(text), Vec::<String>::new());
     }
@@ -436,7 +448,7 @@ mod tests {
             outbound = "block"
             [upstreams.dns]
             targets = ["10.0.0.1:53"]
-            outbound = "b"
+            outbound = "c"
         "#;
         let expected = [
             "routes.dns.upstream",

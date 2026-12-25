@@ -359,21 +359,37 @@ async fn comes_back() {
 }
 
 /// When the first end has to change its listener, there is another link at once, however long
-/// something goes on over the last one.
+/// something goes on over the last one. Datagrams change over by themselves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replaces_links_in_use() {
-    let echo = echo().await;
+    let (echo, mirror) = (echo().await, mirror("127.0.0.1:0").await);
     for transport in ["quic", "tcp"] {
         let more = format!("transport = \"{transport}\"");
         let ends = Ends::start("[\"127.0.0.1\"]", &more).await;
         let (mut last, reply) = ends.ask(&written(echo)).await;
         assert_eq!(reply, SUCCEEDED);
+        let client = Client::open(addr(&ends.near, "socks").await).await;
+        let answers = async || {
+            client.send(&written(mirror), b"datagram").await;
+            client.receive(LIMIT).await.is_some()
+        };
+        assert!(answers().await);
         apply(&ends.near, &near(ends.address, "max_connections = 100")).await;
+        assert!(answers().await, "{transport}");
         let (mut next, reply) = ends.ask(&written(echo)).await;
         assert_eq!(reply, SUCCEEDED, "{transport}");
         for stream in [&mut last, &mut next] {
             assert_eq!(exchange(stream, b"hello", 5).await, b"hello");
         }
+        drop(last);
+        let waiting = async {
+            while ends.near.agents()[0].agents.len() > 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let waited = tokio::time::timeout(LIMIT, waiting).await;
+        waited.expect("nothing keeps the last link");
+        assert!(answers().await, "{transport}");
     }
 }
 

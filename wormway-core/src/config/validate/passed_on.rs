@@ -2,9 +2,10 @@
 //! the routes on them: only settings that mean something without HTTP.
 
 use super::super::{
-    Config, HashKey, Issue, LimitKey, Listener, Name, Protocol, ProxyProtocol, Route,
+    Config, HashKey, Issue, LimitKey, Listener, Name, Protocol, ProxyProtocol, Route, Target,
     TargetAddress, Upstream,
 };
+use super::outbounds::takes_datagrams;
 
 /// The longest name of an application protocol, whose length TLS writes in a byte.
 const MAX_ALPN_LEN: usize = 255;
@@ -143,7 +144,7 @@ fn check_datagrams(
         let Some(upstream) = config.upstreams.get(name) else {
             continue;
         };
-        if let Some(how) = needs_connections(upstream) {
+        if let Some(how) = needs_connections(config, upstream) {
             let problem = format!(
                 "upstream \"{name}\" is reached over {how}, which does not take the datagrams of listeners with protocol \"udp\""
             );
@@ -152,19 +153,20 @@ fn check_datagrams(
     }
 }
 
-/// Returns how the targets of `upstream` are reached if that takes connections.
-fn needs_connections(upstream: &Upstream) -> Option<&'static str> {
+/// Returns how the targets of `upstream` are reached if that takes connections only.
+fn needs_connections(config: &Config, upstream: &Upstream) -> Option<String> {
     if upstream.tls.is_some() {
-        return Some("TLS");
+        return Some("TLS".to_owned());
     }
-    if upstream.outbound.is_some() {
-        return Some("an outbound");
+    // Those that do not exist, and "block", are reported elsewhere.
+    let outbound = upstream.outbound.as_ref();
+    let outbound = outbound.filter(|name| config.outbounds.contains_key(*name));
+    if let Some(name) = outbound.filter(|name| !takes_datagrams(config, name)) {
+        return Some(format!("outbound \"{name}\""));
     }
-    upstream
-        .targets
-        .iter()
-        .any(|target| matches!(target.address, TargetAddress::Unix(_)))
-        .then_some("a Unix socket")
+    let is_unix = |target: &Target| matches!(target.address, TargetAddress::Unix(_));
+    let has_unix = upstream.targets.iter().any(is_unix);
+    has_unix.then(|| "a Unix socket".to_owned())
 }
 
 /// Returns the settings of a route that need HTTP, and whether `route` has them.

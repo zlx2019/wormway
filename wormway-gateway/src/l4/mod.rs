@@ -2,9 +2,11 @@
 //! gets a route by its client and, with TLS, by the host name that the client asks for, and goes
 //! to the upstream of the route.
 
+mod detour;
 mod hello;
 mod tcp;
 mod udp;
+mod way;
 
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};

@@ -3,6 +3,8 @@
 //! those are only known there.
 
 mod common;
+#[path = "common/datagrams.rs"]
+mod datagrams;
 #[path = "common/log_file.rs"]
 mod log_file;
 #[allow(dead_code, reason = "the only client with TLS is a tunnel here")]
@@ -19,6 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use wormway_runtime::{Carriage, Server, TargetState, TunnelState};
 
 use crate::common::{addr, start_logged};
+use crate::datagrams::{ask, ask_within, client, echo};
 use crate::log_file::LogFile;
 use crate::tls::certificate;
 
@@ -69,6 +72,9 @@ async fn gateway(dir: &Path, file: &LogFile, targets: &str) -> Server {
         [listeners.raw]
         listen = ["127.0.0.1:0"]
         protocol = "tcp"
+        [listeners.udp]
+        listen = ["127.0.0.1:0"]
+        protocol = "udp"
         [listeners.proxy]
         listen = ["127.0.0.1:0"]
         protocol = "http_proxy"
@@ -86,7 +92,7 @@ async fn gateway(dir: &Path, file: &LogFile, targets: &str) -> Server {
         match = {{ hosts = ["nas.test"] }}
         upstream = "nas"
         [routes.raw]
-        listeners = ["raw"]
+        listeners = ["raw", "udp"]
         upstream = "nas"
         [upstreams.nas]
         targets = {targets}
@@ -252,6 +258,67 @@ async fn waits_for_the_machine() {
     let early = lines.iter().find(|line| line["uri"] == "/early");
     let error = early.expect("a line")["error"].as_str().expect("an error");
     assert!(error.contains("no machine is signed in"), "{error}");
+}
+
+/// A service on UDP near the machine is there for everybody too, with a flow for each client. The
+/// flows wait for the machine to come, do not keep it from leaving, and go on with the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publishes_datagrams() {
+    let port = echo("nas").await.port();
+    let publish = async |transport: &str, carriage: Carriage| {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = LogFile::open(dir.path());
+        let near = gateway(dir.path(), &file, &format!("[\"nas.inside:{port}\"]")).await;
+        let (tunnel, udp) = (addr(&near, "tunnel").await, addr(&near, "udp").await);
+        let more = format!("transport = \"{transport}\"");
+        let start = || machine(dir.path(), tunnel, &more);
+        let (one, two) = (client(udp).await, client(udp).await);
+        // The first datagram is there before the machine.
+        let (answer, first) = tokio::join!(ask(&one, "early"), start());
+        assert_eq!((&*answer.0, &*answer.2), ("nas", "early"), "{transport}");
+        assert_eq!(up(&first).await, carriage);
+        for text in ["", "a", &"x".repeat(8000)] {
+            assert_eq!(
+                ask(&one, text).await,
+                ("nas".to_owned(), answer.1, text.to_owned())
+            );
+        }
+        assert_ne!(ask(&two, "b").await.1, answer.1, "{transport}");
+
+        let next = start().await;
+        up(&next).await;
+        let began = Instant::now();
+        first.shutdown().await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(5), "{transport}: {took:?}");
+        let (name, other, text) = ask(&one, "still there").await;
+        assert_eq!((&*name, &*text), ("nas", "still there"), "{transport}");
+        assert_ne!(other, answer.1, "{transport}");
+        next.shutdown().await;
+        // Nobody comes back: what the client sends is lost, and it may try again later.
+        assert_eq!(
+            ask_within(&one, "lost", Duration::from_millis(200)).await,
+            None
+        );
+        near.shutdown().await;
+        let client = one.local_addr().expect("an address").port();
+        let lines = file.lines(4).await;
+        let mut lines = lines.iter().filter(|line| line["client_port"] == client);
+        let mut next = || lines.next().expect("a line").clone();
+        let (moved, ended) = (next(), next());
+        for line in [&moved, &ended] {
+            assert_eq!(line["target"], format!("nas.inside:{port}"), "{line}");
+            assert_eq!(
+                (&line["status"], &line["error"]),
+                (&200.into(), &().into()),
+                "{line}"
+            );
+        }
+    };
+    tokio::join!(
+        publish("quic", Carriage::Quic),
+        publish("tcp", Carriage::Tls)
+    );
 }
 
 /// Nothing that a machine is asked for breaks off when it leaves, and it does not stay for

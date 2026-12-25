@@ -52,8 +52,9 @@ pub struct Upstream {
     /// several, or to have more ports than one address has. Default: the system chooses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bind: Vec<IpAddr>,
-    /// Connect to the targets through this entry in `outbounds`, such as another proxy that leads
-    /// into their network, which then looks up the host names of the targets. Default: straight.
+    /// Connect to the targets through this entry in `outbounds`, such as another proxy or a tunnel
+    /// that leads into their network, where the host names of the targets are looked up then. For
+    /// listeners with protocol `udp`, it has to take datagrams. Default: straight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<Name>,
     /// The protocol spoken with the targets. Default: `"h1"`.

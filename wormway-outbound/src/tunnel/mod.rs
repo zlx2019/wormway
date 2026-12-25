@@ -99,8 +99,8 @@ impl Tunnel {
         }
         for _ in 0..CHANCES {
             let member = self.crew.choose(true).await?;
-            if let Some(relayed) = member.open_datagrams().await {
-                return Ok(Exit::through(relayed, None));
+            if let Some(exit) = member.open_datagrams().await {
+                return Ok(exit);
             }
         }
         Err(broke())
