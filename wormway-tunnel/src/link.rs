@@ -15,7 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use h2::client::SendRequest;
 use h2::{Ping, PingPong};
-use quinn::{Connection, TransportConfig, VarInt};
+use quinn::{Connection, ConnectionError, TransportConfig, VarInt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior, sleep_until, timeout};
@@ -502,6 +502,15 @@ fn reason(error: Option<String>) -> Happened {
     Happened::Ended(error.unwrap_or_else(|| "the other side has closed it".to_owned()))
 }
 
+/// Returns what is wrong with a connection over QUIC that is over because of `error`. That the other
+/// side has closed it is nothing wrong.
+fn trouble(error: &ConnectionError) -> Option<String> {
+    match error {
+        ConnectionError::ApplicationClosed(closed) if closed.error_code == NO_ERROR => None,
+        error => Some(error.to_string()),
+    }
+}
+
 /// Returns what the other side has said, or that the stream is over that it says things on.
 fn said(byte: io::Result<u8>, why: impl FnOnce() -> Option<String>) -> Happened {
     match byte {
@@ -520,17 +529,17 @@ impl Engine {
                 room,
                 is_agent,
             } => {
-                let why = || connection.close_reason().map(|reason| reason.to_string());
+                let why = || trouble(&connection.close_reason()?);
                 tokio::select! {
                     accepted = connection.accept_bi(), if *is_agent => match accepted {
                         Ok((send, receive)) => {
                             Happened::Stream(Inner::Quic(wormway_quic::Stream::new(send, receive)))
                         }
-                        Err(error) => reason(Some(error.to_string())),
+                        Err(error) => reason(trouble(&error)),
                     },
                     received = connection.read_datagram() => match received {
                         Ok(datagram) => Happened::Datagram(datagram),
-                        Err(error) => reason(Some(error.to_string())),
+                        Err(error) => reason(trouble(&error)),
                     },
                     byte = control.read_u8() => said(byte, why),
                     () = room => Happened::Nothing,

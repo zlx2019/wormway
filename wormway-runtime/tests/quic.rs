@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, ServerConfig};
+use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, ServerConfig, TransportConfig};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::UdpSocket;
@@ -54,11 +54,15 @@ impl Service for Greeter {
         })
     }
 
-    /// Answers until the client is gone.
-    fn serve_quic(self: Arc<Self>, client: Newcomer, _: Shutdown) -> BoxFuture<'static> {
+    /// Answers until the client is gone, unless the service is over before it has connected.
+    fn serve_quic(self: Arc<Self>, client: Newcomer, mut shutdown: Shutdown) -> BoxFuture<'static> {
         Box::pin(async move {
             let greeting = format!("{} {} {}", self.service, client.peer(), client.local());
-            let Ok(connection) = client.accept(Arc::new(self.config.clone())).await else {
+            let connected = tokio::select! {
+                connected = client.accept(Arc::new(self.config.clone())) => connected,
+                _ = shutdown.wait_for(|over| *over) => return,
+            };
+            let Ok(connection) = connected else {
                 return;
             };
             while let Ok((mut send, _)) = connection.accept_bi().await {
@@ -83,9 +87,14 @@ impl ServiceFactory for Greeters {
             Some(Secret::Text(password)) => Some(Salamander::new(password.as_bytes())),
             _ => None,
         };
+        let mut config = ServerConfig::with_single_cert(vec![certificate.clone()], key)?;
+        // Whoever says nothing more is waited for all the longer.
+        let mut transport = TransportConfig::default();
+        transport.initial_rtt(Duration::from_secs(2));
+        config.transport_config(Arc::new(transport));
         Ok(Arc::new(Greeter {
             service: self.0.fetch_add(1, Ordering::SeqCst) + 1,
-            config: ServerConfig::with_single_cert(vec![certificate.clone()], key)?,
+            config,
             salamander,
         }))
     }
@@ -114,9 +123,14 @@ fn config(listen: &str, settings: &str) -> Config {
 /// Starts a server with listener `quic` at `listen` with `settings`, and returns it with the address
 /// of the listener.
 async fn start(listen: &str, settings: &str) -> (Server, SocketAddr) {
+    start_as(config(listen, settings)).await
+}
+
+/// Starts a server as `config` says, as [`start`] does.
+async fn start_as(config: Config) -> (Server, SocketAddr) {
     let mut services = Services::new();
     services.register(Protocol::Hysteria2, Greeters::default());
-    let server = Server::start(Handle::current(), services, config(listen, settings));
+    let server = Server::start(Handle::current(), services, config);
     let server = server.await.expect("start");
     let address = server.listeners().await["quic"][0];
     (server, address)
@@ -357,6 +371,7 @@ async fn turns_clients_away_once() {
 async fn says_farewell() {
     let (server, address) = start("127.0.0.1:0", "").await;
     let client = soon(connect(address, "")).await.unwrap();
+    soon(client.greeting(address)).await.unwrap();
     let ((), ended) =
         soon(async { tokio::join!(server.shutdown(), client.connection.closed()) }).await;
     assert!(
@@ -365,6 +380,22 @@ async fn says_farewell() {
     );
     // Nothing has the address any longer.
     std::net::UdpSocket::bind(address).unwrap();
+}
+
+/// The server does not wait for clients that have left without a word once it serves nothing any
+/// longer, however long connections may take to end.
+#[tokio::test]
+async fn does_not_wait_for_the_silent() {
+    let mut patient = config("127.0.0.1:0", "");
+    patient.server.shutdown_timeout = "1m".parse().unwrap();
+    let (server, address) = start_as(patient).await;
+    let client = hears(address);
+    for packet in soon(beginning()).await {
+        client.send(&packet).await.unwrap();
+    }
+    // By now, it waits for more.
+    soon(client.recv(&mut [0; 2000])).await.unwrap();
+    soon(server.shutdown()).await;
 }
 
 /// Once many clients are about to connect that may not be where they say, others have to show that

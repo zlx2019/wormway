@@ -10,6 +10,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, MutexGuard};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use wormway_core::config::{Config, ConfigError, Listener, Name, Protocol, PublicHost, Tunnel};
 
@@ -47,6 +48,11 @@ pub struct Server {
     snapshot: ArcSwap<Snapshot>,
     /// Drains of services that are no longer used.
     draining: TaskTracker,
+    /// Sockets for QUIC that take nobody new, until their last connection is gone.
+    closing: TaskTracker,
+    /// Cancelled once nothing is served any longer, which is when nobody has to wait for those
+    /// connections.
+    over: CancellationToken,
 }
 
 /// The running listeners and tunnels.
@@ -102,6 +108,8 @@ impl Server {
                 config: config.clone(),
             }),
             draining: TaskTracker::new(),
+            closing: TaskTracker::new(),
+            over: CancellationToken::new(),
         };
         server.apply(config).await?;
         Ok(server)
@@ -321,6 +329,9 @@ impl Server {
         }
         self.draining.close();
         self.draining.wait().await;
+        self.over.cancel();
+        self.closing.close();
+        self.closing.wait().await;
     }
 
     /// Validates `config` and plans the switch to it while holding the state.
@@ -531,8 +542,8 @@ impl Server {
     /// Closes `socket`, and waits in the background until the connections over it have ended, if it
     /// is what they go over.
     fn close(&self, socket: Socket) {
-        if let Some(idle) = socket.close(self.shutdown_timeout) {
-            self.draining.spawn_on(idle, &self.handle);
+        if let Some(idle) = socket.close(self.shutdown_timeout, self.over.clone()) {
+            self.closing.spawn_on(idle, &self.handle);
         }
     }
 
@@ -564,7 +575,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         let state = self.state.get_mut();
         for socket in state.sockets.drain(..) {
-            drop(socket.close(Duration::ZERO));
+            drop(socket.close(Duration::ZERO, self.over.clone()));
         }
         for (_, runner) in state.tunnels.values() {
             runner.begin_drain();

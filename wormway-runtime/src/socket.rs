@@ -328,14 +328,17 @@ impl Socket {
     /// Stops accepting and closes the sockets. Open connections are not affected; the flows of a
     /// UDP socket get nothing more from their clients, and it closes with the last of them. One for
     /// QUIC closes with the last of its connections, which this returns something to wait for with,
-    /// if there are any after `timeout`, no longer than it takes to tell their clients.
+    /// if there are any after `timeout` or once `over` is cancelled, no longer than it takes to tell
+    /// their clients.
     pub(crate) fn close(
         self,
         timeout: Duration,
+        over: CancellationToken,
     ) -> Option<impl Future<Output = ()> + Send + use<>> {
         info!(listener = %self.owner, addr = %self.local, kind = %self.kind, "stopped listening");
         self.stop.cancel();
-        self.entrance.map(|entrance| entrance.wait_idle(timeout))
+        self.entrance
+            .map(|entrance| entrance.wait_idle(timeout, over))
     }
 }
 

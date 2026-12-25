@@ -23,7 +23,8 @@ const MAX_UNPROVEN: usize = 100;
 /// follows within moments.
 const TURNED_AWAY: usize = 64;
 /// How long the connections of an endpoint may take to end after everything is over that was served
-/// on them: their clients have to hear about it.
+/// on them: their clients have to hear about it. It would be much longer for those that have not
+/// answered for a while.
 const FAREWELL: Duration = Duration::from_secs(1);
 
 /// What the sockets of a listener need to know of its service to take clients over QUIC.
@@ -208,14 +209,24 @@ impl Entrance {
         }
     }
 
-    /// Waits until the last connection is gone, for not much longer than `timeout`, by when nothing
-    /// is served on them any longer.
-    pub(crate) fn wait_idle(&self, timeout: Duration) -> impl Future<Output = ()> + Send + use<> {
+    /// Waits until the last connection is gone, for not much longer than `timeout` or until `over`
+    /// is cancelled: nothing is served on them any longer then.
+    pub(crate) fn wait_idle(
+        &self,
+        timeout: Duration,
+        over: CancellationToken,
+    ) -> impl Future<Output = ()> + Send + use<> {
         let endpoint = self.endpoint.clone();
         async move {
-            let limit = timeout.saturating_add(FAREWELL);
-            // The others hear nothing, and notice after a while.
-            let _ = tokio::time::timeout(limit, endpoint.wait_idle()).await;
+            let last = async {
+                let _ = tokio::time::timeout(timeout, over.cancelled()).await;
+                tokio::time::sleep(FAREWELL).await;
+            };
+            tokio::select! {
+                () = endpoint.wait_idle() => {}
+                // The others hear nothing, and notice after a while.
+                () = last => {}
+            }
         }
     }
 }

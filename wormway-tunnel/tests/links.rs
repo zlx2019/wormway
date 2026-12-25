@@ -631,10 +631,13 @@ async fn ends_at_once() {
         stream.write_all(b"?").await.expect("write");
         let mut taken = agent.stream().await;
         server.link.end();
-        assert!(
-            matches!(agent.next().await, Event::Ended(_)),
-            "{transport:?}"
-        );
+        let Event::Ended(reason) = agent.next().await else {
+            panic!("{transport:?} goes on");
+        };
+        // Over TCP, it is whatever the system makes of that.
+        if transport == Transport::Quic {
+            assert_eq!(reason, "the other side has closed it");
+        }
         assert!(soon(taken.read_to_end(&mut Vec::new())).await.is_err());
         assert!(soon(stream.read_to_end(&mut Vec::new())).await.is_err());
         assert!(server.link.open().await.is_err());
