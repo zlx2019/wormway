@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::future::pending;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -33,15 +34,16 @@ use wormway_core::config::{
 };
 use wormway_dns::Resolver;
 use wormway_outbound::{
-    Addresses, ConnectError, Destination, Failure, Host, Kind, Outbound, Trail,
+    Addresses, ConnectError, Connected, Destination, Failure, Host, Kind, Outbound, Trail,
 };
 use wormway_runtime::{
-    Counted, Endpoint, Stream, TargetReport, TargetState, UpstreamReport, keep_alive,
+    Counted, Duplex, Endpoint, Stream, TargetReport, TargetState, UpstreamReport, keep_alive,
     open_datagrams, relay,
 };
 
 use crate::changes;
 use crate::health::{UpstreamHealth, Watch};
+use crate::kept::Uses;
 use crate::stats::Window;
 use crate::telemetry::AttemptMetrics;
 use crate::upstream_tls::PeerTls;
@@ -302,7 +304,8 @@ impl Connect {
     /// Opens a connection to `target`, without the TLS that may be spoken there.
     pub(crate) async fn reach(&self, target: &Backend) -> pingora::Result<Stream> {
         if let Some(exit) = &self.outbound {
-            return Through::new(exit, target)?.connect().await;
+            let connected = Through::new(exit, target)?.connect().await?;
+            return Ok(connected.stream);
         }
         Ok(match &target.addr {
             PeerAddr::Inet(address) => {
@@ -411,27 +414,22 @@ impl Through {
     }
 
     /// Opens a connection to the target.
-    async fn connect(&self) -> pingora::Result<Stream> {
+    async fn connect(&self) -> pingora::Result<Connected> {
         let Exit { outbound, resolver } = &self.exit;
         let addresses = Addresses::new(resolver, &self.destination.host);
         // Requests have gone through no outbound yet. If this one leads to a proxy of the same
         // process, whose rules send them the same way, that one stops them.
         let trail = Trail::default();
         let connected = outbound.connect(&self.destination, &addresses, &trail);
-        connected
-            .await
-            .map(|connected| connected.stream)
-            .map_err(|error: ConnectError| {
-                let kind = match error.failure {
-                    Failure::Refused => ErrorType::ConnectRefused,
-                    Failure::TimedOut => ErrorType::ConnectTimedout,
-                    Failure::NetworkUnreachable | Failure::HostUnreachable => {
-                        ErrorType::ConnectNoRoute
-                    }
-                    _ => ErrorType::ConnectError,
-                };
-                Error::because(kind, "through an outbound", error).into_up()
-            })
+        connected.await.map_err(|error: ConnectError| {
+            let kind = match error.failure {
+                Failure::Refused => ErrorType::ConnectRefused,
+                Failure::TimedOut => ErrorType::ConnectTimedout,
+                Failure::NetworkUnreachable | Failure::HostUnreachable => ErrorType::ConnectNoRoute,
+                _ => ErrorType::ConnectError,
+            };
+            Error::because(kind, "through an outbound", error).into_up()
+        })
     }
 }
 
@@ -439,22 +437,50 @@ impl Through {
 impl L4Connect for Through {
     /// Opens a connection to the target for Pingora, whatever the address of the peer is.
     async fn connect(&self, _: &PeerAddr) -> pingora::Result<PeerStream> {
-        Ok(match self.connect().await? {
+        let Connected {
+            stream, leaving, ..
+        } = self.connect().await?;
+        Ok(match stream {
             Stream::Tcp(stream) => stream.into(),
             Stream::Unix(stream) => stream.into(),
             // Pingora tells the connections in its pool apart by their socket, so one with
             // something in between gets another socket in front.
-            Stream::Boxed(mut stream) => {
+            Stream::Boxed(stream) => {
                 let pair = UnixStream::pair();
-                let (near, mut far) = pair.map_err(|error| {
+                let (near, far) = pair.map_err(|error| {
                     Error::because(ErrorType::SocketError, "a pair of sockets", error)
                 })?;
-                tokio::spawn(async move {
-                    relay(&mut far, &mut stream, FOREVER, &Counted::default()).await;
-                });
-                near.into()
+                let mut near = PeerStream::from(near);
+                let uses = Uses::of(&mut near)?;
+                let unneeded = async move {
+                    match leaving {
+                        Some(leaving) => leaving.await,
+                        None => pending().await,
+                    }
+                    uses.end().await;
+                };
+                tokio::spawn(pass(far, stream, unneeded));
+                near
             }
         })
+    }
+}
+
+/// Passes bytes on between `near`, whose other end is in the pool of Pingora, and `stream`, until
+/// one of them is over, or the connection is `unneeded`.
+async fn pass(
+    mut near: UnixStream,
+    mut stream: Box<dyn Duplex>,
+    unneeded: impl Future<Output = ()> + Send,
+) {
+    let counted = Counted::default();
+    tokio::select! {
+        _ = relay(&mut near, &mut stream, FOREVER, &counted) => {}
+        () = unneeded => {
+            // Pingora takes it out of the pool, and the target hears that nothing more comes.
+            drop(near);
+            let _ = stream.shutdown().await;
+        }
     }
 }
 

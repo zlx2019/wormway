@@ -30,6 +30,7 @@ use crate::compress;
 use crate::errors::{self, Page};
 use crate::files;
 use crate::headers::{self, HeaderEdits, RequestId};
+use crate::kept::Use;
 use crate::limit::{self, Key, Pace, Place};
 use crate::probe::describe;
 use crate::request::{self, Headers};
@@ -111,6 +112,9 @@ pub(crate) struct RequestContext {
     retries: u32,
     /// The request counted at its target, for upstreams that count the requests in progress.
     inflight: Option<Inflight>,
+    /// Has the connection to the current target stay, if that leads through something that may
+    /// close.
+    kept: Option<Use>,
     /// Whether the answer of the current target gives way to that of the next one.
     passed_over: bool,
     /// Whether the current target sent its response header.
@@ -230,6 +234,7 @@ impl ProxyHttp for Proxy {
             next: None,
             retries: 0,
             inflight: None,
+            kept: None,
             passed_over: false,
             answered: false,
             counted: false,
@@ -636,8 +641,8 @@ impl ProxyHttp for Proxy {
         true
     }
 
-    /// Turns a target away whose certificate is none of those that the upstream takes, before
-    /// anything is sent there.
+    /// Takes note that the request uses the connection, and turns a target away whose certificate
+    /// is none of those that the upstream takes, before anything is sent there.
     async fn connected_to_upstream(
         &self,
         _session: &mut Session,
@@ -647,6 +652,7 @@ impl ProxyHttp for Proxy {
         digest: Option<&Digest>,
         ctx: &mut RequestContext,
     ) -> pingora::Result<()> {
+        ctx.kept = Use::of(digest);
         let upstream = ctx.upstream.as_ref();
         upstream.map_or(Ok(()), |upstream| upstream.check(digest))
     }

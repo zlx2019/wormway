@@ -17,6 +17,7 @@ use wormway_share::Shares;
 use wormway_tls::Certificates;
 
 /// Starts an upstream that answers `<name> <host> <path>` to every request.
+#[allow(dead_code, reason = "not every test needs one")]
 pub async fn upstream(name: &'static str) -> SocketAddr {
     serve(
         axum::Router::new().fallback(move |request: Request| async move {
@@ -32,6 +33,7 @@ pub async fn upstream(name: &'static str) -> SocketAddr {
 }
 
 /// Serves `app` on a free loopback port and returns the address.
+#[allow(dead_code, reason = "not every test needs a web server")]
 pub async fn serve(app: axum::Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local address");
