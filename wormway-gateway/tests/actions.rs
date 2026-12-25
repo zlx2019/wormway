@@ -66,8 +66,8 @@ fn text() -> String {
     "Wormway compresses text. ".repeat(100)
 }
 
-/// Starts an upstream with the same text as a page, as a stream of server-sent events and as
-/// partial content.
+/// Starts an upstream with the same text as a page, as a stream of server-sent events, as a download
+/// of no particular type and as partial content.
 async fn content_upstream() -> SocketAddr {
     let page = || async {
         let headers = [
@@ -78,6 +78,7 @@ async fn content_upstream() -> SocketAddr {
         (headers, text())
     };
     let events = || async { ([("content-type", "text/event-stream")], text()) };
+    let download = || async { ([("content-type", "application/octet-stream")], text()) };
     let partial = || async {
         let headers = [
             ("content-type", "text/plain"),
@@ -88,6 +89,7 @@ async fn content_upstream() -> SocketAddr {
     let app = axum::Router::new()
         .route("/text", get(page))
         .route("/events", get(events))
+        .route("/download", get(download))
         .route("/partial", get(partial));
     serve(app).await
 }
@@ -523,7 +525,7 @@ async fn exchange_h2c(
 }
 
 /// Routes with compression compress text with the encoding the client accepts, over HTTP/1.1
-/// and HTTP/2, but not streams of events, partial content, or routes without it.
+/// and HTTP/2, but not streams of events, other content, partial content, or routes without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compresses_text_responses() {
     let app = content_upstream().await;
@@ -580,6 +582,7 @@ async fn compresses_text_responses() {
     for (host, path, accept) in [
         ("compressed", "/text", None),
         ("compressed", "/events", Some("gzip")),
+        ("compressed", "/download", Some("gzip")),
         ("plain", "/text", Some("gzip")),
     ] {
         let (_, encoding, _, body) = get(host, path, accept).await;
