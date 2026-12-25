@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use wormway_testing::closed_port;
+
 use crate::common::{PATIENCE, Wormway, get, request, temp_config, upstream, write_certificate};
 
 /// The Admin API on any free port, so that tests can run side by side.
@@ -288,13 +290,6 @@ fn silent_upstream() -> SocketAddr {
         }
     });
     addr
-}
-
-/// Returns a loopback address where nothing listens.
-fn closed_port() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port")
 }
 
 /// Scrapes the metrics from the Admin API at `addr` until they contain every line of

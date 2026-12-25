@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use wormway_runtime::Server;
+use wormway_testing::closed_port;
 
 use crate::common::{addr, serve, upstream};
 
@@ -69,12 +70,6 @@ async fn tally(web: SocketAddr, path: &str, count: usize) -> BTreeMap<String, us
         *tally.entry(answered_by(&body).to_owned()).or_default() += 1;
     }
     tally
-}
-
-/// An address where nothing listens: connecting to it is refused.
-async fn closed_port() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    listener.local_addr().expect("local address")
 }
 
 /// What an upstream written by hand does with a request.
@@ -318,7 +313,7 @@ async fn hashes_requests_to_targets() {
 /// allows no retries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retries_other_targets_when_connecting_fails() {
-    let (dead, live) = (closed_port().await, upstream("live").await);
+    let (dead, live) = (closed_port(), upstream("live").await);
     let server = start(&format!(
         r#"
         [routes.spare]

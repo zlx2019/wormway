@@ -17,6 +17,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use wormway_runtime::Server;
+use wormway_testing::closed_port;
 
 use crate::common::addr;
 
@@ -64,12 +65,6 @@ async fn get(client: &reqwest::Client, url: &str, accept: &str) -> (u16, String,
     let content_type = response.headers()["content-type"].to_str().expect("text");
     let content_type = content_type.to_owned();
     (status, content_type, response.text().await.expect("body"))
-}
-
-/// An address that refuses connections.
-async fn closed_port() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    listener.local_addr().expect("address")
 }
 
 /// Starts an upstream that answers `/status/<code>` with that status and a text, which is empty
@@ -166,7 +161,7 @@ fn answer_h2(path: &str, head: bool, mut respond: h2::server::SendResponse<Bytes
 /// without a word about the software; the connection stays usable where the request ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_with_plain_pages() {
-    let closed = closed_port().await;
+    let closed = closed_port();
     let server = start(
         "",
         &format!(
@@ -236,7 +231,7 @@ async fn answers_with_plain_pages() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sends_the_pages_of_routes_and_listeners() {
     let dir = pages();
-    let closed = closed_port().await;
+    let closed = closed_port();
     let http = r#"error_pages = { 404 = "site-404.html", 5xx = "site-5xx.html" }"#;
     let routes = format!(
         r#"

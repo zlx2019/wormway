@@ -196,7 +196,7 @@ mod tests {
             began.elapsed()
         );
 
-        drop(listener);
+        let port = wormway_testing::free_port();
         for addresses in [&[here][..], &[here, refusing]] {
             let error = connect(addresses, port, &any).await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);

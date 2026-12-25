@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use wormway_runtime::Server;
+use wormway_testing::{closed_port, free_port};
 
 use crate::common::addr;
 use crate::datagrams::{ask, ask_within, client, echo};
@@ -30,12 +31,6 @@ async fn start(text: &str) -> Server {
     common::start(text, Path::new(".")).await
 }
 
-/// An address where nothing listens, so that the system refuses datagrams.
-async fn closed_port() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-    socket.local_addr().expect("address")
-}
-
 /// Each client gets a flow of its own to the upstream, which lasts, and its answers come from the
 /// address that it sent to; a route serves TCP and UDP on the same port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -48,7 +43,7 @@ async fn passes_datagrams_on() {
             let _ = stream.write_all(b"over TCP").await;
         }
     });
-    let port = closed_port().await.port();
+    let port = free_port();
     let server = start(&format!(
         r#"
         [listeners.udp]
@@ -95,7 +90,7 @@ async fn passes_datagrams_on() {
 /// sending it again; without another one, the client gets nothing, and may try again later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tries_another_target() {
-    let (up, closed) = (echo("up").await, closed_port().await);
+    let (up, closed) = (echo("up").await, closed_port());
     let server = start(&format!(
         r#"
         [listeners.both]
@@ -223,7 +218,7 @@ async fn loses_nothing_between_flows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn moves_flows_with_the_configuration() {
     let (one, two) = (echo("one").await, echo("two").await);
-    let port = closed_port().await.port();
+    let port = free_port();
     let config = |route: &str, targets: &[SocketAddr]| {
         let targets: Vec<String> = targets.iter().map(SocketAddr::to_string).collect();
         format!(
@@ -436,7 +431,7 @@ async fn tells_upstreams_about_clients() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writes_a_line_per_flow() {
     let silent = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-    let (up, closed) = (echo("up").await, closed_port().await);
+    let (up, closed) = (echo("up").await, closed_port());
     let listeners = ["dns", "silent", "down", "denied"].map(|name| {
         format!("[listeners.{name}]\nlisten = [\"127.0.0.1:0\"]\nprotocol = \"udp\"\n")
     });

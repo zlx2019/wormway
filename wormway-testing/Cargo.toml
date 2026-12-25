@@ -1,6 +1,6 @@
 [package]
 name = "wormway-testing"
-description = "Input for the tests of what reads bytes from strangers"
+description = "What the tests of several crates of Wormway need"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

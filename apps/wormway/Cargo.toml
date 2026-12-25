@@ -46,6 +46,7 @@ wormway-tls.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+wormway-testing.workspace = true
 
 [lints]
 workspace = true

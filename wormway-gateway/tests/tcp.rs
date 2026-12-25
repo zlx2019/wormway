@@ -24,6 +24,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wormway_runtime::Server;
+use wormway_testing::closed_port;
 
 use crate::common::addr;
 use crate::log_file::LogFile;
@@ -88,12 +89,6 @@ async fn turns_away(addr: SocketAddr) -> bool {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let mut read = [0; 16];
     in_time(stream.read(&mut read)).await.unwrap_or(0) == 0
-}
-
-/// An address where nothing listens: connecting to it is refused.
-async fn closed_port() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    listener.local_addr().expect("local address")
 }
 
 /// A certificate authority and the directory of the files that the gateway reads.
@@ -216,7 +211,7 @@ fn alert(error: &std::io::Error) -> Option<AlertDescription> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn passes_connections_on() {
     let (local, other) = (echo("local").await, echo("other").await);
-    let closed = closed_port().await;
+    let closed = closed_port();
     let server = start(&format!(
         r#"
         [listeners.db]
@@ -343,7 +338,7 @@ async fn passes_tls_on_by_host_name() {
     let pki = Pki::new();
     let a = tls_echo(pki.server("a.test", false), false).await;
     let b = tls_echo(pki.server("*.b.test", false), false).await;
-    let closed = closed_port().await;
+    let closed = closed_port();
     let server = start(&format!(
         r#"
         [listeners.sni]
@@ -674,7 +669,7 @@ async fn keeps_to_the_limits_of_routes() {
 async fn writes_a_line_per_connection() {
     let pki = Pki::new();
     let a = tls_echo(pki.server("a.test", false), false).await;
-    let (up, closed) = (echo("up").await, closed_port().await);
+    let (up, closed) = (echo("up").await, closed_port());
     let text = format!(
         r#"
         [certificates.a]

@@ -4962,6 +4962,7 @@ dependencies = [
  "wormway-proxy",
  "wormway-runtime",
  "wormway-share",
+ "wormway-testing",
  "wormway-tls",
 ]
 

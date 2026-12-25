@@ -14,6 +14,7 @@ use wormway_runtime::{
     ApplyError, BoxError, DatagramClient, Flow, Server, Service, ServiceFactory, Services,
     Shutdown, StartedFlow,
 };
+use wormway_testing::free_port;
 
 /// How long any exchange of a test may take, so that a test that hangs fails instead.
 const LIMIT: Duration = Duration::from_secs(5);
@@ -212,10 +213,7 @@ async fn drops_what_services_do_not_take() {
 /// shutdown timeout; new ones start at the new service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keeps_flows_while_listeners_change() {
-    let port = {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-        socket.local_addr().expect("address").port()
-    };
+    let port = free_port();
     let config = |more: &str| {
         format!(
             "[server]\nshutdown_timeout = \"300ms\"\n[listeners.dns]\nprotocol = \"udp\"\n\
@@ -312,14 +310,8 @@ async fn takes_both_transports() {
 /// TCP and UDP listeners can have the same port, and one address is taken once by each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shares_ports_with_tcp() {
-    // One that is free for both.
-    let (taken, port) = loop {
-        let taken = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-        let port = taken.local_addr().expect("address").port();
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            break (taken, port);
-        }
-    };
+    let port = free_port();
+    let taken = UdpSocket::bind(("127.0.0.1", port)).await.expect("bind");
     let both = format!(
         "[listeners.tcp]\nlisten = [\"127.0.0.1:{port}\"]\nprotocol = \"tcp\"\n\
          [listeners.udp]\nlisten = [\"127.0.0.1:{port}\"]\nprotocol = \"udp\"\n"

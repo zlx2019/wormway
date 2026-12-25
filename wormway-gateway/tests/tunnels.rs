@@ -19,6 +19,7 @@ use axum::extract::ConnectInfo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use wormway_runtime::{Carriage, Server, TargetState, TunnelState};
+use wormway_testing::free_port;
 
 use crate::common::{addr, start_logged};
 use crate::datagrams::{ask, ask_within, client, echo};
@@ -380,10 +381,7 @@ async fn tells_targets_apart() {
     let dir = tempfile::tempdir().expect("a directory");
     let file = LogFile::open(dir.path());
     let web = web().await.port();
-    let closed = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        listener.local_addr().expect("local address").port()
-    };
+    let closed = free_port();
     let targets = format!("[\"nas.inside:{closed}\", \"127.0.0.1:{web}\", \"nas.inside:{web}\"]");
     let near = gateway(dir.path(), &file, &format!("{targets}\nretries = 2")).await;
     let machine_there = machine(dir.path(), addr(&near, "tunnel").await, "").await;

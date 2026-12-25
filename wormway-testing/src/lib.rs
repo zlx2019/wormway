@@ -1,5 +1,10 @@
-//! Input for the tests of what reads bytes from strangers: messages with changes that nobody would
-//! think of. They are the same ones in every run, so that a test that fails keeps failing.
+//! What the tests of several crates need: input for what reads bytes from strangers, messages with
+//! changes that nobody would think of, and ports of their own. The messages are the same ones in every
+//! run, so that a test that fails keeps failing.
+
+mod ports;
+
+pub use crate::ports::{closed_port, free_port};
 
 /// Bytes that mean something to many formats.
 const SPECIAL: &[u8] = b"\0\x01\x7f\x80\xff \r\n\t\"%&,-./0:;=?[]";

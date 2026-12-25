@@ -12,9 +12,10 @@ use std::time::Duration;
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 use wormway_core::config::PublicHost;
 use wormway_runtime::Server;
+use wormway_testing::free_port;
 
 use crate::common::{addr, start, start_logged, upstream};
 use crate::log_file::LogFile;
@@ -187,17 +188,6 @@ async fn turns_guesses_away() {
     assert_eq!(status(&token).await, 429);
 }
 
-/// Returns a port of this machine that is free for connections and datagrams.
-async fn free_port() -> u16 {
-    loop {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let address = listener.local_addr().expect("local address");
-        if UdpSocket::bind(address).await.is_ok() {
-            return address.port();
-        }
-    }
-}
-
 /// Writes a certificate that signs itself to `dir`, and returns the settings with it.
 fn certificate(dir: &Path) -> &'static str {
     let names = ["proxy.test".to_owned()];
@@ -273,7 +263,7 @@ async fn leads_into_every_listener() {
         ("vless", "vless", tls.to_owned()),
     ];
     for (name, protocol, more) in &kinds {
-        let port = free_port().await;
+        let port = free_port();
         text.push_str(&format!(
             "[listeners.{name}]\nlisten = [\"127.0.0.1:{port}\"]\nprotocol = \"{protocol}\"\n{more}\n\
              proxy = {{ private_networks = true }}\n"

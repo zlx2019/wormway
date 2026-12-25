@@ -10,10 +10,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::net::TcpListener;
 use wormway_core::config::{AccessLogFormat, AccessLogSettings};
 use wormway_core::time::LogTime;
 use wormway_runtime::{AccessLog, Server};
+use wormway_testing::closed_port;
 
 use crate::common::{addr, start_logged, upstream};
 
@@ -53,12 +53,6 @@ async fn get(web: SocketAddr, path: &str) -> u16 {
     response.status().as_u16()
 }
 
-/// An address where nothing listens: connecting to it is refused.
-async fn closed_port() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    listener.local_addr().expect("local address")
-}
-
 /// Waits up to [`LIMIT`] for `count` lines in the file at `path`, and returns them.
 async fn lines(path: &PathBuf, count: usize) -> Vec<String> {
     let deadline = tokio::time::Instant::now() + LIMIT;
@@ -79,7 +73,7 @@ async fn lines(path: &PathBuf, count: usize) -> Vec<String> {
 async fn writes_a_line_per_request() {
     let dir = tempfile::tempdir().expect("directory");
     let log = dir.path().join("access.log");
-    let (blue, closed) = (upstream("blue").await, closed_port().await);
+    let (blue, closed) = (upstream("blue").await, closed_port());
     let server = start(
         &format!(
             r#"

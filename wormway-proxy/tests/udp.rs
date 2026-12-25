@@ -11,6 +11,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
+use wormway_testing::free_port;
 
 use crate::common::{LIMIT, addr, apply, consumer, rest, start};
 use crate::datagrams::{Client, MOMENT, ask, mirror, named, written};
@@ -220,9 +221,7 @@ async fn is_there_for_its_client_only() {
 async fn keeps_to_the_settings() {
     let dir = tempfile::tempdir().expect("directory");
     let file = LogFile::open(dir.path());
-    let free = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-    let port = free.local_addr().expect("local address").port();
-    drop(free);
+    let port = free_port();
     let told = "udp_address = \"203.0.113.5\"";
     let text = config(&format!("udp_ports = {port}, {told}"), "");
     let server = start(&text, dir.path(), Some(file.log.clone())).await;

@@ -16,6 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use wormway_runtime::{Server, TargetState};
+use wormway_testing::closed_port;
 
 use crate::common::{addr, parse, serve, upstream};
 
@@ -158,12 +159,6 @@ async fn settle(
         assert!(Instant::now() < deadline, "never settled: {tally:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-}
-
-/// An address where nothing listens: connecting to it is refused.
-async fn closed_port() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    listener.local_addr().expect("local address")
 }
 
 /// Starts an upstream that reads each request and closes the connection without answering.
@@ -367,7 +362,7 @@ async fn keeps_health_until_the_checks_change() {
 /// TCP checks keep requests away from a target that refuses connections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checks_tcp_connections() {
-    let (blue, closed) = (upstream("blue").await, closed_port().await);
+    let (blue, closed) = (upstream("blue").await, closed_port());
     let server = start(&format!(
         r#"
         [routes.app]
@@ -386,7 +381,7 @@ async fn checks_tcp_connections() {
 /// Checks can probe a port next to that of the target, over TCP and over HTTP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probes_another_port() {
-    let (blue, closed) = (upstream("blue").await, closed_port().await);
+    let (blue, closed) = (upstream("blue").await, closed_port());
     let admin = Checked::start("admin", 200).await;
     let server = start(&format!(
         r#"

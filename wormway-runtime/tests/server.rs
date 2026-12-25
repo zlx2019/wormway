@@ -15,6 +15,7 @@ use wormway_runtime::{
     ApplyError, BoxError, BoxFuture, Connection, Duplex, Engine, Handover, Server, Service,
     ServiceFactory, Services, Shutdown, Staged, Unwrapped,
 };
+use wormway_testing::free_port;
 
 /// Answers every line with `<generation> <draining> <line>`, and the line `who` with the address
 /// of the client and that of the proxy that told it. It ignores the shutdown signal, so
@@ -243,12 +244,6 @@ async fn start_recorded(text: &str, recorder: &Recorder) -> Server {
 /// The first bound address of `listener`.
 async fn addr(server: &Server, listener: &str) -> SocketAddr {
     server.listeners().await[listener][0]
-}
-
-/// A free loopback port, released before it is returned.
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.local_addr().expect("local address").port()
 }
 
 /// Whether connecting to `addr` is refused within two seconds. Closing a socket happens in its
