@@ -261,6 +261,12 @@ impl Group {
         has_better || of_them(true).any(|member| member.outbound.leaves(id))
     }
 
+    /// Whether none of its members leads anywhere for now, see [`Outbound::is_deserted`].
+    pub(crate) fn is_deserted(&self) -> bool {
+        let mut members = self.members.iter();
+        members.all(|member| member.outbound.is_deserted())
+    }
+
     /// Returns the index of the member to try next for `destination`, after those that were `tried`
     /// already, if there is another one that `fits`. Those of which nobody can say that each `works`
     /// have to wait until there are no others.

@@ -710,7 +710,7 @@ async fn passes_silent_machines_over() {
     far.vanish();
 }
 
-/// A group knows at once which of its tunnels there is a machine for.
+/// A group knows at once which of its tunnels there is a machine for, and that there is none for any.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stands_in_groups() {
     let more = format!(
@@ -729,10 +729,12 @@ async fn stands_in_groups() {
             .collect::<Vec<_>>()
     };
     assert_eq!(states(), [(false, false), (false, false)]);
+    assert!(any.is_deserted());
     let office = introduction("office", "office");
     let office = Far::sign_in(near.address, Transport::Quic, PASSWORD, &office).await;
     let office = office.expect("a sound password");
     until(|| states() == [(false, false), (true, true)]).await;
+    assert!(near.outbound("home").is_deserted() && !any.is_deserted());
     let began = Instant::now();
     connect(&any, 80).await.expect("a connection");
     assert!(

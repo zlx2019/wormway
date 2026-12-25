@@ -25,6 +25,10 @@ use crate::changes;
 use crate::probe::{self, Prober};
 use crate::upstream::{Connect, TargetHost};
 
+/// How often the active checks look whether there is a way to the targets again while there is
+/// none.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+
 /// Health of the targets of one upstream, shared by its runtimes while its checks stay the
 /// same.
 pub(crate) struct UpstreamHealth {
@@ -164,23 +168,26 @@ impl UpstreamHealth {
             let (health, connect) = (self.clone(), connect.clone());
             probes.spawn(async move {
                 let Some(check) = &health.check else {
-                    return (target, Ok(()));
+                    return (target, Ok(()), false);
                 };
+                let was_cut_off = connect.is_cut_off();
                 let result = health.prober.probe(check, &connect, &target).await;
-                (target, result)
+                let was_cut_off = result.is_err() && (was_cut_off || connect.is_cut_off());
+                (target, result, was_cut_off)
             });
         }
         while let Some(done) = probes.join_next().await {
             match done {
-                Ok((target, result)) => self.observe(&target, result),
+                Ok((target, result, was_cut_off)) => self.observe(&target, result, was_cut_off),
                 Err(error) => warn!(upstream = %self.name, "a health check stopped: {error}"),
             }
         }
     }
 
     /// Takes the result of a probe of `target`: the first result decides, then `healthy` or
-    /// `unhealthy` results in a row change the health.
-    fn observe(&self, target: &Backend, result: Result<(), String>) {
+    /// `unhealthy` results in a row change the health. If the probe `was_cut_off`, it has failed
+    /// whatever the target does, so the next one that passes is enough.
+    fn observe(&self, target: &Backend, result: Result<(), String>, was_cut_off: bool) {
         let (Some(check), Some(health)) = (&self.check, self.target(&target.addr)) else {
             return;
         };
@@ -190,7 +197,13 @@ impl UpstreamHealth {
         if let Err(reason) = result {
             record.reason = Some(reason);
         }
-        if !record.observe(passed, check.healthy(), check.unhealthy()) {
+        let rise = if record.was_cut_off {
+            1
+        } else {
+            check.healthy()
+        };
+        record.was_cut_off = was_cut_off;
+        if !record.observe(passed, rise, check.unhealthy()) {
             return;
         }
         record.since = Some(SystemTime::now());
@@ -408,6 +421,8 @@ struct TargetRecord {
     healthy: Option<bool>,
     /// Probes in a row whose result differs from `healthy`.
     streak: u32,
+    /// Whether the last probe has failed because there was no way to the target.
+    was_cut_off: bool,
     /// When the result of the active checks last changed.
     since: Option<SystemTime>,
     /// Why the last probe that failed did.
@@ -469,19 +484,28 @@ impl TargetRecord {
     }
 }
 
-/// Probes the targets of `health` every `interval` while it lives.
+/// Probes the targets of `health` every `interval` while it lives, and as soon as there is a way to
+/// them again after there was none.
 async fn keep_checking(health: Weak<UpstreamHealth>, interval: Duration) {
-    let start = tokio::time::Instant::now() + interval;
-    let mut ticks = tokio::time::interval_at(start, interval);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next = tokio::time::Instant::now() + interval;
+    let is_cut_off = |health: Arc<UpstreamHealth>| health.reaching().is_cut_off();
+    let mut was_cut_off = health.upgrade().is_some_and(is_cut_off);
     loop {
-        ticks.tick().await;
+        let soon = tokio::time::Instant::now() + LOOK_AGAIN;
+        let until = if was_cut_off { next.min(soon) } else { next };
+        tokio::time::sleep_until(until).await;
         let Some(health) = health.upgrade() else {
             return;
         };
-        let targets = health.watched();
         let connect = health.reaching();
-        health.probe(targets, connect).await;
+        let is_cut_off = connect.is_cut_off();
+        let is_back = was_cut_off && !is_cut_off;
+        was_cut_off = is_cut_off;
+        let now = tokio::time::Instant::now();
+        if is_back || now >= next {
+            next = now + interval;
+            health.probe(health.watched(), connect).await;
+        }
     }
 }
 
@@ -556,6 +580,47 @@ mod tests {
         let mut fresh = TargetRecord::default();
         assert!(fresh.observe(true, 2, 3));
         assert_eq!(fresh.healthy, Some(true));
+    }
+
+    /// Probes that had no way to the target say nothing about it, so that one that passes is enough
+    /// once there is a way again.
+    #[tokio::test]
+    async fn trusts_targets_that_were_cut_off() {
+        let check = HealthCheck {
+            kind: HealthCheckKind::Tcp,
+            port: None,
+            path: None,
+            host: None,
+            status: None,
+            interval: None,
+            timeout: None,
+            healthy: Some(2),
+            unhealthy: Some(2),
+        };
+        let health = health(&settings(Some(check), None));
+        let watch = health.watch();
+        let at = addr("10.0.0.1:80");
+        let target = Backend::new("10.0.0.1:80").unwrap();
+        watch.update(&targets(&["10.0.0.1:80"]));
+        let fails = |was_cut_off| health.observe(&target, Err("down".to_owned()), was_cut_off);
+        let passes = || health.observe(&target, Ok(()), false);
+        passes();
+        // It takes as many as ever to notice.
+        fails(true);
+        assert!(health.up(&at));
+        fails(true);
+        assert!(!health.up(&at));
+        passes();
+        assert!(health.up(&at));
+
+        // The last one has got there, and found out that it does not answer.
+        for was_cut_off in [true, true, false] {
+            fails(was_cut_off);
+        }
+        passes();
+        assert!(!health.up(&at));
+        passes();
+        assert!(health.up(&at));
     }
 
     /// Failures count within a window from the first one; a later failure starts a new window.
@@ -655,9 +720,9 @@ mod tests {
         let all = targets(&["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"]);
         assert_eq!(watch.update(&all).len(), 3);
         let [down, out, fine]: [&Backend; 3] = all.iter().collect::<Vec<_>>().try_into().unwrap();
-        health.observe(down, Err("status 503".to_owned()));
-        health.observe(out, Ok(()));
-        health.observe(fine, Ok(()));
+        health.observe(down, Err("status 503".to_owned()), false);
+        health.observe(out, Ok(()), false);
+        health.observe(fine, Ok(()), false);
         let error = pingora::Error::new(pingora::ErrorType::ConnectRefused);
         health.failed(out, &error, Instant::now());
         health.failed(down, &error, Instant::now());
@@ -707,7 +772,7 @@ mod tests {
         let unprobed = old.update(&targets(&["10.0.0.1:80", "10.0.0.2:80"]));
         assert_eq!(unprobed.len(), 2);
         let down = Backend::new("10.0.0.2:80").unwrap();
-        health.observe(&down, Err("connection refused".to_owned()));
+        health.observe(&down, Err("connection refused".to_owned()), false);
         assert!(!health.up(&addr("10.0.0.2:80")));
 
         let unprobed = new.update(&targets(&["10.0.0.2:80", "10.0.0.3:80"]));

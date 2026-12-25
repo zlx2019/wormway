@@ -245,6 +245,17 @@ impl Outbound {
         self.group().is_some_and(|group| group.leaves(chosen))
     }
 
+    /// Whether nothing gets out this way for now because there is no machine at the other end of the
+    /// tunnel, or of any of those in a group that has nothing else. That says nothing about the
+    /// destinations.
+    pub fn is_deserted(&self) -> bool {
+        match &self.way {
+            Way::Tunnel(tunnel) => tunnel.presence().is_err(),
+            Way::Group(group) => group.is_deserted(),
+            Way::Direct(_) | Way::Proxy(_) | Way::Block => false,
+        }
+    }
+
     /// Opens the way for the datagrams of one client, which have gone through the outbounds in
     /// `trail` already. What goes straight out has nothing to wait for; another proxy has as much
     /// time as `limit`. A group is to [choose](Outbound::choose) another outbound for it.

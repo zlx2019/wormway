@@ -260,6 +260,33 @@ async fn waits_for_the_machine() {
     assert!(error.contains("no machine is signed in"), "{error}");
 }
 
+/// Targets that are checked get requests as soon as the machine is there, however long it takes
+/// until the next check and however many they have to pass otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_targets_once_the_machine_is_there() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let file = LogFile::open(dir.path());
+    let web = web().await.port();
+    let checked = format!(
+        "[\"nas.inside:{web}\"]\nhealth_check = {{ kind = \"tcp\", interval = \"1h\", \
+         timeout = \"100ms\", healthy = 3 }}"
+    );
+    let near = gateway(dir.path(), &file, &checked).await;
+    let (status, body) = get(&near, "/").await;
+    assert_eq!(status, 503, "{body}");
+    let target = &near.upstreams()[0].targets[0];
+    let TargetState::Unhealthy = target.state else {
+        panic!("{:?}", target.state);
+    };
+    let _machine = machine(dir.path(), addr(&near, "tunnel").await, "").await;
+    soon(async {
+        while get(&near, "/").await.0 != 200 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
 /// A service on UDP near the machine is there for everybody too, with a flow for each client. The
 /// flows wait for the machine to come, do not keep it from leaving, and go on with the next one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -262,6 +262,13 @@ impl Connect {
         self.outbound.as_ref().is_some_and(Exit::takes_names)
     }
 
+    /// Whether no target can be reached for now, whatever it does, because there is no machine at the
+    /// other end of the tunnel that leads there.
+    pub(crate) fn is_cut_off(&self) -> bool {
+        let exit = self.outbound.as_ref();
+        exit.is_some_and(|exit| exit.outbound.is_deserted())
+    }
+
     /// Returns a peer that reaches `target`, without time limits. Fails only for a target
     /// without an address to connect to, which resolved targets have.
     pub(crate) fn peer(&self, target: &Backend) -> pingora::Result<HttpPeer> {
