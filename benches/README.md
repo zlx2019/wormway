@@ -1,7 +1,8 @@
 # Benchmarks
 
-How the performance of Wormway is measured, and the scripts that measure it against Nginx, and
-against mihomo where it is a proxy for encrypted protocols.
+How the performance of Wormway is measured, and the scripts that measure it against Nginx, against
+mihomo where it is a proxy for encrypted protocols, and against frp and rathole where it makes
+tunnels.
 The latest results are in [RESULTS.md](RESULTS.md).
 
 ## Method
@@ -60,19 +61,28 @@ sets the headers that Wormway tells every upstream about the client with: `X-Rea
 | 15 | Memory of 10000 idle connections that are passed on | resident memory before and while they are held |
 | 16 | Encrypted proxies, Wormway and mihomo: Shadowsocks 2022, Trojan, VLESS, Trojan over WebSocket and Hysteria 2, each with exchanges of 64 bytes, a connection for each exchange, 1 MiB, and datagrams | 20000 exchanges, 500 and 2000 connections, up to 1600 MiB, and 20000 datagrams per second |
 | 17 | Memory of 10000 idle connections through the same proxies, but for Hysteria 2, where all of them share one | resident memory before and while they are held |
+| 18 | A server behind a tunnel, Wormway, frp and rathole, with each of two carriers: exchanges of 64 bytes, a connection for each exchange, 1 MiB, and datagrams | up to 40000 exchanges, 5000 connections, 800 MiB, and 40000 datagrams per second |
+| 19 | Memory of 10000 idle connections through the same tunnels | resident memory of both ends before and while they are held |
 
 A rate ladder stops at the first rate where the proxy falls more than 10% behind, p99 passes
 50 ms, or more than 1% of the requests fail.
 
-In scenarios 13, 14, 16 and 17, `wormway-load` is the server at the other end as well: it sends
+In scenarios 13, 14 and 16 to 19, `wormway-load` is the server at the other end as well: it sends
 datagrams back, and over connections as many bytes as it is asked for. For datagrams, both proxies
 ask the system for the same room, 4 MiB, of which it gives as much as `net.core.rmem_max` allows, and
 Nginx listens with `reuseport`, without which it does not keep the datagrams of a client together.
 
-Nginx has no part in scenarios 14, 16 and 17. The last two compare Wormway with
+Nginx has no part in scenarios 14 and 16 to 19. Scenarios 16 and 17 compare Wormway with
 [mihomo](https://github.com/MetaCubeX/mihomo) if `--mihomo` says where that is, a program that many
 clients of such proxies run and that can be the server too. Both get the same clients: outbounds of
 Wormway in `wormway-load`, which it does not matter to who made the server.
+
+Scenarios 18 and 19 compare tunnels with those of [frp](https://github.com/fatedier/frp) if `--frp`
+says in which directory its programs are, and of [rathole](https://github.com/rapiz1/rathole) if
+`--rathole` says where that is. The figures are of both ends together, which share the CPUs of the
+proxy. Wormway (`wormway agent` at the other end) and frp go over QUIC, then over TLS, rathole over
+Noise, then without encryption, as it does by default. A connection through Wormway and frp is a
+stream of the one that carries the tunnel; rathole opens one of its own for each.
 
 Then Wormway alone, against its defaults: the system and mimalloc allocators on scenarios 1,
 4, 5 and 10; a backlog of 128 on scenario 3; the default pool of idle upstream connections against a
@@ -170,6 +180,16 @@ curl -L https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-li
 python3 benches/bench.py run --scenarios 16,17 --mihomo ~/mihomo
 ```
 
+To compare the tunnels, do the same with [frp](https://github.com/fatedier/frp/releases) and
+[rathole](https://github.com/rapiz1/rathole/releases):
+
+```sh
+curl -L https://github.com/fatedier/frp/releases/download/v0.72.1/frp_0.72.1_linux_amd64.tar.gz | tar xz -C ~
+curl -L -o rathole.zip https://github.com/rapiz1/rathole/releases/download/v0.5.0/rathole-x86_64-unknown-linux-gnu.zip
+unzip rathole.zip -d ~
+python3 benches/bench.py run --scenarios 18,19 --frp ~/frp_0.72.1_linux_amd64 --rathole ~/rathole
+```
+
 Each run writes `benches/results/<time>/`: the configurations, the logs, a JSON file per
 measurement and `summary.md`. To send a run, pack its directory:
 
@@ -193,6 +213,8 @@ every minute, to compare the allocators over a long run.
 - In scenario 16 the clients cost about as much as the proxy, for they encrypt as well: with half of
   the CPUs for each, the clients may be what ends a ladder. The CPU time per exchange tells more
   about the proxy than the highest rate then.
+- In scenarios 18 and 19 nothing is lost on the way and there is no distance, which is where a
+  carrier over TCP looks best: over long lines that lose much, QUIC is the one to choose.
 - The clients of scenarios 16 and 17 keep to the settings that both proxies understand, which are
   the defaults of Wormway: no multiplexing but that of Hysteria 2, and no `xtls-rprx-vision`.
 - Nginx allocates the connections of each worker up front, about 450 bytes each, so its resident

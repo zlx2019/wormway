@@ -29,6 +29,7 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterator
@@ -71,8 +72,10 @@ UDP_PORT = 8082  # the proxy under test, passing datagrams on, client by client
 UDP_ONCE_PORT = 8083  # the same, with one answer to each datagram, which ends the flow
 PROXY_PORT = 11080  # Wormway as a SOCKS5 and HTTP proxy
 LOAD_PORT = 18100  # the server of wormway-load, over TCP and UDP
+TUNNEL_PORT = 11090  # where the machine behind a tunnel connects to, in scenarios 18 and 19
+EXPOSED_PORT = 11091  # that server as the other end of the tunnel publishes it, over TCP and UDP
 
-# Idle connections that scenarios 5, 10, 15 and 17 hold, 1000 with --quick. Each WebSocket
+# Idle connections that scenarios 5, 10, 15, 17 and 19 hold, 1000 with --quick. Each WebSocket
 # connection takes two through the proxy, and so does each one that is passed on.
 IDLE_CONNECTIONS = 10_000
 
@@ -358,6 +361,7 @@ class Settings:
     worker_connections: int = 4096
     streams: bool = False  # the listeners of scenarios 12 to 15 as well
     encrypted: bool = False  # those of scenarios 16 and 17
+    tunnel: str = ""  # the end of a tunnel as well, and what carries it, for scenarios 18 and 19
 
 
 API_KEY = "bench-key-0123456789abcdef"
@@ -387,6 +391,15 @@ ENCRYPTED = {
     "trojan-ws": Encrypted(11084, f'protocol = "trojan"\n{CLIENT_TLS}\nwebsocket = {{ path = "/trojan" }}'),
     "hysteria2": Encrypted(11085, f'protocol = "hysteria2"\n{CLIENT_TLS}'),
 }
+
+
+# The programs that scenarios 18 and 19 compare, and what carries their tunnels: Wormway and frp
+# encrypt either way, frp with TLS over TCP by default; rathole passes everything on as it is unless
+# it is told to encrypt.
+TUNNELS = {"wormway": ("quic", "tls"), "frp": ("quic", "tls"), "rathole": ("noise", "plain")}
+# The key pair of rathole, for the loopback interface only.
+NOISE_PRIVATE, NOISE_PUBLIC = ("aBwc5NGCp4I+vJ86HrywG+Po2Ejt7SiNTvU7dAfJdU4=",
+                               "kTHacjj2UpM9rzXmG+Of0A2+iI3DFaUo4xvTl4KVAWQ=")
 
 
 def wormway_config(work: Work, settings: Settings) -> str:
@@ -463,6 +476,8 @@ def wormway_config(work: Work, settings: Settings) -> str:
         lines += wormway_streams()
     if settings.encrypted:
         lines += wormway_encrypted()
+    if settings.tunnel:
+        lines += wormway_tunnel()
     if "apikey" in settings.features:
         digest = hashlib.sha256(API_KEY.encode()).hexdigest()
         lines += ["[consumers.bench]", f'api_keys = ["sha256:{digest}"]']
@@ -528,6 +543,60 @@ def wormway_encrypted() -> list[str]:
         'match = { paths = ["/trojan"] }',
         'proxy = "trojan-ws"',
     ]
+
+
+def wormway_tunnel() -> list[str]:
+    """The end of a tunnel that publishes the server near the machine at the other one."""
+    return [
+        "[listeners.tunnel]",
+        f'listen = ["127.0.0.1:{TUNNEL_PORT}"]',
+        'protocol = "tunnel"',
+        "[outbounds.machine]",
+        'protocol = "tunnel"',
+        f'password = "{SECRET}"',
+        "[upstreams.near-machine]",
+        f'targets = ["127.0.0.1:{LOAD_PORT}"]',
+        'outbound = "machine"',
+        "[listeners.exposed]",
+        f'listen = ["127.0.0.1:{EXPOSED_PORT}"]',
+        'protocol = "tcp"',
+        "[listeners.exposed-udp]",
+        f'listen = ["127.0.0.1:{EXPOSED_PORT}"]',
+        'protocol = "udp"',
+        "[routes.exposed]",
+        'listeners = ["exposed"]',
+        'upstream = "near-machine"',
+        "[routes.exposed-udp]",
+        'listeners = ["exposed-udp"]',
+        'upstream = "near-machine"',
+    ]
+
+
+def frp_configs(carrier: str) -> dict[str, str]:
+    """The configurations of both ends of frp, by program."""
+    signs_in = [f'auth.token = "{SECRET}"', 'log.level = "error"', "log.disablePrintColor = true"]
+    server = ['bindAddr = "127.0.0.1"', f"bindPort = {TUNNEL_PORT}", f"quicBindPort = {TUNNEL_PORT}", *signs_in]
+    client = ['serverAddr = "127.0.0.1"', f"serverPort = {TUNNEL_PORT}", *signs_in,
+              f'transport.protocol = "{"quic" if carrier == "quic" else "tcp"}"']
+    for kind in ("tcp", "udp"):
+        client += ["[[proxies]]", f'name = "{kind}"', f'type = "{kind}"', 'localIP = "127.0.0.1"',
+                   f"localPort = {LOAD_PORT}", f"remotePort = {EXPOSED_PORT}"]
+    return {"frps": "\n".join(server) + "\n", "frpc": "\n".join(client) + "\n"}
+
+
+def rathole_configs(carrier: str) -> dict[str, str]:
+    """The configurations of both ends of rathole."""
+    server = ["[server]", f'bind_addr = "127.0.0.1:{TUNNEL_PORT}"', f'default_token = "{SECRET}"']
+    client = ["[client]", f'remote_addr = "127.0.0.1:{TUNNEL_PORT}"', f'default_token = "{SECRET}"']
+    if carrier == "noise":
+        server += ["[server.transport]", 'type = "noise"', "[server.transport.noise]",
+                   f'local_private_key = "{NOISE_PRIVATE}"']
+        client += ["[client.transport]", 'type = "noise"', "[client.transport.noise]",
+                   f'remote_public_key = "{NOISE_PUBLIC}"']
+    for kind in ("tcp", "udp"):
+        server += [f"[server.services.{kind}]", f'type = "{kind}"', f'bind_addr = "127.0.0.1:{EXPOSED_PORT}"']
+        client += [f"[client.services.{kind}]", f'type = "{kind}"', f'local_addr = "127.0.0.1:{LOAD_PORT}"']
+    return {"server": "\n".join(server) + "\n", "client": "\n".join(client) + "\n"}
 
 
 def mihomo_config() -> str:
@@ -821,6 +890,73 @@ class Proxy:
         assert self.process is not None
         return self.process.pid
 
+    def usage(self) -> Usage:
+        """What the proxy has used so far."""
+        return Usage.of(self.pid)
+
+
+class Tunnel(Proxy):
+    """Both ends of a tunnel: the one that clients connect to, and the machine that has connected to
+    it, near the server that they want to get to. Both of them are under test."""
+
+    machine: Process | None = None
+
+    def start(self, settings: Settings) -> None:
+        """Starts both ends on the CPUs of the proxy, and waits until something gets through."""
+        if self.kind == "wormway":
+            super().start(settings)
+            carrier = "quic" if settings.tunnel == "quic" else "tcp"
+            password = urllib.parse.quote(SECRET)
+            machine = [str(self.binary), "agent", "--log", "warn", "--allow", f"127.0.0.1:{LOAD_PORT}", "--tunnel",
+                       f"wormway://machine:{password}@127.0.0.1:{TUNNEL_PORT}?transport={carrier}"]
+        else:
+            self.stop()
+            self.settings = settings
+            assert self.binary is not None
+            configs = (frp_configs if self.kind == "frp" else rathole_configs)(settings.tunnel)
+            commands = []
+            for name, text in configs.items():
+                path = self.work.path(f"{self.kind}-{name}.toml")
+                path.write_text(text)
+                # The two programs of frp are in one directory; rathole is one, which looks at the file.
+                commands.append([str(self.binary / name), "-c", str(path)] if self.kind == "frp"
+                                else [str(self.binary), str(path)])
+            command, machine = commands
+            self.process = self.end("server", command)
+        self.machine = self.end("machine", machine)
+        self.wait_until_through()
+
+    def end(self, name: str, command: list[str]) -> Process:
+        """Starts one end."""
+        log = self.work.path(f"{self.kind}-{name}.log")
+        return Process(f"{self.kind} ({name})", self.layout.pin(self.layout.proxy, command), log)
+
+    def wait_until_through(self, timeout: float = 20) -> None:
+        """Waits until the server at the other end answers, or exits if it does not."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", EXPOSED_PORT), 2) as line:
+                # It sends as many bytes as it is asked for.
+                line.sendall((4).to_bytes(4, "big"))
+                if line.recv(4):
+                    return
+            time.sleep(0.1)
+        sys.exit(f"nothing gets through the tunnel of {self.kind}, see {self.work.path(self.kind)}-*.log")
+
+    def stop(self) -> None:
+        """Stops both ends, if they run."""
+        if self.machine:
+            self.machine.stop()
+            self.machine = None
+        super().stop()
+
+    def usage(self) -> Usage:
+        """What both ends have used so far."""
+        assert self.machine is not None
+        ends = (super().usage(), Usage.of(self.machine.pid))
+        return Usage(*(sum(getattr(end, name) for end in ends)
+                       for name in ("cpu_seconds", "rss_bytes", "peak_rss_bytes")))
+
 
 def start_upstreams(work: Work, layout: Layout, second: bool = False) -> list[Process]:
     """Starts the upstream nginx, and with `second` another one on its own port, on the tool CPUs."""
@@ -927,7 +1063,7 @@ def measure(proxy: Proxy, layout: Layout, load: Load | Exchanges, rate: float, o
         warm = run_load(layout, load, rate, options.warmup, None)
         warm.wait()
     report, messages = record.with_suffix(".oha.json"), record.with_suffix(".oha.log")
-    before, queues, upstream = Usage.of(proxy.pid), listen_counters(), upstream_status()
+    before, queues, upstream = proxy.usage(), listen_counters(), upstream_status()
     started = time.monotonic()
     loading = run_load(layout, load, rate, options.duration, report, messages)
     second = 0
@@ -938,7 +1074,7 @@ def measure(proxy: Proxy, layout: Layout, load: Load | Exchanges, rate: float, o
             second += 1
             during(second)
     wall = time.monotonic() - started
-    after, queues_after, upstream_after = Usage.of(proxy.pid), listen_counters(), upstream_status()
+    after, queues_after, upstream_after = proxy.usage(), listen_counters(), upstream_status()
     result = {
         "proxy": proxy.kind,
         "rate": rate,
@@ -1123,6 +1259,23 @@ def scenario_16(proxy: Proxy, run: Run) -> None:
                 ladder(proxy, run.layout, load, rates(full, quick, run.options), run.options, out / name / kind)
 
 
+def scenario_18(proxy: Proxy, run: Run) -> None:
+    """A server behind a tunnel: exchanges, a connection for each, 1 MiB and datagrams, for each carrier."""
+    with load_server(run):
+        for carrier in TUNNELS[proxy.kind]:
+            proxy.start(run.settings(tunnel=carrier))
+            out = run.out(18, proxy) / carrier
+            for name, load, full, quick in (
+                ("exchanges", Exchanges("tcp", EXPOSED_PORT, flags=("--keep",)), [5000, 20000, 40000], [5000]),
+                ("connections", Exchanges("tcp", EXPOSED_PORT), [500, 2000, 5000], [500]),
+                ("1m", Exchanges("tcp", EXPOSED_PORT, clients=16, flags=("--keep", "--bytes", str(1 << 20))),
+                 [100, 400, 800], [100]),
+                ("datagrams", Exchanges("udp", EXPOSED_PORT, flags=("--keep",)), [5000, 20000, 40000], [5000]),
+            ):
+                print(f"   {carrier}: {name}", flush=True)
+                ladder(proxy, run.layout, load, rates(full, quick, run.options), run.options, out / name)
+
+
 @contextlib.contextmanager
 def load_server(run: Run) -> Iterator[None]:
     """Runs the server that wormway-load gets to, on the tool CPUs."""
@@ -1171,6 +1324,15 @@ def scenario_17(proxy: Proxy, run: Run) -> None:
             hold_connections(proxy, run, run.out(17, proxy) / name, clients_through(encrypted), encrypted=True)
 
 
+def scenario_19(proxy: Proxy, run: Run) -> None:
+    """Memory of idle connections through a tunnel: the growth of the resident memory of both ends."""
+    with load_server(run):
+        for carrier in TUNNELS[proxy.kind]:
+            print(f"   {carrier}", flush=True)
+            clients = lambda count: [str(load_tool()), "hold", *Exchanges("tcp", EXPOSED_PORT, count).road()]
+            hold_connections(proxy, run, run.out(19, proxy) / carrier, clients, tunnel=carrier)
+
+
 def clients_through(encrypted: Encrypted) -> Callable[[int], list[str]]:
     """The clients that wormway-load is, for as many connections through `encrypted` as asked."""
     return lambda count: [str(load_tool()), "hold", *Exchanges.through(encrypted, "outbound", count).road()]
@@ -1194,13 +1356,13 @@ def hold_connections(proxy: Proxy, run: Run, out: Path, clients_command: Callabl
         print(f"    {count} connections, run {repeat}/{run.options.repeats}", flush=True)
         proxy.start(settings)
         time.sleep(2)
-        base = Usage.of(proxy.pid)
+        base = proxy.usage()
         clients = subprocess.Popen(
             run.layout.pin(run.layout.tools, clients_command(count)),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env())
         ready = clients.stdout.readline().decode().strip() if clients.stdout else ""
         time.sleep(5)
-        held = Usage.of(proxy.pid)
+        held = proxy.usage()
         if clients.stdin:
             clients.stdin.close()
         clients.wait(30)
@@ -1458,9 +1620,12 @@ def profile(proxy: Proxy, run: Run, settings: Settings, out: Path) -> None:
 
 SCENARIOS = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4, 5: scenario_5, 6: scenario_6,
              7: scenario_7, 8: scenario_8, 9: scenario_9, 10: scenario_10, 11: scenario_11, 12: scenario_12,
-             13: scenario_13, 14: scenario_14, 15: scenario_15, 16: scenario_16, 17: scenario_17}
+             13: scenario_13, 14: scenario_14, 15: scenario_15, 16: scenario_16, 17: scenario_17, 18: scenario_18,
+             19: scenario_19}
 # Those that mihomo takes part in, if there is one.
 ENCRYPTED_SCENARIOS = (16, 17)
+# Those of tunnels, which frp and rathole take part in, and Nginx does not.
+TUNNEL_SCENARIOS = (18, 19)
 
 
 # ---- Variants of Wormway alone ----
@@ -1552,6 +1717,24 @@ def wormway_binary(path: str | None) -> Path:
     sys.exit("no Wormway binary: run `bench.py build`, or give --wormway")
 
 
+def programs(number: int, args: argparse.Namespace) -> list[str]:
+    """The programs that scenario `number` measures: those of --proxies, and others that are given for
+    scenarios of its kind."""
+    asked = args.proxies.split(",")
+    if number in TUNNEL_SCENARIOS:
+        asked, others = [kind for kind in asked if kind in TUNNELS], ("frp", "rathole")
+    else:
+        others = ("mihomo",) if number in ENCRYPTED_SCENARIOS else ()
+    return asked + [kind for kind in others if getattr(args, kind)]
+
+
+def version(program: str | None, flag: str) -> str | None:
+    """What `program` says its version is, if there is one."""
+    if not program:
+        return None
+    return subprocess.run([program, flag], capture_output=True, text=True).stdout.strip()
+
+
 def command_run(args: argparse.Namespace) -> None:
     """Runs the scenarios for each proxy, then the variants of Wormway, and writes the summary."""
     check_tools()
@@ -1577,26 +1760,26 @@ def command_run(args: argparse.Namespace) -> None:
     (out / "run.json").write_text(json.dumps({
         "args": vars(args), "proxy_cpus": layout.proxy, "tool_cpus": layout.tools, "wormway": str(binary),
         "nginx": ".".join(map(str, work.nginx)),
-        "mihomo": subprocess.run([args.mihomo, "-v"], capture_output=True, text=True).stdout.strip()
-                  if args.mihomo else None,
-        "oha": subprocess.run(["oha", "--version"], capture_output=True, text=True).stdout.strip(),
+        "mihomo": version(args.mihomo, "-v"),
+        "frp": version(args.frp and f"{args.frp}/frps", "--version"),
+        "rathole": version(args.rathole, "--version"),
+        "oha": version("oha", "--version"),
     }, indent=1))
     print(f"results in {out}; proxy on CPUs {layout.proxy}, load and upstream on {layout.tools}", flush=True)
     upstreams = start_upstreams(work, layout)
     try:
         scenarios = [int(number) for number in args.scenarios.split(",")] if args.scenarios else list(SCENARIOS)
-        proxies = args.proxies.split(",")
-        binaries = {"wormway": binary, "mihomo": args.mihomo and Path(args.mihomo).resolve()}
+        binaries = {"wormway": binary} | {kind: Path(path).resolve() for kind in ("mihomo", "frp", "rathole")
+                                         if (path := getattr(args, kind))}
         for number in scenarios:
-            others = ["mihomo"] if args.mihomo and number in ENCRYPTED_SCENARIOS else []
-            for kind in proxies + others:
+            for kind in programs(number, args):
                 print(f"scenario {number}: {SCENARIOS[number].__doc__.splitlines()[0]} ({kind})", flush=True)
-                proxy = Proxy(kind, binaries.get(kind), work, layout)
+                proxy = (Tunnel if number in TUNNEL_SCENARIOS else Proxy)(kind, binaries.get(kind), work, layout)
                 try:
                     SCENARIOS[number](proxy, run)
                 finally:
                     proxy.stop()
-        if args.variants and "wormway" in proxies:
+        if args.variants and "wormway" in args.proxies.split(","):
             print("variants of Wormway", flush=True)
             variants(run, Proxy("wormway", binary, work, layout), scenarios)
     finally:
@@ -1620,7 +1803,7 @@ def parse_cpus(text: str) -> list[int]:
 
 def command_build(_: argparse.Namespace) -> None:
     """Builds the release binary once per allocator, on Linux once more with frame pointers for
-    scenario 9, and the load tool of scenarios 13, 14, 16 and 17, into target/bench/."""
+    scenario 9, and the load tool of scenarios 13, 14 and 16 to 19, into target/bench/."""
     BINARIES.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     if sys.platform.startswith("linux"):
@@ -1646,7 +1829,7 @@ def command_build(_: argparse.Namespace) -> None:
         if built.returncode != 0:
             sys.exit("cargo build failed with frame pointers; see its output above")
         shutil.copy2(target / "release/wormway", BINARIES / f"wormway-{FRAMES}")
-    print("building wormway-load, for scenarios 13, 14, 16 and 17", flush=True)
+    print("building wormway-load, for scenarios 13, 14 and 16 to 19", flush=True)
     if subprocess.run(["cargo", "build", "--release", "--locked", "-p", "wormway-load"], cwd=REPO).returncode != 0:
         sys.exit("cargo build failed for wormway-load; see its output above")
     shutil.copy2(REPO / "target/release/wormway-load", BINARIES / "wormway-load")
@@ -1668,6 +1851,10 @@ def command_configs(args: argparse.Namespace) -> None:
     work.path("nginx-streams.conf").write_text(nginx_proxy_config(work, Settings(streams=True)))
     work.path("wormway-encrypted.toml").write_text(wormway_config(work, Settings(encrypted=True)))
     work.path("mihomo.yaml").write_text(mihomo_config())
+    work.path("wormway-tunnel.toml").write_text(wormway_config(work, Settings(tunnel="quic")))
+    for kind, configs in (("frp", frp_configs("quic")), ("rathole", rathole_configs("noise"))):
+        for name, text in configs.items():
+            work.path(f"{kind}-{name}.toml").write_text(text)
     work.path("upstream.conf").write_text(upstream_config(work, "upstream", UPSTREAM_PORT, True))
     print(f"configurations in {work.root}")
 
@@ -1692,7 +1879,7 @@ def command_soak(args: argparse.Namespace) -> None:
             csv.write("minute,rss_bytes,cpu_seconds\n")
             minute = 0
             while time.monotonic() < end and load.poll() is None:
-                usage = Usage.of(proxy.pid)
+                usage = proxy.usage()
                 csv.write(f"{minute},{usage.rss_bytes},{usage.cpu_seconds:.1f}\n")
                 csv.flush()
                 minute += 1
@@ -1719,7 +1906,7 @@ def summarize(out: Path) -> str:
     for scenario in sorted(results.glob("scenario-*"), key=lambda path: int(path.name.split("-")[1])):
         number = int(scenario.name.split("-")[1])
         lines += [f"## Scenario {number}: {SCENARIOS[number].__doc__.splitlines()[0]}", ""]
-        if number in (5, 10, 15, 17):
+        if number in (5, 10, 15, 17, 19):
             lines += memory_table(scenario)
         elif number == 9:
             lines += profile_table(scenario)
@@ -1919,6 +2106,8 @@ def main() -> None:
                      help="skip the variants of Wormway (allocators, backlog, pool, upstream HTTP/2)")
     run.add_argument("--wormway", help="the binary to measure; default target/bench/wormway-jemalloc")
     run.add_argument("--mihomo", help="a mihomo to compare the encrypted proxies with, in scenarios 16 and 17")
+    run.add_argument("--frp", help="the directory with frps and frpc, to compare tunnels in scenarios 18 and 19")
+    run.add_argument("--rathole", help="a rathole to compare tunnels with, in scenarios 18 and 19")
     run.add_argument("--warmup", type=float, default=5.0, help="seconds of warm-up before each run")
     run.add_argument("--duration", type=float, help="seconds of each run; 30, or 10 with --quick")
     run.add_argument("--repeats", type=int, help="runs of each measurement; 3, or 1 with --quick")
