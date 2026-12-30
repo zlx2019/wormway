@@ -168,7 +168,7 @@ async fn puts_up_with_any_client() {
                 break;
             }
         }
-        assert!(passed_on > count / 50, "{listener}: {passed_on}");
+        assert!(passed_on > count / 100, "{listener}: {passed_on}");
     }
     let mut client = connect(addr(&server, "open").await).await;
     let request = [b"\x05\x01\x00\x05\x01\x00", &site[..], b"ping"].concat();

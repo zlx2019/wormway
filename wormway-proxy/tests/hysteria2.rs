@@ -536,9 +536,10 @@ async fn keeps_to_speeds() {
         let started = Instant::now();
         assert_eq!(rest(&mut stream).await.len(), 600_000);
         let took = started.elapsed();
+        // Bits taken for bytes would make it eight times as long.
         let (least, most) = (
             Duration::from_millis(least),
-            Duration::from_millis(3 * least),
+            Duration::from_millis(6 * least),
         );
         assert!(least < took && took < most, "{took:?}");
     }

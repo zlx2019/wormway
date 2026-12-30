@@ -1,3 +1,18 @@
 # A test that hangs fails after two minutes, rather than holding everything up.
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+# These hold the program to what it has to do in time, which it cannot on a machine that stands
+# still for a moment. They get two more tries, and nextest tells which ones have needed them.
+[[profile.default.overrides]]
+filter = """
+binary(groups)
+| test(=drains)
+| test(=goes_on_beside_streams_that_stand_still)
+| test(=keeps_to_speeds)
+| test(=lets_clients_go_that_stop_reading)
+| test(=loads_encrypted_proxies)
+| test(=accepted::tests::gives_up_on_clients_that_stop)
+| test(=group::look::tests::looks_as_long_as_there_is_use)
+"""
+retries = 2

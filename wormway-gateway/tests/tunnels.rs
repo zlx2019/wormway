@@ -272,7 +272,7 @@ async fn checks_targets_once_the_machine_is_there() {
     let web = web().await.port();
     let checked = format!(
         "[\"nas.inside:{web}\"]\nhealth_check = {{ kind = \"tcp\", interval = \"1h\", \
-         timeout = \"100ms\", healthy = 3 }}"
+         timeout = \"1s\", healthy = 3 }}"
     );
     let near = gateway(dir.path(), &file, &checked).await;
     let (status, body) = get(&near, "/").await;

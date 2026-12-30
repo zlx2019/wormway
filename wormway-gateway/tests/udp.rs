@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use wormway_runtime::Server;
+use wormway_runtime::{ConnectionFilter, Server};
 use wormway_testing::{closed_port, free_port};
 
 use crate::common::addr;
@@ -134,6 +134,20 @@ async fn echo_at(addr: SocketAddr) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Waits until there is no flow of `listener` any longer.
+async fn until_over(server: &Server, listener: &str) {
+    let its_own = ConnectionFilter {
+        listener: Some(listener.to_owned()),
+        ..ConnectionFilter::default()
+    };
+    let ending = async {
+        while server.connections().report(&its_own, 0).0 > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, ending).await.expect("in time");
+}
+
 /// Flows end when both sides have been silent, or once every answer has come if the route tells
 /// how many there are: then the upstream sees another port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -150,7 +164,7 @@ async fn ends_flows() {
         [routes.idle]
         listeners = ["idle"]
         upstream = "up"
-        timeouts = {{ idle = "300ms" }}
+        timeouts = {{ idle = "1500ms" }}
         [routes.dns]
         listeners = ["dns"]
         upstream = "up"
@@ -164,17 +178,17 @@ async fn ends_flows() {
     let (_, port, _) = ask(&idle, "a").await;
     // Goes on for as long as something comes.
     for _ in 0..4 {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(ask(&idle, "b").await.1, port);
     }
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    until_over(&server, "idle").await;
     assert_ne!(ask(&idle, "c").await.1, port);
 
     let dns = client(addr(&server, "dns").await).await;
     let mut ports = Vec::new();
     for _ in 0..3 {
         ports.push(ask(&dns, "a").await.1);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        until_over(&server, "dns").await;
     }
     ports.dedup();
     assert_eq!(ports.len(), 3, "{ports:?}");

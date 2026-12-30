@@ -92,13 +92,13 @@ async fn lets_clients_go_that_stop_reading() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lets_uploads_take_their_time() {
     let upstream = length_upstream().await;
-    let limits = "read = \"400ms\", write = \"400ms\"";
-    let (_server, web) = start("body_timeout = \"400ms\"", limits, upstream).await;
+    let limits = "read = \"2s\", write = \"2s\"";
+    let (_server, web) = start("body_timeout = \"2s\"", limits, upstream).await;
     let mut client = TcpStream::connect(web).await.expect("connect");
     let head = "POST / HTTP/1.1\r\nHost: app\r\nConnection: close\r\nContent-Length: 80\r\n\r\n";
     client.write_all(head.as_bytes()).await.expect("send");
     for _ in 0..8 {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         client.write_all(b"0123456789").await.expect("send");
     }
     let answer = String::from_utf8(read_all(&mut client).await).expect("text");

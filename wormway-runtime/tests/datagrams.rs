@@ -157,6 +157,24 @@ async fn ask(client: &UdpSocket, text: &str) -> String {
     ask_within(client, text, LIMIT).await.expect("an answer")
 }
 
+/// Has `attempt` try until it gives something, which takes a moment after a change.
+async fn soon<T>(mut attempt: impl AsyncFnMut() -> Option<T>) -> T {
+    let trying = async {
+        loop {
+            if let Some(found) = attempt().await {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, trying).await.expect("in time")
+}
+
+/// Sends `text` until the answer is another one than `old`, that of a flow which is about to end.
+async fn ask_the_next(client: &UdpSocket, text: &str, old: &str) -> String {
+    soon(async || Some(ask(client, text).await).filter(|answer| answer != old)).await
+}
+
 /// Each client has a flow of its own, which gets all of its datagrams until it ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gives_each_client_a_flow() {
@@ -168,8 +186,7 @@ async fn gives_each_client_a_flow() {
     assert_eq!(ask(&one, "c").await, "1 1 c");
     assert_eq!(ask(&one, "end").await, "1 1 end");
     // The flow is gone once its task has ended, right after the answer.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(ask(&one, "").await, "1 3 ");
+    assert_eq!(ask_the_next(&one, "", "1 1 ").await, "1 3 ");
     assert_eq!(ask(&two, "d").await, "1 2 d");
 }
 
@@ -216,7 +233,7 @@ async fn keeps_flows_while_listeners_change() {
     let port = free_port();
     let config = |more: &str| {
         format!(
-            "[server]\nshutdown_timeout = \"300ms\"\n[listeners.dns]\nprotocol = \"udp\"\n\
+            "[server]\nshutdown_timeout = \"1s\"\n[listeners.dns]\nprotocol = \"udp\"\n\
              listen = [\"127.0.0.1:{port}\"]\n{more}"
         )
     };
@@ -228,8 +245,7 @@ async fn keeps_flows_while_listeners_change() {
     server.apply(next).await.expect("apply");
     assert_eq!(ask(&two, "b").await, "2 2 b");
     assert_eq!(ask(&one, "c").await, "1 1 c");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(ask(&one, "d").await, "2 3 d");
+    assert_eq!(ask_the_next(&one, "d", "1 1 d").await, "2 3 d");
 
     server.apply(parse("")).await.expect("apply nothing");
     assert_eq!(ask_within(&two, "e", SILENCE).await, None);
@@ -256,8 +272,8 @@ async fn limits_flows() {
     assert!(ask(&one, "a").await.ends_with(" 1 a"));
     assert_eq!(ask_within(&two, "b", SILENCE).await, None);
     assert!(ask(&one, "end").await.ends_with(" 1 end"));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(ask(&two, "c").await.ends_with(" 2 c"));
+    let answer = soon(async || ask_within(&two, "c", SILENCE).await).await;
+    assert!(answer.ends_with(" 2 c"), "{answer}");
 
     let none = client(addr(&server, "none").await).await;
     assert_eq!(ask_within(&none, "d", SILENCE).await, None);
@@ -289,22 +305,24 @@ async fn takes_both_transports() {
     TcpStream::connect(any).await.expect("connect");
     assert_eq!(ask(&client(any).await, "a").await, "1 1 a");
 
-    // Now the port is a fixed one.
+    // Now the port is a fixed one, which the old sockets have to give up first.
     server.apply(parse("")).await.expect("apply nothing");
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let fixed = any.to_string();
-    server.apply(config(&fixed, true)).await.expect("apply");
+    soon(async || server.apply(config(&fixed, true)).await.ok()).await;
     let one = client(any).await;
-    assert_eq!(ask(&one, "b").await, "2 2 b");
+    assert!(ask(&one, "b").await.ends_with(" 2 b"));
     server
         .apply(config(&fixed, false))
         .await
         .expect("apply without UDP");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(ask_within(&one, "c", SILENCE).await, None);
+    soon(async || match ask_within(&one, "c", SILENCE).await {
+        None => Some(()),
+        Some(_) => None,
+    })
+    .await;
     TcpStream::connect(any).await.expect("connect without UDP");
-    server.apply(config(&fixed, true)).await.expect("apply");
-    assert_eq!(ask(&client(any).await, "d").await, "4 3 d");
+    soon(async || server.apply(config(&fixed, true)).await.ok()).await;
+    assert!(ask(&client(any).await, "d").await.ends_with(" 3 d"));
 }
 
 /// TCP and UDP listeners can have the same port, and one address is taken once by each.

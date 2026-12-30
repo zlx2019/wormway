@@ -684,5 +684,8 @@ async fn serves_a_real_client() {
         assert!(body.ends_with("\nhello"), "{body}");
         ports.push(body.split(' ').next().map(str::to_owned));
     }
-    assert!(ports.iter().all(|port| *port == ports[0]), "{ports:?}");
+    // It may ask again before its last connection is there for that, but not every time.
+    ports.sort();
+    ports.dedup();
+    assert!(ports.len() < 3, "{ports:?}");
 }

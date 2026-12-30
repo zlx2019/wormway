@@ -408,12 +408,15 @@ mod tests {
         group.note_use();
         sleep(INTERVAL / 2).await;
         assert_eq!(site.requests(), 2, "it was due");
+        let began = Instant::now();
         for _ in 0..10 {
             group.note_use();
             sleep(INTERVAL / 4).await;
         }
         let some = site.requests();
-        assert!((3..=5).contains(&some), "{some}");
+        // One for each time that it was due since then, which is twice unless this took longer.
+        let due = began.elapsed().as_millis() / INTERVAL.as_millis();
+        assert!(some >= 3 && some as u128 <= 3 + due, "{some}, {due}");
         sleep(INTERVAL * 3 / 2).await;
 
         // It does not work for somebody, but it does for the group.
