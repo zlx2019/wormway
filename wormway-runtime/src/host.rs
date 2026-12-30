@@ -219,17 +219,14 @@ impl Host {
         info!(listener = %self.name, connections = self.connections.len(), "draining");
         // `send_replace` also updates the value when no connection is subscribed.
         self.shutdown.send_replace(true);
+        self.service.drain();
         self.connections.close();
     }
 
     /// Waits up to `timeout` for the connections to end after [`Host::begin_drain`], then
     /// closes the ones still open.
     pub(crate) async fn finish_drain(&self, timeout: Duration) {
-        let finished = tokio::time::timeout(timeout, async {
-            self.service.drain().await;
-            self.connections.wait().await;
-        })
-        .await;
+        let finished = tokio::time::timeout(timeout, self.connections.wait()).await;
         if finished.is_err() {
             warn!(
                 listener = %self.name,

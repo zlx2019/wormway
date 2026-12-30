@@ -3,7 +3,9 @@
 
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -213,10 +215,13 @@ impl Service for HttpService {
         })
     }
 
-    /// Wakes the connections that wait for their next request, so that they close now. The
-    /// proxy stays closed afterwards, which is why every listener has its own.
-    fn drain(&self) -> BoxFuture<'_> {
-        self.proxy.http_cleanup()
+    /// Wakes the connections that wait for their next request, so that they close now, and has the
+    /// responses of the others say that these close, too. The proxy stays closed afterwards, which
+    /// is why every listener has its own.
+    fn drain(&self) {
+        let cleanup = pin!(self.proxy.http_cleanup());
+        let done = cleanup.poll(&mut Context::from_waker(Waker::noop()));
+        debug_assert!(done.is_ready(), "Pingora waits for something here");
     }
 }
 

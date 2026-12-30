@@ -127,6 +127,29 @@ impl ServiceFactory for Inspector {
     }
 }
 
+/// Counts how often it is told to drain. It builds itself.
+#[derive(Clone, Default)]
+struct Drained(Arc<AtomicUsize>);
+
+impl Service for Drained {
+    /// Ends the connection.
+    fn serve(self: Arc<Self>, _: Connection, _: Shutdown) -> BoxFuture<'static> {
+        Box::pin(async {})
+    }
+
+    /// Counts the call.
+    fn drain(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl ServiceFactory for Drained {
+    /// All of them are the same.
+    fn create(&self, _: &Name, _: &Listener) -> Result<Arc<dyn Service>, BoxError> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
 /// Builds `Echo` services and counts them.
 #[derive(Default)]
 struct EchoFactory {
@@ -465,6 +488,20 @@ async fn closes_removed_listeners() {
     assert!(server.listeners().await.is_empty());
     assert!(refused(web).await);
     assert_eq!(old.ask("ping").await.as_deref(), Some("1 true ping"));
+}
+
+/// Services know that they drain once a change is made, rather than when a thread gets to it.
+#[tokio::test]
+async fn tells_services_at_once_that_they_drain() {
+    let mut services = Services::new();
+    let drained = Drained::default();
+    services.register(Protocol::Http, drained.clone());
+    let server = Server::start(Handle::current(), services, parse(WEB)).await;
+    let server = server.expect("a server");
+    let nothing = server.prepare(parse("")).await.expect("prepare");
+    // No other task runs on this thread between these two.
+    nothing.commit();
+    assert_eq!(drained.0.load(Ordering::SeqCst), 1);
 }
 
 /// When an address cannot be bound, the configuration in effect stays as it was.

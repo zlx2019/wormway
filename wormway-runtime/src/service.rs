@@ -102,10 +102,10 @@ pub trait Service: Send + Sync + 'static {
     }
 
     /// Called once when the service starts draining, after `shutdown` turned `true`. Close idle
-    /// connections here, such as HTTP keep-alive connections waiting for their next request.
-    fn drain(&self) -> BoxFuture<'_> {
-        Box::pin(async {})
-    }
+    /// connections here, such as HTTP keep-alive connections waiting for their next request. The
+    /// change that the service makes way for is only over when this returns, so it must not wait for
+    /// anything.
+    fn drain(&self) {}
 }
 
 /// Builds the services of one protocol.
